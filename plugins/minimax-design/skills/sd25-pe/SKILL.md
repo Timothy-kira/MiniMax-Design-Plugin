@@ -1,6 +1,6 @@
 ---
 name: sd25-pe
-description: Use when a user asks an Agent to optimize text, stories, or optional multimodal references for Seedance 2.5 text-to-video, multi-reference generation, keyframes, storyboards, blockouts, video editing, audio editing, or extension.
+description: Use for writing or revising storyboard prompts for any video model or an unspecified model, and for Seedance 2.5 text-to-video, multi-reference generation, keyframes, storyboards, blockouts, video editing, audio editing, or extension.
 metadata:
   skill_version: 0.1.1
   owner: seedance
@@ -27,9 +27,11 @@ metadata:
 
 ## 本地版本与手动更新
 
-仅在用户明确要求撰写或优化 Seedance 2.5 提示词时加载本技能。查找、保存、替换画布素材等操作直接使用 Design 工具；已有定稿要求直接生成时沿用用户原文。
+撰写或优化任何视频模型的分镜提示词时均加载本技能，目标模型尚未指定时同样适用。对于其他模型，使用本技能组织镜头、动作、对白、素材职责与衔接；素材标记、时长限制、兼容性和交付格式执行目标模型的规则。普通文字剧本、无分镜的灵感讨论和直接提交定稿无需此步骤。查找、保存、替换画布素材等操作直接使用 Design 工具；已有定稿要求直接生成时沿用用户原文。
 
 写作和优化提示词时直接使用已安装的版本。仅在用户明确要求更新 sd25-pe 时，从官方来源更新，并在新版本中保留这项手动更新设置。
+
+分镜提示词完成常规自检后，对有人物情绪表演的镜头，按[微表情技能的复核流程](../micro-expression-video-generator/SKILL.md#sd25-review)做一次只读检查。建议与提问放在可复制提示词之外。
 
 ## 目的
 
