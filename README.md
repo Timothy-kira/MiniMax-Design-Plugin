@@ -1,6 +1,6 @@
 # MiniMax Design Plugin
 
-面向 **Antigravity**、**Codex** 与 **MiniMax Code** 的本地视频与设计插件。将 MiniMax Design 本机 MCP、9 个配套工作流 Skill（`minimax-design-colab`、`minimax-h3-design`、`design-character-lookup`、`sd25-pe`、`camera-movement`、`star-entrance`、`scene-reference`、`fuse-bead-pattern`、`micro-expression-video-generator`）以及 Google Colab 原生 H3 / ComfyUI 视频执行整合在同一个插件包中。图标取自已安装的 MiniMax Design 客户端。
+面向 **Antigravity**、**Codex** 与 **MiniMax Code** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并将成片导入 MiniMax Design 画布。
 
 ## 安装
 
@@ -17,7 +17,9 @@
 - **`minimax-h3-design`**：配合本地 **MiniMax Design 画布** 整理角色/道具/场景素材、复用画布资产、撰写 H3 分镜提示词，并通过 `read_design_workflow` / `deliver_video_to_design` 与 Design 客户端双向联动。
 - **`sd25-pe`**：撰写与优化 **Seedance 2.5（SD 2.5）** 文生视频、多参考生成、关键帧、分镜与音视频编辑提示词。平时直接使用随包版本，仅在用户明确要求升级时更新。
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
-- **`camera-movement`**：撰写或修改分镜提示词时，默认只交付提示词。仅在用户本次明确要求制作或更新白模时，才执行白模预演。讨论想法或积累参考时只做讨论或整理。用户只要文本或局部修改时，按指定范围交付。
+- **`camera-movement`** 支持短剧构思、写剧本和改稿，并把场景中的动作转成具体的机位、构图和运镜提示词。可以只调整指定镜头，按需制作白模预演。
+- **`split-video-draft`** 按试拍时长把分镜拆成可独立使用的提示词，保留跨段动作和台词的衔接。收到试拍反馈后，同步修订母稿与对应片段。
+- **`edit-from-source`** 用本地工程从原片剪辑，支持分别修剪画面和声音、更换音轨和翻译字幕。后续改稿可按工程记录从源素材重新渲染。
 - **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，根据参考图片设计或复刻场景；先逐场交付可复制的静帧提示词，再按选择生成或交用户在其他 App 使用。
 - **`star-entrance`** 用于明星或重要角色出场的分镜设计。按场面需要选用局部亮相、目击者反应、跟拍或环绕，把剪点落在人物动作和视线变化上。
 - **`design-character-lookup`**：在写分镜或分配 `<Picture N>` 前，从 MiniMax Design 画布资产中解析角色昵称、别名与固定外观设定。角色换装时从身份原图出发，按需使用本地打码工具处理三视图，核对后按用户要求保存造型。
