@@ -193,6 +193,42 @@ class ControllerTests(unittest.TestCase):
                 "timeout_seconds": 300, "setup_timeout_seconds": 100, "runtime_options": {},
                 "runner_sha256": sha256(controller.HERE / "runtime_remote.py")}
 
+    def test_prepare_video_watch_binds_job_host_and_selected_phases(self):
+        controller.save(self.job / "status.json", {"job_id": self.job.name, "phase": "planned"})
+        with patch.object(controller, "ROOT", self.root):
+            path = controller.status(self.job.name)["status_path"]
+            self.assertEqual(Path(path), self.job / "status.json")
+            with (patch.dict(controller.os.environ, {"RELAX_AGENT_HOST": "minimax"}),
+                  patch.object(controller, "load_relax_path"),
+                  patch.dict(controller.sys.modules, {"stage_watch": SimpleNamespace(prepare=lambda w, c: (w, c))})):
+                name, config = controller.prepare_video_watch(self.job.name, "watch-a", "session-a", "receipt",
+                    ["awaiting_generation", "failed"], workspace=str(self.root), interval_seconds=7)
+        self.assertEqual(name, "watch-a")
+        self.assertEqual(config["delivery_host"], "minimax")
+        self.assertEqual(config["progress_file"], path)
+        self.assertEqual(config["identity"], {"path": "job_id", "equals": self.job.name})
+        self.assertEqual(config["workspace"], str(self.root))
+        self.assertEqual(config["interval_seconds"], 7)
+        self.assertNotIn("deadline_seconds", config)
+        self.assertEqual([(r["equals"], r["event_kind"], r["terminal"]) for r in config["rules"]],
+                         [("awaiting_generation", "stage", False), ("failed", "error", True)])
+
+    def test_mcp_results_preserve_text_and_native_programmatic_values(self):
+        with patch.object(controller, "ROOT", self.root):
+            def call(name, args):
+                return server.dispatch({"method": "tools/call", "params": {"name": name, "arguments": args}})
+
+            controller.save(self.job / "status.json", {"job_id": self.job.name, "phase": "planned"})
+            cards = call("list_cards", {})
+            self.assertEqual(cards["structuredContent"]["items"], json.loads(cards["content"][0]["text"]))
+            self.assertIn("h3-t2v", [card["id"] for card in cards["structuredContent"]["items"]])
+            status = call("video_status", {"job_id": self.job.name})
+            self.assertEqual(status["structuredContent"], json.loads(status["content"][0]["text"]))
+            self.assertEqual(status["structuredContent"]["phase"], "planned")
+            missing = call("video_status", {"job_id": "not-a-job"})
+            self.assertTrue(missing["isError"])
+            self.assertNotIn("structuredContent", missing)
+
     def test_muted_h3_batch_guides_next_shot_from_edit_end(self):
         ref = self.root / "ref.png"
         ref.write_bytes(b"reference upload")
@@ -1120,9 +1156,9 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(probed["exec_reachable"])
         self.assertEqual(probed["exec_exit_code"], 0)
 
+    @unittest.skipUnless(controller.os.name == "nt", "requires Windows subprocess creation flags and paths")
     def test_background_uses_wmi_when_breakaway_is_denied_on_windows(self):
-        with (patch.object(controller.os, "name", "nt"),
-              patch.object(controller.subprocess, "Popen", side_effect=PermissionError(13, "denied")),
+        with (patch.object(controller.subprocess, "Popen", side_effect=PermissionError(13, "denied")),
               patch.object(controller.subprocess, "run",
                            return_value=SimpleNamespace(returncode=0, stdout="0 43210\n", stderr="")) as wmi_run):
             proc = controller.background("monitor", self.job, "monitor.log")

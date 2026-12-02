@@ -70,6 +70,14 @@ expose("start_video", controller.start_video, "Run a frozen plan in its own Cola
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
 expose("video_status", controller.status, "Read the local persisted status, release receipt and verified paths, including already downloaded segments of an unfinished batch.",
        {"job_id": STR}, ["job_id"])
+expose("prepare_video_watch", controller.prepare_video_watch,
+       "Prepare native current-chat notifications for selected video job phases using Relax Agent. "
+       "Pass the returned watch_id and config SHA to the host's kaggle_stage_watch start action.",
+       {"job_id": STR, "watch_id": STR, "thread_id": STR, "authorization_receipt": STR,
+        "phases": {"type": "array", "minItems": 1, "uniqueItems": True,
+                   "items": {"type": "string", "enum": list(controller.WATCH_PHASES)}},
+        "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
+       ["job_id", "watch_id", "thread_id", "authorization_receipt", "phases"])
 expose("cancel_video", controller.cancel_video, "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])
 expose("review_runtime", controller.review_runtime, "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
@@ -120,7 +128,9 @@ def dispatch(packet):
         if not isinstance(args, dict) or set(args) - inputs["properties"].keys() or set(inputs["required"]) - set(args):
             raise ValueError("Invalid tool arguments")
         result = tool(**args)
-        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+        structured = result if isinstance(result, dict) else {"items": result}
+        return {"structuredContent": structured,
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
     except Exception as error:
         return {"isError": True, "content": [{"type": "text", "text": str(error)}]}
 

@@ -119,7 +119,7 @@ def configure_runtime(**changes):
     return config
 
 
-def backend():
+def load_relax_path():
     override = os.environ.get("H3_COLAB_RELAX_MCP")
     if override:
         roots = [Path(override)]
@@ -129,13 +129,25 @@ def backend():
             match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", path.name)
             return tuple(map(int, match.groups())) if match else (0, 0, 0)
         roots = [p / "mcp" for p in sorted(cache.glob("*/relax-agent/*"), key=version, reverse=True)]
-        roots.append(Path.home() / ".gemini/config/plugins/relax-agent/mcp")
+        host = os.environ.get("RELAX_AGENT_HOST")
+        antigravity = Path.home() / ".gemini/config/plugins/relax-agent/mcp"
+        minimax = Path(os.environ.get("MINIMAX_DATA_DIR") or Path.home() / ".minimax") / "plugins/relax-agent/mcp"
+        if host == "minimax":
+            roots = [minimax, *roots, antigravity]
+        elif host == "antigravity":
+            roots = [antigravity, *roots, minimax]
+        else:
+            roots.extend((antigravity, minimax))
     folder = next((p.resolve() for p in roots if (p / "colab_transport.py").is_file()
                    and (p / "resource_pool.py").is_file()), None)
     if folder is None:
         raise RuntimeError("Install Relax Agent with the official Colab CLI transport")
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
+
+
+def backend():
+    load_relax_path()
     import colab_accounts
     import colab_transport
     import resource_pool
@@ -162,8 +174,40 @@ def status(job_id):
     hook = job / "queue-hook.json"
     if hook.is_file():
         value.update(queue_hook=read_json(hook), queue_hook_path=str(hook))
-    return {**value, "log_path": str(job / "run.log"), "events_path": str(job / "events.jsonl"),
+    return {**value, "status_path": str(job / "status.json"), "log_path": str(job / "run.log"), "events_path": str(job / "events.jsonl"),
             "cancel_requested": (job / "cancel").exists()}
+
+
+WATCH_PHASES = {
+    "awaiting_generation": "stage", "review_pending": "blocked", "cleanup_pending": "blocked",
+    "failed": "error", "completed": "complete", "cancelled": "blocked",
+}
+
+
+def prepare_video_watch(job_id, watch_id, thread_id, authorization_receipt, phases, workspace=None,
+                        interval_seconds=None, deadline_seconds=None, stalled_seconds=None):
+    """Bind a Design status file to the current host's Relax stage watcher."""
+    host = os.environ.get("RELAX_AGENT_HOST")
+    if host not in {"minimax", "codex", "antigravity"}:
+        raise ValueError("Prepare the video watch from the installed host plugin")
+    if (not isinstance(phases, list) or not phases
+            or any(not isinstance(phase, str) or phase not in WATCH_PHASES for phase in phases)
+            or len(set(phases)) != len(phases)):
+        raise ValueError("Select distinct supported video phases")
+    config = {
+        "delivery_host": host, "thread_id": thread_id, "authorization_receipt": authorization_receipt,
+        "progress_file": str(directory(job_id) / "status.json"), "identity": {"path": "job_id", "equals": job_id},
+        "rules": [{"id": phase, "path": "phase", "equals": phase, "event_kind": WATCH_PHASES[phase],
+                   "terminal": phase in TERMINAL} for phase in phases],
+        "progress_keys": ["phase", "updated_at"],
+    }
+    for key, value in (("workspace", workspace), ("interval_seconds", interval_seconds),
+                       ("deadline_seconds", deadline_seconds), ("stalled_seconds", stalled_seconds)):
+        if value is not None:
+            config[key] = value
+    load_relax_path()
+    import stage_watch
+    return stage_watch.prepare(watch_id, config)
 
 
 def snapshot_profile(profile):

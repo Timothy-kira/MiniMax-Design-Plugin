@@ -16,7 +16,8 @@
         "${PLUGIN_ROOT}/server.py"
       ],
       "env": {
-        "PYTHONIOENCODING": "utf-8"
+        "PYTHONIOENCODING": "utf-8",
+        "RELAX_AGENT_HOST": "codex"
       }
     }
   }

@@ -51,4 +51,8 @@ MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启�
 
 权重按缓存回执复用。冷启动中下载带 SHA-256 的权重时同步计算哈希，续传从既有前缀接着核验。性能对照分别看缓存命中、首段模型初始化和稳定采样耗时。Drive 缓存由受管 CLI 挂载，`cache_dir` 用于已挂载的持久目录。
 
-用户授权后台唤醒当前 Codex 对话时，按 Relax Agent 的 `log-monitor` 绑定该对话、当前 `job_id` 和本地 `status.json`，只订阅 `failed` 或 `cleanup_pending`。生产前用同一路径验证通知可见。无法验证时保留本地事件及通知。
+用户要求任务触发当前会话时，用 `video_status(job_id)` 的 `status_path` 填写 Relax Agent 的授权回执，再从当前宿主调用 `prepare_video_watch`。传入原 `job_id`、新 `watch_id`、目标 `thread_id`、回执路径和用户选定的 `phases`。MiniMax Code 还需提供该会话原工作区，可填在 `workspace` 或回执中。可订阅等待提交生成、等待人工复核、清理待处理、失败、完成或取消。该监控读取作业状态快照；逐段成片记录在作业的事件日志与输出清单。
+
+核对返回的 `delivery_host`、`watch_id` 和冻结配置哈希，通过同一宿主的 Relax Agent `kaggle_stage_watch` 执行 `start`、`status` 或 `stop`。Codex 使用 App 当前对话，Antigravity 使用该会话授权的 Sidecar，MiniMax Code 使用绑定的原生会话。按 Relax Agent 的 `log-monitor` 用独立 canary 核对该会话的实际投递回执。失败或结果不明时保留事件和回执供排查。
+
+在启用了 PTC 的 MiniMax Code 会话里，从当前 `run_code` 工具清单选择已注册的插件工具名。可以把 `list_cards` 和 `list_loras` 放在同一段程序并行查询，检查各子调用的 `isError`，再从成功结果中返回需要的字段。支持 MCP 结构化结果的宿主将模型卡列表放在 `r.data.items`，文本结果保留原 JSON 数组，供 `JSON.parse(r.output)` 读取。启动、恢复、取消和交付按实际任务顺序执行。
