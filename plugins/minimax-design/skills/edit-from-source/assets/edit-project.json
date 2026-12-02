@@ -1,0 +1,72 @@
+{
+  "version": "A",
+  "sources": {
+    "camera": {
+      "path": "media/original.mp4"
+    },
+    "music": {
+      "path": "media/music.wav"
+    },
+    "music_icon": {
+      "path": "media/music-note.png"
+    }
+  },
+  "timeline": {
+    "video": [
+      {
+        "source": "camera",
+        "stream": 0,
+        "in": 2,
+        "out": 6,
+        "at": 0,
+        "link": "shot1"
+      }
+    ],
+    "audio": [
+      {
+        "role": "production_mix",
+        "source": "camera",
+        "stream": 1,
+        "in": 2,
+        "out": 6,
+        "at": 0,
+        "link": "shot1",
+        "gain_db": 0
+      },
+      {
+        "role": "bgm",
+        "source": "music",
+        "stream": 0,
+        "in": 0,
+        "out": 4,
+        "at": 0,
+        "gain_db": -18
+      }
+    ],
+    "subtitles": [
+      {
+        "start": 1.4,
+        "end": 2.8,
+        "text": "你听见了吗？",
+        "language": "zh",
+        "placement": "bottom-center",
+        "mode": "burn-in"
+      }
+    ],
+    "music_labels": [
+      {
+        "music": "music",
+        "icon": "music_icon",
+        "title": "示例曲名",
+        "start": 0,
+        "end": 1.4,
+        "placement": "top-center",
+        "icon_side": "left",
+        "icon_height_px": 32
+      }
+    ]
+  },
+  "output": {
+    "path": "exports/edit-A.mp4"
+  }
+}
