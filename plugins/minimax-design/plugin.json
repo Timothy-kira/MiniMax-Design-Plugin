@@ -3,7 +3,7 @@
   "name": "minimax-design",
   "displayName": "MiniMax Design",
   "version": "0.1.34",
-  "description": "Connect MiniMax Design, diagnose and run Colab video jobs, and retrieve verified local outputs.",
+  "description": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并将成片导入 MiniMax Design 画布。",
   "logo": "design-icon.png",
   "skills": "./skills"
 }
