@@ -1,8 +1,10 @@
 """Native local MCP entry points for reusing edit decisions."""
 
+from functools import lru_cache
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -10,9 +12,66 @@ import sys
 SCRIPTS = Path(__file__).parent / "skills" / "edit-from-source" / "scripts"
 
 
+@lru_cache(maxsize=8)
+def media_python(required):
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    if not override and not required:
+        return sys.executable
+    candidates = (
+        (override,)
+        if override
+        else (sys.executable, shutil.which("python"), shutil.which("python3"))
+    )
+    check = (
+        "import importlib.util as u,sys; "
+        "sys.exit(not all(u.find_spec(name) for name in sys.argv[1:]))"
+    )
+    for command in dict.fromkeys(candidate for candidate in candidates if candidate):
+        try:
+            found = (
+                subprocess.run(
+                    [command, "-c", check, *required],
+                    capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    timeout=5,
+                ).returncode
+                == 0
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if found:
+            return command
+    detail = ", ".join(required) or "Python 3"
+    raise ValueError(
+        f"Local media processing needs an interpreter with {detail}. "
+        "Set MINIMAX_MEDIA_PYTHON to its executable."
+    )
+
+
+def python_for(script):
+    modules = ()
+    if script == "transcribe_dialogue.py":
+        modules = ("faster_whisper", "numpy")
+    elif script == "locate_source_clip.py":
+        modules = ("numpy",)
+        if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
+            modules += ("av",)
+    if modules and not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
+        modules += ("imageio_ffmpeg",)
+    if script == "music_timeline.py" and not (
+        os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
+    ):
+        try:
+            return media_python(("av",))
+        except ValueError:
+            # Many projects already record all durations and need no media probe.
+            pass
+    return media_python(modules)
+
+
 def run_media_tool(script, args):
     process = subprocess.run(
-        [sys.executable, "-X", "utf8", "-B", str(SCRIPTS / script), *args],
+        [python_for(script), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
