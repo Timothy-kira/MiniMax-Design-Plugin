@@ -82,6 +82,12 @@ expose("prepare_video_watch", controller.prepare_video_watch,
        ["job_id", "watch_id", "thread_id", "authorization_receipt", "phases"])
 expose("cancel_video", controller.cancel_video, "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])
+expose("audit_video_claims", controller.audit_video_claims,
+       "Inspect local Colab capacity and terminal jobs with still-active claims for one saved plan.",
+       {"job_id": STR}, ["job_id"])
+expose("reconcile_video_claim", controller.reconcile_video_claim,
+       "Reconcile the exact terminal job's internal claim after a fresh Colab absence check. Never stops a session.",
+       {"job_id": STR, "claim_id": STR, "confirm": BOOL}, ["job_id", "claim_id", "confirm"])
 expose("review_runtime", controller.review_runtime, "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
        {"job_id": STR, "action": {"type": "string", "enum": ["inspect", "keep", "release"]}, "reason": STR},
        ["job_id", "action"])

@@ -23,6 +23,8 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 提交后给用户任务 ID 和状态查看方法。独立监控进程检查关键日志、超时和算力释放，完成钩子把成片保存到本机。用户询问时用 `video_status` 读一次。只有状态确认算力已释放时才这样报告。需要终止时使用 `cancel_video`，它只停止该作业的运行时。Colab 分配超时后，本地名称查不到仅表示映射缺失。核对提供商对该会话的终止回执，或在分配窗口结束后用服务端会话列表确认该名称已不存在。即使另一台已命名实例还在运行，也可以确认本作业的实例不存在。有未命名分配时继续保留待核查状态。
 
+本地容量已满时，先用 `audit_video_claims(job_id)` 查看占用作业、状态、年龄和相互矛盾的终态凭据。本地满额的工具错误与竞态中的 `admission_failed` 事件都表示该次尝试未发出云端分配请求。若账本仍保留已结束作业的内部占用，核对作业和占用 ID 后用 `reconcile_video_claim(job_id, claim_id, confirm=true)`。该操作仅查询原绑定账号的命名会话和服务端列表，验证作业运行时确已不存在后才更正本地租约、记录证据并释放本地位置。无法查实、活跃或未命名的分配继续占位。
+
 排队 hook 用 `configure_runtime(queue_hook="events")` 设置全局默认值，或在 `plan_video` 覆盖本次。提交前写入 `queue-hook.json`，记录开始分配、候选变化、重试、拿到实例或分配失败。最新状态从 `video_status` 的 `queue_hook` 和 `queue_hook_path` 读取，完整历史在 `events.jsonl`。`notify` 同样记录并在排队阶段结束时发本地通知，`off` 关闭排队 hook。实例分配成功后另看硬件和环境事件。
 
 排查连接时，分别核对 `Session READY`、远端 `gpu_verified` 和 `environment_ready`。已配置 WSL 的账号在 `auto` 和 `configured` 下使用已保存的 WSL 路由。`doctor(live=true)`、`check_colab_cli_update` 和 `colab_accounts(action="usage")` 支持显式 `cli_transport`。

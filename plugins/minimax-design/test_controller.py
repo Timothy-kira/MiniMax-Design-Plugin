@@ -33,8 +33,17 @@ ALLOCATION_DISCONNECT = (
 
 
 class Pool:
+    class CapacityError(RuntimeError):
+        pass
+
     def __init__(self):
         self.releases = []
+        self.claims = []
+
+    def status(self, *, provider, account_id, active_only=False):
+        identifiers = [claim["id"] for claim in self.claims]
+        usage = {"total": len(identifiers), "total_limit": 2, "active_claim_ids": identifiers}
+        return {"claims": self.claims, "usage": [usage]}
 
     def admit(self, **unused):
         return {"claim": {"id": "test-owned-claim"}}
@@ -789,6 +798,76 @@ class ControllerTests(unittest.TestCase):
         self.exercise(self.plan(), provider, "completed")
         self.assertTrue(provider.received_download_before_exec_exit)
 
+    def _active_claim(self, plan, job_id, claim_id="held", state="submitting"):
+        return {"id": claim_id, "provider": "colab", "account_id": plan["profile_id"],
+                "run_id": job_id, "notebook_ref": job_id, "thread_id": job_id, "state": state,
+                "accelerator": "gpu", "external": False, "created_at": time.time() - 10}
+
+    def test_full_local_pool_blocks_start_without_leaving_a_marker(self):
+        plan = self.plan()
+        self.pool.claims = [self._active_claim(plan, "h3-" + i * 24, i) for i in ("b", "c")]
+        path = self.job / "plan.json"
+        controller.save(path, plan)
+        with (patch.object(controller, "backend", return_value=(self.accounts, None, self.pool)),
+              patch.object(controller, "background") as background):
+            with self.assertRaisesRegex(RuntimeError, "2/2.*submitting.*No allocation request"):
+                controller.start_video(self.job.name, sha256(path), authorize_cloud=True)
+        self.assertFalse((self.job / "started").exists())
+        self.assertFalse((self.job / "queue-hook.json").exists())
+        background.assert_not_called()
+
+    def test_admission_race_reports_local_admission_failure_as_terminal_hook(self):
+        provider = ColabFixture()
+        plan = self.plan()
+        self.pool.claims = [self._active_claim(plan, "h3-" + i * 24, i) for i in ("b", "c")]
+        controller.emit_queue_hook(self.job, plan, "queued")
+        with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+              patch.object(self.pool, "admit", side_effect=self.pool.CapacityError),
+              patch.object(controller, "notify")):
+            with self.assertRaisesRegex(RuntimeError, "Local Colab admission"):
+                controller.run_worker(self.job, plan)
+            controller.finish(self.job, plan, "failed")
+        state = controller.status(self.job.name)
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(state["admission_failure"]["total"], 2)
+        self.assertEqual(state["queue_hook"]["phase"], "admission_failed")
+        self.assertTrue(state["queue_hook"]["terminal"])
+
+    def test_claim_reconciliation_requires_provider_absence_and_updates_the_exact_lease(self):
+        plan = self.plan()
+        job_id = self.job.name
+        session = job_id + "-1"
+        plan_path = self.job / "plan.json"
+        controller.save(plan_path, plan)
+        (self.job / "started").write_text(sha256(plan_path), encoding="utf-8")
+        claim = self._active_claim(plan, job_id)
+        self.pool.claims = [claim]
+        controller.save(self.job / "claim.json", claim)
+        controller.save(self.job / "lease.json", {"session": session, "released": False,
+                        "new_outcome": "unknown", "allocation_deadline": time.time() - 1})
+        controller.update(self.job, "failed", runtime_released=True,
+                          runtime_review={"session": session, "decision": "pending"})
+        status = {"exit_code": 0, "stdout": f"[colab] Session '{session}' not found.", "stderr": ""}
+        listing = {"exit_code": 0, "stdout": f"[{job_id}-2] another local assignment", "stderr": ""}
+        with (patch.object(controller, "backend", return_value=(self.accounts, None, self.pool)),
+              patch.object(controller, "identity") as identity):
+            identity.return_value = (self.accounts, SimpleNamespace(run_colab=lambda _, args, **kw:
+                                                     status if args[0] == "status" else listing), self.pool)
+            audit = controller.audit_video_claims(job_id)
+            self.assertTrue(audit["active_claims"][0]["inconsistent_release"])
+            with self.assertRaisesRegex(ValueError, "stays active"):
+                controller.reconcile_video_claim(job_id, claim["id"], confirm=True)
+            self.assertEqual(self.pool.releases, [])
+            self.assertFalse((self.job / "claim-release-evidence.json").exists())
+            listing["stdout"] = "[colab] No active sessions found on server."
+            with patch.object(self.pool, "release", wraps=self.pool.release) as release:
+                release.return_value = {"status": "released", "usage": {"total": 0}}
+                result = controller.reconcile_video_claim(job_id, claim["id"], confirm=True)
+                release.assert_called_once()
+        self.assertFalse(result["remote_task_stopped"])
+        self.assertTrue(controller.read_json(self.job / "lease.json")["released"])
+        self.assertEqual(controller.status(job_id)["runtime_review"]["decision"], "provider_absence_confirmed")
+
     def test_queue_hook_is_bound_before_the_monitor_and_records_allocation(self):
         provider = ColabFixture()
         plan = self.plan(gpus=["A100"]) | {"queue_hook": "events"}
@@ -800,7 +879,8 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(controller.read_json(hook)["phase"], "queued")
             return SimpleNamespace(pid=123)
 
-        with patch.object(controller, "background", side_effect=spawn):
+        with (patch.object(controller, "background", side_effect=spawn),
+              patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool))):
             started = controller.start_video(self.job.name, sha256(path), authorize_cloud=True)
         self.assertEqual(started["queue_hook_path"], str(hook))
         self.exercise(plan, provider, "completed")

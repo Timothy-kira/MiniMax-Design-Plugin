@@ -112,7 +112,7 @@ def main():
                 design_reads.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "start_video", "cancel_video", "resume_video", "review_runtime", "retry_cleanup",
-                "prepare_video_watch", "deliver_video_to_design",
+                "prepare_video_watch", "deliver_video_to_design", "reconcile_video_claim",
             }:
                 # Existing jobs have frozen plans; start/cancel/review retain FIFO ordering.
                 job_controls.submit(respond, packet)

@@ -609,6 +609,127 @@ def background(command, job, log_name):
                                         creationflags=base_flags, close_fds=True)
 
 
+def colab_capacity(plan, pool):
+    report = pool.status(provider="colab", account_id=plan["profile_id"], active_only=True)
+    usage = report["usage"][0]
+    slots = [{"claim_id": claim["id"], "job_id": claim["run_id"], "state": claim["state"],
+              "accelerator": claim["accelerator"], "external": claim["external"],
+              "age_seconds": max(0, int(time.time() - claim["created_at"]))} for claim in report["claims"]]
+    return {"total": usage["total"], "limit": usage["total_limit"], "active_claims": slots}
+
+
+def capacity_message(capacity):
+    holders = ", ".join(f"{slot['claim_id']} ({slot['job_id']}, {slot['state']}, {slot['accelerator']}, "
+                        f"{slot['age_seconds']}s)" for slot in capacity["active_claims"])
+    return (f"Local Colab admission occupied {capacity['total']}/{capacity['limit']}; "
+            f"active claims at check: {holders or 'none'}. No allocation request was submitted by this attempt.")
+
+
+def audit_video_claims(job_id):
+    """Inspect local claims for the account of one saved plan."""
+    plan = read_json(directory(job_id) / "plan.json")
+    _, _, pool = backend()
+    report = colab_capacity(plan, pool)
+    for slot in report["active_claims"]:
+        owned_job = slot["job_id"]
+        if slot["external"] or not JOB_ID.fullmatch(owned_job):
+            continue
+        job = directory(owned_job)
+        try:
+            state = read_json(job / "status.json")
+            lease = read_json(job / "lease.json") if (job / "lease.json").is_file() else {}
+            claim = read_json(job / "claim.json")
+            if claim["id"] != slot["claim_id"]:
+                slot["local_evidence"] = "claim_mismatch"
+                continue
+            slot["job_phase"] = state["phase"]
+            if state["phase"] in {"completed", "failed", "cancelled"}:
+                slot["terminal_job_with_active_claim"] = True
+                slot["runtime_released"] = state.get("runtime_released")
+                slot["lease_released"] = lease.get("released")
+                slot["review_decision"] = (state.get("runtime_review") or {}).get("decision")
+                slot["inconsistent_release"] = (slot["runtime_released"] is True
+                                                and (slot["lease_released"] is False
+                                                     or slot["review_decision"] == "pending"))
+                slot["evidence_paths"] = [str(job / name) for name in
+                                          ("status.json", "lease.json", "claim.json", "events.jsonl")
+                                          if (job / name).is_file()]
+        except (OSError, ValueError, KeyError, TypeError):
+            slot["local_evidence"] = "missing_or_invalid_job_receipt"
+    return report
+
+
+def reconcile_video_claim(job_id, claim_id, confirm=False):
+    """Release the exact terminal job's internal claim after a live read-only Colab check."""
+    if confirm is not True:
+        raise ValueError("Set confirm=true after reviewing the local audit and exact claim ID")
+    job = directory(job_id)
+    state = read_json(job / "status.json")
+    phase = state["phase"]
+    if phase not in {"completed", "failed", "cancelled"}:
+        raise ValueError("Claim reconciliation applies only to terminal jobs")
+    heartbeat = job / "monitor-heartbeat"
+    if heartbeat.exists() and time.time() - heartbeat.stat().st_mtime < 180:
+        raise ValueError("The job monitor was recently active; wait until it no longer owns cleanup")
+    plan_path = job / "plan.json"
+    plan_hash = sha256(plan_path)
+    if (job / "started").read_text(encoding="utf-8").strip() != plan_hash:
+        raise ValueError("The running plan no longer matches the approved plan")
+    plan = read_json(plan_path)
+    claim = read_json(job / "claim.json")
+    if claim["id"] != claim_id:
+        raise ValueError("Provide the claim ID recorded for this job")
+    lease_path = job / "lease.json"
+    lease = read_json(lease_path)
+    session = lease["session"]
+    review = state.get("runtime_review") or {}
+    if (not re.fullmatch(re.escape(job_id) + r"-[1-9][0-9]*", session)
+            or any(name and name != session for name in (state.get("session"), review.get("session")))
+            or not allocation_has_settled(lease)):
+        raise ValueError("The job's exact session or allocation deadline cannot be verified")
+
+    _, _, pool = backend()
+    report = pool.status(provider="colab", account_id=plan["profile_id"])
+    ownership = {"id": claim_id, "provider": "colab", "account_id": plan["profile_id"],
+                 "run_id": job_id, "notebook_ref": job_id, "thread_id": job_id, "external": False}
+    active_ids = set(report["usage"][0]["active_claim_ids"])
+    if not any(all(item.get(k) == v for k, v in ownership.items()) for item in report["claims"]):
+        raise ValueError("The ledger claim does not match the frozen Colab job")
+    if claim_id not in active_ids:
+        return {"status": "already_terminal", "claim_id": claim_id}
+
+    _, transport, _ = identity(plan, job)
+    account = plan["account"]
+    named = transport.run_colab(account, ["status", "-s", session], timeout_seconds=15)
+    sessions = transport.run_colab(account, ["sessions"], timeout_seconds=20)
+    absence = provider_session_absence(sessions, session)
+    has_sibling = any(line.startswith(f"[{job_id}-")
+                      for line in clean_cli_text(sessions.get("stdout")).splitlines())
+    if not explicit_session_missing(named, session) or not absence or has_sibling:
+        raise ValueError("Colab did not confirm all assignments for this job are absent; the claim stays active")
+    if (read_json(job / "status.json") != state or read_json(lease_path) != lease
+            or sha256(plan_path) != plan_hash or read_json(job / "claim.json") != claim):
+        raise ValueError("Local job records changed during the provider check; audit again")
+    receipt_path = job / "claim-release-evidence.json"
+    save(receipt_path, {"checked_at": time.time(), "job_id": job_id, "claim_id": claim_id, "session": session,
+                        "terminal_phase": phase, "named_session_status": "not_found",
+                        "server_sessions": absence, "previous_lease_released": lease["released"],
+                        "previous_runtime_released": state.get("runtime_released"),
+                        "previous_review_decision": review.get("decision")})
+    save(lease_path, {**lease, "released": True, "release_evidence": absence})
+    corrections = {"runtime_released": True, "claim_release_evidence": str(receipt_path)}
+    if review.get("decision") == "pending":
+        corrections["runtime_review"] = {**review, "decision": "provider_absence_confirmed"}
+    update(job, phase, **corrections)
+    result = pool.release(claim_id, phase, job_id, evidence={
+        "confirmed": True, "source": "provider", "reference": str(receipt_path),
+        "observed_state": phase, "remote_request_issued": True,
+    })
+    log_event(job, "claim_reconciled", claim_id=claim_id, session=session, evidence=absence)
+    return {"status": result["status"], "claim_id": claim_id, "usage": result["usage"],
+            "evidence_path": str(receipt_path), "remote_task_stopped": False}
+
+
 def start_video(job_id, plan_sha256, authorize_cloud):
     job = directory(job_id)
     if authorize_cloud is not True:
@@ -616,6 +737,10 @@ def start_video(job_id, plan_sha256, authorize_cloud):
     if sha256(job / "plan.json") != plan_sha256:
         raise ValueError("Plan mismatch. Use its exact plan_sha256.")
     plan = read_json(job / "plan.json")
+    _, _, pool = backend()
+    capacity = colab_capacity(plan, pool)
+    if capacity["total"] >= capacity["limit"]:
+        raise RuntimeError(capacity_message(capacity))
     with (job / "started").open("x", encoding="utf-8") as receipt:
         receipt.write(plan_sha256)
         receipt.flush()
@@ -708,7 +833,7 @@ def emit_queue_hook(job, plan, phase, **fields):
     mode = plan.get("queue_hook", "events")
     if mode == "off":
         return
-    terminal = phase in {"allocated", "allocation_failed", "queue_failed", "queue_cancelled"}
+    terminal = phase in {"allocated", "allocation_failed", "admission_failed", "queue_failed", "queue_cancelled"}
     event = {"phase": phase, "terminal": terminal, **fields}
     log_event(job, "queue_hook", **event)
     save(job / "queue-hook.json", {"job_id": job.name, "at": time.time(), **event})
@@ -1140,8 +1265,14 @@ def _run_worker(job, plan, run_log):
         profile = data["accounts"].get(plan["account"])
         if not profile or snapshot_profile(profile) != plan["profile_fingerprint"]:
             raise RuntimeError("Colab account changed during admission")
-        claim = pool.admit(provider="colab", account_id=plan["profile_id"], notebook_ref=job.name,
-                           run_id=job.name, accelerator="gpu", thread_id=job.name)["claim"]
+        try:
+            claim = pool.admit(provider="colab", account_id=plan["profile_id"], notebook_ref=job.name,
+                               run_id=job.name, accelerator="gpu", thread_id=job.name)["claim"]
+        except pool.CapacityError as error:
+            capacity = colab_capacity(plan, pool)
+            update(job, "admission_failed", admission_failure=capacity)
+            log_event(job, "admission_failed", **capacity)
+            raise RuntimeError(capacity_message(capacity)) from error
         save(job / "claim.json", claim)
 
     def call(arguments, timeout, **options):
@@ -1339,6 +1470,7 @@ def _run_worker(job, plan, run_log):
             raise RuntimeError("Colab allocation failed or its outcome could not be verified. Check run.log.")
         if rejected_gpu:
             continue
+        pool.update(claim["id"], "running", job.name)
         check_cancel()
         if time.time() > deadline - COLAB_PREFLIGHT_RESERVE:
             raise TimeoutError("Video job has insufficient time for Colab preflight after allocation")
@@ -1731,11 +1863,23 @@ def finish(job, plan, outcome, *, reviewed_session=None, **fields):
     hook_path = job / "queue-hook.json"
     if outcome in {"failed", "cancelled"} and hook_path.is_file() and not read_json(hook_path)["terminal"]:
         state = read_json(state_path) if state_path.exists() else {}
-        failure = state.get("allocation_failure") or {}
-        emit_queue_hook(job, plan, "queue_cancelled" if outcome == "cancelled" else "allocation_failed",
-                        **{k: failure[k] for k in ("kind", "http_status") if k in failure})
+        if outcome == "cancelled":
+            emit_queue_hook(job, plan, "queue_cancelled")
+        elif state.get("admission_failure"):
+            emit_queue_hook(job, plan, "admission_failed", **state["admission_failure"])
+        elif failure := state.get("allocation_failure"):
+            emit_queue_hook(job, plan, "allocation_failed",
+                            **{k: failure[k] for k in ("kind", "http_status") if k in failure})
+        else:
+            emit_queue_hook(job, plan, "queue_failed", kind="worker_failed", last_phase=last_phase)
     released = not lease or lease["released"]
     if outcome == "failed" and not released and reviewed_session != lease["session"]:
+        if claim_path.is_file() and lease["new_outcome"] == "unknown":
+            try:
+                _, _, pool = backend()
+                pool.update(read_json(claim_path)["id"], "unknown", job.name)
+            except Exception as error:
+                log_event(job, "claim_update_error", error_type=type(error).__name__)
         update(job, "review_pending", runtime_released=False, outcome=outcome,
                runtime_review={"session": lease["session"], "last_phase": last_phase,
                                "new_outcome": lease["new_outcome"], "decision": "pending"}, **fields)
