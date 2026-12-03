@@ -352,6 +352,7 @@ class ControllerTests(unittest.TestCase):
                             executable="/opt/colab/bin/colab")
         with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
               patch.object(controller.managed_cli, "supports", return_value=True) as native_available,
+              patch.object(controller.managed_cli, "WSLExecCLI", return_value=provider) as wsl_cli,
               patch.object(controller, "notify")):
             reply = server.dispatch({"method": "tools/call", "params": {"name": "plan_video", "arguments": {
                 "prompt": "A sample sequence", "preflight_only": True, "gpus": ["A100"], "cli_transport": "configured",
@@ -365,6 +366,7 @@ class ControllerTests(unittest.TestCase):
             controller.run_worker(job, plan)
             controller.finish(job, plan, "completed")
             native_available.assert_not_called()
+            self.assertEqual(wsl_cli.call_args_list, [unittest.mock.call(provider), unittest.mock.call(provider)])
             self.assertEqual(controller.status(job.name)["cli_transport"], "configured")
         self.assertEqual([call[0] for call in provider.calls], ["whoami", "new", "exec", "whoami", "stop"])
         self.assertEqual(controller.read_json(job / "bound-cli.json"), {"version": "legacy"})
@@ -426,6 +428,20 @@ class ControllerTests(unittest.TestCase):
                 else:
                     self.assertNotIn("cli_version", result)
                     self.assertEqual(provider.calls, [["whoami"]])
+
+    def test_live_doctor_reports_conditional_websocket_policy_for_compatible_wsl_route(self):
+        provider = ColabFixture()
+        self.profile.update(verified_email=provider.email, transport="wsl")
+        transport = SimpleNamespace(doctor=lambda _name: {"status": "ready_for_identity_check"})
+        with (patch.object(controller, "backend", return_value=(self.accounts, transport, self.pool)),
+              patch.object(controller.managed_cli, "configured", return_value=provider) as configured,
+              patch.object(controller.managed_cli, "WSLExecCLI", ColabFixture)):
+            result = controller.doctor("test", live=True, cli_transport="configured")
+            self.assertEqual(result["cli_route"]["kernel_websocket_policy"], "child_compat_if_jupyter_0.9.0")
+            configured.assert_called_once_with(transport, self.profile)
+            provider.cli_version = "0.8.1"
+            result = controller.doctor("test", live=True, cli_transport="configured")
+            self.assertNotIn("kernel_websocket_policy", result["cli_route"])
 
     def test_auto_and_configured_transport_keep_saved_wsl_profile(self):
         provider = ColabFixture()
@@ -727,12 +743,14 @@ class ControllerTests(unittest.TestCase):
         plan = self.plan()
         controller.save(self.job / "bound-cli.json", {"version": "legacy"})
         with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
-              patch.object(controller.managed_cli, "supports", return_value=True) as native_available):
+              patch.object(controller.managed_cli, "supports", return_value=True) as native_available,
+              patch.object(controller.managed_cli, "WSLExecCLI", return_value=provider) as wsl_cli):
             self.assertIs(controller.identity(plan, self.job)[1], provider)
             self.profile["executable"] = "/different/bin/colab"
             with self.assertRaisesRegex(RuntimeError, "profile changed after planning"):
                 controller.identity(plan, self.job)
             native_available.assert_not_called()
+            wsl_cli.assert_called_once_with(provider)
         self.assertEqual(provider.calls, [["whoami"]])
 
     def test_selected_turbo_loads_the_lora_and_steps(self):
@@ -954,6 +972,17 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(entry["session"], self.job.name + "-1")
         self.assertTrue(entry["terminal"])
 
+    def test_only_exact_pre_script_receipt_authorizes_render_retry(self):
+        receipt = "H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable"
+        accepted = {"exit_code": 75, "stdout": "", "stderr": f"warning\n  {receipt} \r\n"}
+        self.assertTrue(controller.exec_connection_lost(accepted))
+        self.assertTrue(controller.disconnected_in_exec_prelude(accepted))
+        for reply in (accepted | {"exit_code": 1}, accepted | {"stdout": receipt, "stderr": ""},
+                      accepted | {"stderr": f"unknown tool output: {receipt}"}):
+            with self.subTest(reply=reply):
+                self.assertFalse(controller.exec_connection_lost(reply))
+                self.assertFalse(controller.disconnected_in_exec_prelude(reply))
+
     def test_exec_prelude_disconnect_retries_only_on_the_same_idle_runtime(self):
         provider = ColabFixture()
         original = provider.run_colab
@@ -966,7 +995,8 @@ class ControllerTests(unittest.TestCase):
                 if not config.get("preflight_only"):
                     disconnected = True
                     provider.calls.append(argv[:])
-                    return {"exit_code": 1, "stdout": "", "stderr": EXEC_PRELUDE_DISCONNECT}
+                    return {"exit_code": 75, "stdout": "",
+                            "stderr": "H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable\n"}
             return original(account, argv, timeout_seconds, stdin, on_output)
 
         with patch.object(provider, "run_colab", side_effect=interrupt):
@@ -1276,9 +1306,11 @@ class ControllerTests(unittest.TestCase):
         ref1 = self.root / "ref1.png"
         ref2_v1 = self.root / "ref2_v1.png"
         ref2_v2 = self.root / "ref2_v2.png"
+        removed_ref = self.root / "removed.png"
         ref1.write_bytes(b"unchanged-ref-1")
         ref2_v1.write_bytes(b"ref-2-version-1")
         ref2_v2.write_bytes(b"ref-2-version-2")
+        removed_ref.write_bytes(b"removed-reference")
         provider = ColabFixture()
         plan = self.plan(gpus=["A100"], segments=[
             {"id": "seg1", "prompt": "v1", "seconds": 5},
@@ -1287,6 +1319,7 @@ class ControllerTests(unittest.TestCase):
         plan["candidates"][0]["uploads"] = [
             {"name": "reference-1.png", "local_path": str(ref1), "sha256": sha256(ref1)},
             {"name": "reference-2.png", "local_path": str(ref2_v1), "sha256": sha256(ref2_v1)},
+            {"name": "reference-3.png", "local_path": str(removed_ref), "sha256": sha256(removed_ref)},
         ]
         controller.save(self.job / "plan.json", plan)
         replacement = json.loads(json.dumps(plan))
@@ -1310,6 +1343,10 @@ class ControllerTests(unittest.TestCase):
         uploaded_names = [Path(args[4]).name for args in upload_calls]
         self.assertEqual(uploaded_names, [".upload-bundle.tar", "reference-2.png"])
         self.assertEqual(Path(upload_calls[-1][3]).name, "ref2_v2.png")
+        self.assertEqual(provider.generation_configs[0]["reference_uploads"], [
+            {"name": "reference-1.png", "sha256": sha256(ref1)},
+            {"name": "reference-2.png", "sha256": sha256(ref2_v2)},
+        ])
 
     def test_late_timeout_preserves_success_when_both_outputs_are_verified(self):
         provider = ColabFixture()

@@ -29,6 +29,10 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 排查连接时，分别核对 `Session READY`、远端 `gpu_verified` 和 `environment_ready`。`doctor(live=true)` 报告实际选路。若返回 `wsl_localhost_proxy_not_mirrored`，说明 WSL 报告 localhost 代理未镜像。这个告警本身无法证明 Jupyter 连接中断的原因。`check_colab_cli_update` 和 `colab_accounts(action="usage")` 也支持显式 `cli_transport`。
 
+配置为 WSL、指向 venv 的 `bin/colab` 且未设置显式网络路由时，插件检查子进程里的官方 CLI 版本。仅 `google-colab-cli 0.8.0` 与 `jupyter-kernel-client 0.9.0` 组合启用握手兼容。若 `doctor(live=true)` 显示 `kernel_websocket_policy=child_compat_if_jupyter_0.9.0`，表示此路径符合条件，Jupyter 依赖版本在每次启动时检查。握手等到打开、监听结束或总时限内的最多 60 秒。运行时 REST 请求沿用原有超时。WebSocket 发出 ping 后最多等待 20 秒的 pong。切换工作目录的前导断连时关闭本地 Jupyter 通道，保留原 VM 和内核供作业恢复。
+
+排查慢握手时，用同一已绑定路线和独立 CPU 会话跑短 `exec`，分别记录内核 REST、WebSocket 握手、实际运行回执和清理回执。`Starting the kernel client…` 在冷内核上可能早于 REST 创建，不能直接当作握手起点。若回执为 `H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable` 且退出码为 75，正式脚本尚未提交，作业可以走原会话的有界重连。提交后的断线按最后一条有效远端回执处理。
+
 `events.jsonl` 中的 `preflight_started`、`gpu_verified`、`preflight_ready`、`environment_setup_started`、`environment_ready`、`assets_ready` 与 `setup_failed` 可供后台流程订阅。环境与权重各自完成时立即发事件。用 `setup_failed.stage` 区分环境安装与权重准备，再从任务运行日志定位具体报错。
 
 需要调试 LoRA、提示词或局部更换参考素材时，让 `plan_video` 带 `hold_for_generation: true`，用 `start_video` 开始准备。进入 `awaiting_generation` 后，可用 `resume_video` 提交原计划，或提交同账号、同底模的新计划（支持增补 LoRA、修改分镜或只替换部分参考图/参考视频）。两次调用共用同一台 Colab VM，继续使用已准备的动态权重和 Python 环境，按 `sha256` 增量对比仅上传发生变化的参考素材并清理已移除的旧参考文件，未改动的参考素材直接复用远端副本。生成后的取回、校验和释放仍由同一个作业负责。

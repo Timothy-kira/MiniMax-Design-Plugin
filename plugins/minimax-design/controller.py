@@ -418,12 +418,12 @@ def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
             or (cli_transport == "configured" and bound not in (None, "legacy"))):
         raise RuntimeError("The saved Colab CLI binding conflicts with the planned transport")
     if bound == "legacy":
-        return legacy, "legacy"
+        return managed_cli.configured(legacy, profile), "legacy"
     if bound:
         return managed_cli.NativeCLI(ROOT, profile, bound, legacy), bound
     if cli_transport == "configured" or (cli_transport == "auto" and (
             profile["transport"] == "wsl" or profile.get("network_route_spec"))):
-        return legacy, "legacy"
+        return managed_cli.configured(legacy, profile), "legacy"
     if profile.get("network_route_spec"):
         raise RuntimeError("Native Colab CLI cannot use this profile's explicitly configured network route")
     if managed_cli.supports(profile):
@@ -439,7 +439,7 @@ def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
                 continue
     if cli_transport == "native" or (os.name == "nt" and profile["transport"] == "native"):
         raise RuntimeError("The native CLI could not verify this account. Check ADC and the official CLI version.")
-    return legacy, "legacy"
+    return managed_cli.configured(legacy, profile), "legacy"
 
 
 def checked_cli(profile, accounts, legacy, bound=None, *, cli_transport, timeout, diagnostics=None):
@@ -500,6 +500,8 @@ def doctor(name="", live=False, cli_transport="auto"):
             cli_version = parse_cli_version(version_reply["stdout"]) if version_reply["exit_code"] == 0 else ""
             if cli_version or selected != "legacy":
                 result["cli_version"] = cli_version or selected
+            if selected == "legacy" and cli_version == "0.8.0" and isinstance(client, managed_cli.WSLExecCLI):
+                result["cli_route"]["kernel_websocket_policy"] = "child_compat_if_jupyter_0.9.0"
             if selected != "legacy":
                 result.update(status="ready", cli_installed=True, adc_file_exists=True)
             elif result.get("status") == "ready_for_identity_check":
@@ -1124,12 +1126,23 @@ else:
     return {"outputs": [], "can_resume": False}
 
 
+def websocket_unavailable_before_script(reply):
+    return reply["exit_code"] == managed_cli.PRE_SCRIPT_EXIT_CODE and any(
+        line.strip() == managed_cli.PRE_SCRIPT_MARKER
+        for line in clean_cli_text(reply.get("stderr")).splitlines()
+    )
+
+
 def exec_connection_lost(reply):
+    if websocket_unavailable_before_script(reply):
+        return True
     text = clean_cli_text(reply.get("stderr", "") + "\n" + reply.get("stdout", ""))
     return reply["exit_code"] != 0 and "RuntimeError: Connection was lost." in text
 
 
 def disconnected_in_exec_prelude(reply):
+    if websocket_unavailable_before_script(reply):
+        return True
     text = clean_cli_text(reply.get("stderr", "") + "\n" + reply.get("stdout", ""))
     return (exec_connection_lost(reply) and re.search(r"execution\.py:\d+ in exec_command", text) is not None
             and "os.makedirs('/content', exist_ok=True)" in text)
@@ -1406,22 +1419,21 @@ def generation_config(job, plan, item, nonce):
     remote_config = {**plan["runtime_options"], "job_id": job.name, "nonce": nonce, "gpu": item["gpu"],
                      "min_vram_gib": item["min_vram_gib"], "min_ram_gib": item["min_ram_gib"],
                      "comfy_revision": plan["comfy_revision"], "timeout_seconds": plan["timeout_seconds"],
-                     "setup_timeout_seconds": plan["setup_timeout_seconds"],
-                     "assets": item["assets"], "reference_uploads": item["uploads"],
-                     "audio_mode": plan.get("audio_mode", "generated")}
-    workflow_keys = ("segments",) if "segments" in item else ("graph", "output_node")
-    remote_config.update({key: item[key] for key in workflow_keys})
-    remote_config["reference_uploads"] = [{k: ref[k] for k in ("name", "sha256")}
-                                            for ref in item["uploads"] if ref["name"].startswith("reference-")]
+                     "setup_timeout_seconds": plan["setup_timeout_seconds"]}
+    apply_generation_inputs(remote_config, item, plan)
     return remote_config
 
 
-def apply_replacement(remote_config, replacement, active_plan):
+def apply_generation_inputs(remote_config, candidate, active_plan):
     for key in ("segments", "graph", "output_node"):
         remote_config.pop(key, None)
-        if key in replacement:
-            remote_config[key] = replacement[key]
-    remote_config["assets"] = replacement["assets"]
+    workflow_keys = ("segments",) if "segments" in candidate else ("graph", "output_node")
+    remote_config.update({key: candidate[key] for key in workflow_keys})
+    remote_config["assets"] = candidate["assets"]
+    remote_config["reference_uploads"] = [
+        {"name": ref["name"], "sha256": ref["sha256"]}
+        for ref in candidate["uploads"] if ref["name"].startswith("reference-")
+    ]
     remote_config["audio_mode"] = active_plan.get("audio_mode", "generated")
 
 
@@ -1456,7 +1468,7 @@ def run_review_resume_worker(job, plan, request):
         remote_config.update(cache_dir=f"/content/drive/MyDrive/{drive}", local_environment=True)
     if plan.get("hold_for_generation"):
         replacement = replacement_candidate(plan, active_plan, item["gpu"], item["variant"])
-        apply_replacement(remote_config, replacement, active_plan)
+        apply_generation_inputs(remote_config, replacement, active_plan)
 
     _, transport, pool = identity(plan, job)
     claim_id = read_json(job / "claim.json")["id"]
@@ -1664,8 +1676,7 @@ def _run_worker(job, plan, run_log):
             initial["assets"] = []
         result = remote_exec(initial, 35)
         if (result["exit_code"] != 0 and not markers.get("failed") and not markers.get("preflight_ready")
-                and (result["exit_code"] == 124
-                     or "Connection was lost" in (result["stdout"] + "\n" + result["stderr"]))
+                and (result["exit_code"] == 124 or exec_connection_lost(result))
                 and time.time() < deadline - 45):
             check_cancel()
             log_event(job, "preflight_retry", session=session, exit_code=result["exit_code"])
@@ -1807,7 +1818,7 @@ def _run_worker(job, plan, run_log):
                         "Remove stale reference inputs")
             changed_uploads = [ref for ref in replacement["uploads"] if previous_uploads.get(ref["name"]) != ref["sha256"]]
             upload_inputs(changed_uploads)
-            apply_replacement(remote_config, replacement, active_plan)
+            apply_generation_inputs(remote_config, replacement, active_plan)
             update(job, "resume_accepted", replacement_plan_id=request["job_id"], loras=active_plan.get("loras", {}),
                    segments=active_plan.get("segments", []), audio_mode=remote_config["audio_mode"],
                    continuation=active_plan.get("continuation", "independent"), takes=active_plan.get("takes", 1))

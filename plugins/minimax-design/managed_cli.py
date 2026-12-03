@@ -1,17 +1,168 @@
-"""Use the official versioned Colab CLI natively when a local ADC file is available."""
+"""Launch the official Colab CLI with isolated credentials and bounded execution."""
+from functools import partial
+from importlib.metadata import PackageNotFoundError
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from urllib.request import urlopen
 
 BASELINE = "0.8.0"
 VERSION = re.compile(r"\d+\.\d+\.\d+")
+EXEC_PRELUDE = "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"
+PRE_SCRIPT_EXIT_CODE = 75
+PRE_SCRIPT_MARKER = "H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable"
+
+
+class PreludeWebsocketUnavailable(RuntimeError):
+    """The official exec command has yet to submit the caller's script."""
+
+
+def install_exec_compat(timeout_seconds):
+    """Harden the known Jupyter client pair in this disposable CLI child."""
+    from importlib.metadata import version
+
+    try:
+        if (version("google-colab-cli"), version("jupyter-kernel-client")) != ("0.8.0", "0.9.0"):
+            return False
+    except PackageNotFoundError:
+        return False
+
+    import websocket
+    from colab_cli.runtime import ColabRuntime
+    from jupyter_kernel_client import wsclient
+
+    client_type = wsclient.KernelWebSocketClient
+    start_channels = client_type.start_channels
+    run_websocket = client_type._run_websocket
+    execute_code = ColabRuntime.execute_code
+    connect_deadline = time.monotonic() + timeout_seconds - 6
+
+    def start_with_handshake(client, *args, **kwargs):
+        # The manager has already completed REST startup. Only extend the
+        # readiness wait, ending early if the websocket listener has exited.
+        deadline = min(connect_deadline, time.monotonic() + 60)
+        ready = client.connection_ready
+        original_wait = ready.wait
+
+        def wait_for_open(timeout):
+            while client.connection_thread.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or original_wait(min(0.1, remaining)):
+                    break
+            return ready.is_set()
+
+        ready.wait = wait_for_open
+        try:
+            start_channels(client, *args, **kwargs)
+        finally:
+            del ready.wait
+
+    def run_with_ping_timeout(client):
+        socket = client.kernel_socket
+        if socket is not None and client.ping_interval:
+            socket.run_forever = partial(socket.run_forever, ping_timeout=min(20, client.ping_interval / 2))
+        run_websocket(client)
+
+    def execute_with_prelude_cleanup(runtime, code, *args, **kwargs):
+        if runtime._kernel_client is not None or code != EXEC_PRELUDE:
+            return execute_code(runtime, code, *args, **kwargs)
+        try:
+            # Let the official CLI persist any newly allocated kernel ID first.
+            # After this check, this invocation can submit only the CLI prelude.
+            client = runtime.kernel_client._manager.client
+            if not client.connection_ready.is_set():
+                raise PreludeWebsocketUnavailable()
+            return execute_code(runtime, code, *args, **kwargs)
+        except Exception as error:
+            disconnected = (isinstance(error, (PreludeWebsocketUnavailable, websocket.WebSocketConnectionClosedException))
+                            or (type(error) is RuntimeError and str(error) == "Connection was lost."))
+            # Stop local channels only. The VM and kernel belong to the job.
+            if disconnected and runtime._kernel_client is not None:
+                runtime._kernel_client._manager.client.timeout = 1
+            runtime.stop()
+            if disconnected:
+                raise PreludeWebsocketUnavailable() from error
+            raise
+
+    # In 0.9.0 this module's Thread constructs only the websocket listener.
+    wsclient.Thread = partial(wsclient.Thread, daemon=True)
+    client_type.start_channels = start_with_handshake
+    client_type._run_websocket = run_with_ping_timeout
+    ColabRuntime.execute_code = execute_with_prelude_cleanup
+    return True
+
+
+def wsl_exec(timeout_seconds, executable, args):
+    from importlib.metadata import distribution
+
+    cli = Path(executable).resolve()
+    python = cli.with_name("python")
+    if not python.is_file() or not (cli.parent.parent / "pyvenv.cfg").is_file():
+        os.execv(executable, [executable, *args])
+    if Path(sys.executable) != python:
+        os.execv(str(python), [str(python), "-I", "-B", "-u", str(Path(__file__).resolve()),
+                             "--wsl-exec", str(timeout_seconds), executable, *args])
+    package = distribution("google-colab-cli")
+    script = next(iter(package.entry_points.select(group="console_scripts", name="colab")), None)
+    if (not cli.is_file()
+            or not Path(package.locate_file("")).resolve().is_relative_to(Path(sys.prefix).resolve())
+            or not script or script.value != "colab_cli.cli:main"):
+        raise ValueError("The WSL venv must contain the official Colab CLI entry point")
+    install_exec_compat(timeout_seconds)
+    sys.argv[:] = [executable, *args]
+    try:
+        return script.load()()
+    except PreludeWebsocketUnavailable:
+        print(PRE_SCRIPT_MARKER, file=sys.stderr, flush=True)
+        return PRE_SCRIPT_EXIT_CODE
+
+
+def wsl_exec_supported(profile):
+    path = PurePosixPath(profile.get("executable") or "")
+    return (profile["transport"] == "wsl" and not profile.get("network_route_spec")
+            and path.is_absolute() and path.name == "colab" and path.parent.name == "bin")
+
+
+def configured(legacy, profile):
+    return WSLExecCLI(legacy) if wsl_exec_supported(profile) else legacy
+
+
+class WSLExecCLI:
+    def __init__(self, legacy):
+        self.legacy = legacy
+
+    def run_colab(self, account, argv, timeout_seconds=60, stdin=None, on_output=None, allocation_id=None):
+        if not argv or argv[0] != "exec" or allocation_id is not None:
+            return self.legacy.run_colab(account, argv, timeout_seconds=timeout_seconds,
+                                         stdin=stdin, on_output=on_output, allocation_id=allocation_id)
+        profile = self.legacy.colab_accounts.resolve(account)
+        if not wsl_exec_supported(profile):
+            return self.legacy.run_colab(account, argv, timeout_seconds=timeout_seconds,
+                                         stdin=stdin, on_output=on_output)
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 43200:
+            raise ValueError("Colab CLI timeout must be an integer from 1 to 43200 seconds")
+        if stdin is not None and (not isinstance(stdin, str) or len(stdin.encode()) > self.legacy.MAX_STDIN_BYTES):
+            raise ValueError("Remote stdin must be text within the fixed 16 MiB bound")
+        arguments = self.legacy._validate_argv(profile, argv, stdin)
+        command, env = self.legacy.build_process(profile, arguments)
+        if not self.legacy._credential_present(profile) or not profile.get("verified_email"):
+            return {"exit_code": 78, "stdout": "", "stderr": "Exec requires the verified Colab ADC profile"}
+
+        executable = profile["executable"]
+        position = command.index(executable, command.index("--exec") + 1)
+        command[position:position] = [
+            "python3", "-I", "-B", "-u",
+            self.legacy.target_path(profile, str(Path(__file__).resolve())),
+            "--wsl-exec", str(timeout_seconds),
+        ]
+        return self.legacy._run_process(profile, arguments, command, env, timeout_seconds, stdin, on_output)
 
 
 def latest():
@@ -168,4 +319,6 @@ class NativeCLI:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--wsl-exec":
+        sys.exit(wsl_exec(int(sys.argv[2]), sys.argv[3], sys.argv[4:]))
     sys.exit(run_installed(sys.argv[1], sys.argv[2:]))
