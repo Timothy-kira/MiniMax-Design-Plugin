@@ -18,7 +18,7 @@ Use this Skill when the user wants a character's emotional acting to feel more n
 
 ## References
 
-Use the bundled references for the detailed writing system:
+Start with the current shot, its trigger, and its duration. For a revision, reuse the confirmed acting notes and open only the reference needed for the unresolved question (for example, the tempo guide for a pause or the muscle library for a visible reaction). Consult additional references when the shot calls for them:
 
 - `references/source-notes.md`
 - `references/performance-prototype-library.md`

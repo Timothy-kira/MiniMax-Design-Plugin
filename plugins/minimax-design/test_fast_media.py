@@ -1,0 +1,257 @@
+"""Exercise the local editing helpers with actual packets and decoded pixels."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/fast_media.py"
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
+FFMPEG = (
+    os.environ.get("FFMPEG_BINARY")
+    or shutil.which("ffmpeg")
+    or (imageio_ffmpeg.get_ffmpeg_exe() if imageio_ffmpeg else None)
+)
+try:
+    import av
+except ImportError:
+    av = None
+HAS_PROBE = bool(os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe") or av)
+
+
+@unittest.skipUnless(FFMPEG, "FFmpeg required for packet and pixel comparisons")
+class FastMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.video = self.base / "source video.mp4"
+        self.ff(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x96:r=24:d=2",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            self.video,
+        )
+
+    def ff(self, *args):
+        return subprocess.check_output(
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, args)], timeout=20
+        )
+
+    def cli(self, *args, ok=True):
+        ret = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPT), *map(str, args)],
+            capture_output=True,
+            timeout=35,
+            encoding="utf8",
+            env={**os.environ, "FFMPEG_BINARY": FFMPEG},
+        )
+        if ok:
+            self.assertEqual(ret.returncode, 0, ret.stderr)
+            return json.loads(ret.stdout)
+        self.assertNotEqual(ret.returncode, 0)
+        return ret.stderr
+
+    def test_preview_orders_original_indices_and_rejects_partial_result(self):
+        directory = self.base / "preview"
+        self.assertEqual(
+            self.cli("frames", self.video, directory, 13, 3, 13, "--width", 160)["frame_indices"],
+            [3, 13],
+        )
+        for frame in (3, 13):
+            p = directory / f"frame-{frame:08d}.png"
+            self.assertEqual(
+                self.ff("-i", p, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"),
+                self.ff(
+                    "-i",
+                    self.video,
+                    "-vf",
+                    f"select=eq(n\\,{frame})",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ),
+            )
+        bad = self.base / "out of range"
+        self.cli("frames", self.video, bad, 5, 300, ok=False)
+        self.assertEqual(list(bad.glob("*.png")), [])
+
+    def test_clean_segment_reuse_and_edit_invalidation(self):
+        target = self.base / "cut.mp4"
+        cache = self.base / "cache"
+
+        def render(start):
+            return self.cli(
+                "segment",
+                self.video,
+                target,
+                "--encoder",
+                "libx264",
+                "--start",
+                start,
+                "--duration",
+                "0.5",
+                "--cache",
+                cache,
+            )
+
+        self.assertEqual(render(0)["cache"], "stored")
+        first = target.read_bytes()
+        self.assertEqual(render(0)["cache"], "hit")
+        self.assertEqual(target.read_bytes(), first)
+        self.assertEqual(render("0.5")["cache"], "stored")
+        self.assertNotEqual(target.read_bytes(), first)
+        previous = target.read_bytes()
+        self.cli("segment", self.video, target, "--encoder", "libx264", "--start", "9", ok=False)
+        self.assertEqual(target.read_bytes(), previous)
+        self.cli("segment", self.video, self.video, ok=False)
+
+    def test_ass_revisions_burn_at_their_own_times(self):
+        ass = self.base / "replace captions.ass"
+        output = self.base / "captioned.mp4"
+
+        def render_at(start, end):
+            ass.write_text(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 160\nPlayResY: 96\n"
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
+                "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                "Style: Default,Arial,18,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+                "0,0,0,0,100,100,0,0,1,1,0,2,0,0,0,1\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                f"Dialogue: 0,{start},{end},Default,,0,0,0,,{{\\p1}}m 0 0 l 90 0 90 24 0 24\n",
+                encoding="utf8",
+            )
+            self.assertEqual(
+                self.cli(
+                    "segment",
+                    self.video,
+                    output,
+                    "--duration",
+                    "1",
+                    "--ass",
+                    ass,
+                    "--encoder",
+                    "libx264",
+                    "--cache",
+                    self.base / "cache",
+                )["cache"],
+                "off",
+            )
+            # Count bright pixels in the drawn caption, independent of installed font names.
+            frame = self.ff(
+                "-i",
+                output,
+                "-vf",
+                "select=eq(n\\,2),crop=80:12:40:78",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "-",
+            )
+            return sum(value > 235 for value in frame)
+
+        self.assertGreater(
+            render_at("0:00:00.00", "0:00:00.40"), render_at("0:00:00.50", "0:00:00.90") + 300
+        )
+
+    def test_png_applies_only_during_cue_and_pixels_match_looping_reference(self):
+        image = self.base / "coloured overlay.png"
+        self.ff("-f", "lavfi", "-i", "color=red:s=20x20", "-frames:v", "1", "-threads", "1", image)
+        cues = self.base / "cues.json"
+        cues.write_text(
+            json.dumps([dict(path=image.name, start=0.25, end=0.75, fade_in=0.08, fade_out=0.1)]),
+            encoding="utf8",
+        )
+        output = self.base / "composite.mp4"
+        self.cli(
+            "segment",
+            self.video,
+            output,
+            "--duration",
+            "1",
+            "--cues",
+            cues,
+            "--fps",
+            "24",
+            "--encoder",
+            "libx264",
+        )
+        reference = self.base / "reference.mp4"
+        self.ff(
+            "-t",
+            "1",
+            "-i",
+            self.video,
+            "-loop",
+            "1",
+            "-framerate",
+            "24",
+            "-i",
+            image,
+            "-filter_complex_threads",
+            "4",
+            "-filter_complex",
+            "[1:v]format=rgba,fade=t=in:st=0.25:d=0.08:alpha=1,fade=t=out:st=0.65:d=0.10:alpha=1[p];[0:v][p]overlay=0:0:enable='between(t,0.25,0.75)'[v]",
+            "-map",
+            "[v]",
+            "-frames:v",
+            "24",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "15",
+            "-threads",
+            "6",
+            "-pix_fmt",
+            "yuv420p",
+            reference,
+        )
+
+        def pixels(file):
+            return self.ff("-i", file, "-map", "0:v", "-f", "framemd5", "-")
+
+        self.assertEqual(pixels(output), pixels(reference))
+
+    @unittest.skipUnless(HAS_PROBE, "ffprobe or PyAV needed to inspect source timing")
+    def test_audio_remux_preserves_packets_and_picture_end_for_short_and_long_audio(self):
+        def packets(path):
+            return self.ff("-i", path, "-map", "0:v", "-c:v", "copy", "-f", "hash", "-")
+
+        before = packets(self.video)
+        for duration in (0.3, 3):
+            with self.subTest(duration=duration):
+                sound = self.base / "mix.wav"
+                self.ff("-f", "lavfi", "-i", f"sine=d={duration}", sound)
+                result = self.base / "delivery.mp4"
+                self.cli("remux-audio", self.video, sound, result)
+                self.assertEqual(packets(result), before)
+                streams = self.cli("metadata", result)["streams"]
+                self.assertAlmostEqual(
+                    float(next(s for s in streams if s["codec_type"] == "audio")["duration"]),
+                    2,
+                    delta=0.04,
+                )

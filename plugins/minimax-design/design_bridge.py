@@ -209,7 +209,7 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
             raise ValueError("Select a verified segment_id from video_status")
         stem = f"video-{receipt['id']}"
     video = job / f"{stem}.mp4"
-    if video.stat().st_size != receipt["size_bytes"] or sha256(video) != receipt["sha256"]:
+    if video.stat().st_size != receipt["size_bytes"]:
         raise ValueError("Local video changed after checksum verification")
     if receipt["size_bytes"] > 50 * 1024 * 1024:
         raise ValueError("Design MCP's workspace-file delivery limit is 50 MiB. The original MP4 is available locally.")
@@ -218,14 +218,16 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
         request_key += f"/{segment_id}"
     request_id = f"{job_id}-{hash_bytes(request_key.encode()).hexdigest()[:16]}"
     binding = job / f"design-{request_id}.json"
-    if binding.exists():
+    bound = binding.exists()
+    if bound:
         record = read_json(binding)
         if record["name"] != name:
             raise ValueError("An earlier request for this destination used a different resource name")
         if "receipt" in record:
+            if sha256(video) != receipt["sha256"]:
+                raise ValueError("Local video changed after checksum verification")
             return record["receipt"]
     record = {"project_id": project_id, "composition_id": composition_id, "name": name}
-    save(binding, record)
     with connect() as call:
         project = call("open_project", projectId=project_id)["project"]
         root = Path(project["folderPath"]).resolve(strict=True)
@@ -234,18 +236,23 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
         if staged.is_symlink():
             raise ValueError("Design staging target is a symlink")
         if staged.exists():
+            if sha256(video) != receipt["sha256"]:
+                raise ValueError("Local video changed after checksum verification")
             if sha256(staged) != receipt["sha256"]:
                 raise ValueError("Existing Design staging file has different content")
         else:
             with tempfile.NamedTemporaryFile(dir=root, prefix=".minimax-design-", delete=False) as output:
                 temporary = Path(output.name)
             try:
+                # Verify the persisted copy against the download receipt before publishing it.
                 shutil.copyfile(video, temporary)
                 if sha256(temporary) != receipt["sha256"]:
                     raise ValueError("Staged video failed integrity verification")
                 temporary.replace(staged)
             finally:
                 temporary.unlink(missing_ok=True)
+        if not bound:
+            save(binding, record)
         delivered = call("deliver", requestId=request_id, sources=[{"path": str(staged)}],
                          output={"resources": [{"mode": "create", "name": name}],
                                  "composition": {"compositionId": composition_id,

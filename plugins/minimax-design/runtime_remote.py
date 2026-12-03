@@ -409,10 +409,13 @@ def download_model(url, partial, expected_size, deadline, progress, *, verify_ha
 def copy_model(source, destination, deadline):
     if shutil.disk_usage(destination.parent).free < source.stat().st_size:
         raise RuntimeFailure("storage", "模型缓存磁盘空间不足。")
+    hasher = hashlib.sha256()
     with source.open("rb") as original, destination.open("wb") as staged:
         while data := original.read(BUFFER_SIZE):
             remaining(deadline)
             staged.write(data)
+            hasher.update(data)
+    return hasher.hexdigest()
 
 
 def asset_cache_path(cache, identity):
@@ -518,12 +521,14 @@ def prepare_asset(asset, config, cache, run_root, deadline):
                 if not upload.is_file() or size and upload.stat().st_size != size:
                     raise RuntimeFailure("asset_integrity", f"上传权重缺失或大小不符 {relative.as_posix()}。")
                 validate_safetensors(upload)
-                if digest(upload, deadline) != expected_hash:
+                same_volume = upload.stat().st_dev == partial.parent.stat().st_dev
+                actual_hash = digest(upload, deadline) if same_volume else copy_model(upload, partial, deadline)
+                if actual_hash != expected_hash:
+                    if not same_volume:
+                        partial.unlink(missing_ok=True)
                     raise RuntimeFailure("asset_integrity", f"上传权重 SHA256 不符 {relative.as_posix()}。")
-                if upload.stat().st_dev == partial.parent.stat().st_dev:
+                if same_volume:
                     upload.replace(partial)
-                else:
-                    copy_model(upload, partial, deadline)
             else:
                 if config.get("offline") or not url:
                     raise RuntimeFailure("cache_miss", f"离线缓存缺少模型 {relative.as_posix()}。")

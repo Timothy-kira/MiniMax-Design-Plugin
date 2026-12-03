@@ -35,16 +35,19 @@ def main():
             panel = ImageOps.exif_transpose(edited)
             if panel.size != (original.width - args.split_x, original.height):
                 parser.error("Align the edited panel to the original right panel size first.")
-            result = original.copy()
-            result.paste(panel.convert(original.mode), right_box)
+            left_box = (0, 0, args.split_x, original.height)
+            expected_left = original.crop(left_box).tobytes()
+            if panel.mode != original.mode:
+                panel = panel.convert(original.mode)
+            result = original
+            result.paste(panel, right_box)
 
     with args.output.open("xb") as output:
         result.save(output, format="PNG", icc_profile=original.info.get("icc_profile"))
     if args.action == "join":
-        left_box = (0, 0, args.split_x, original.height)
         with Image.open(args.output) as saved:
             if (saved.size != original.size or saved.mode != original.mode
-                    or saved.crop(left_box).tobytes() != original.crop(left_box).tobytes()):
+                    or saved.crop(left_box).tobytes() != expected_left):
                 raise RuntimeError("Saved portrait failed pixel verification.")
         print(f"Verified unchanged portrait: {args.split_x} x {original.height} pixels.")
 

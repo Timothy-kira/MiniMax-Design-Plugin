@@ -146,6 +146,13 @@ def is_local_read(packet):
             or name == "configure_runtime" and not params.get("arguments"))
 
 
+def is_design_read(packet):
+    """These calls use isolated Design sessions and do not edit canvases or job receipts."""
+    params = packet.get("params")
+    return (packet.get("method") == "tools/call" and isinstance(params, dict)
+            and params.get("name") in ("design_projects", "ensure_design", "find_design_tasks", "read_design_workflow"))
+
+
 def main():
     def check_update():
         try:
@@ -170,7 +177,7 @@ def main():
             sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=True).encode() + b"\n")
             sys.stdout.buffer.flush()
 
-    with ThreadPoolExecutor(max_workers=1) as operations:
+    with ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as design_reads:
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -184,6 +191,8 @@ def main():
                 continue
             if is_local_read(packet):
                 respond(packet)
+            elif is_design_read(packet):
+                design_reads.submit(respond, packet)
             else:
                 operations.submit(respond, packet)
 

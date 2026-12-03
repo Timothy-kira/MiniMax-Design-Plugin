@@ -186,8 +186,8 @@ def render(folder, grid, palette, board, index):
                 draw.text((wx, y+step//2), str(i+1), font=small, fill=INK, anchor="mm")
             for wy in (top-10, top+size*step+15):
                 draw.text((x+step//2, wy), str(i+1), font=small, fill=INK, anchor="mm")
-    chart.save(folder / "chart.png", optimize=True)
-    preview.save(folder / "preview.png", optimize=True)
+    chart.save(folder / "chart.png", compress_level=6)
+    preview.save(folder / "preview.png", compress_level=6)
     return {"colors": len(used), "beads": int(counts.sum())}
 
 

@@ -732,26 +732,58 @@ def named_session_idle(reply, session):
     return named_session_state(reply, session) == "IDLE"
 
 
+def detached_log_request(remote_root, offset):
+    """Read new, complete log lines within the CLI reply budget."""
+    return f"""
+from pathlib import Path
+root = Path({remote_root!r})
+offset = {offset}
+exit_path = root / 'remote.exit'
+exit_code = exit_path.read_text().strip() if exit_path.is_file() else ''
+lines = []
+more = False
+log = root / 'remote.log'
+if log.is_file():
+    with log.open('rb') as stream:
+        if stream.seek(0, 2) < offset:
+            offset = 0
+        stream.seek(offset)
+        lines = stream.readlines(64 * 1024)
+        end = stream.tell()
+        if not exit_code and lines and not lines[-1].endswith(b'\\n'):
+            end -= len(lines.pop())
+        else:
+            more = end < stream.seek(0, 2)
+        offset = end
+print('__H3_OFF__:' + str(offset))
+if lines:
+    print(b''.join(lines).decode('utf-8', errors='replace'), end='')
+if more:
+    print('\\n__H3_MORE__')
+elif exit_code:
+    print('\\n__H3_EXIT__:' + exit_code)
+"""
+
+
 def probe_remote_preparation_or_outputs(call, session, job_id, batch_ids):
     targets = [f"video-{segment_id}.mp4" for segment_id in batch_ids] if batch_ids else ["video.mp4"]
     probe = f"""
 import hashlib, json
 from pathlib import Path
 root = Path("/content") / {job_id!r}
-found = []
-for name in {targets!r}:
-    path = root / name
-    if path.is_file() and path.stat().st_size > 0:
+targets = [root / name for name in {targets!r}]
+if all(path.is_file() and path.stat().st_size > 0 for path in targets):
+    found = []
+    for path in targets:
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             while chunk := stream.read(4 * 1024 * 1024):
                 digest.update(chunk)
-        found.append({{"name": name, "size_bytes": path.stat().st_size, "sha256": digest.hexdigest()}})
-started_render = (root / "output").exists() or any(root.glob("video*.mp4"))
-can_resume = root.is_dir() and not started_render
-if len(found) == {len(targets)}:
+        found.append({{"name": path.name, "size_bytes": path.stat().st_size, "sha256": digest.hexdigest()}})
     print("H3_PROBE " + json.dumps({{"outputs": found, "can_resume": False}}), flush=True)
 else:
+    started_render = (root / "output").exists() or any(root.glob("video*.mp4"))
+    can_resume = root.is_dir() and not started_render
     print("H3_PREPARATION_RESUME " + str(can_resume), flush=True)
 """
     reply = call(["exec", "-s", session, "--timeout", "25"], 32, stdin=probe)
@@ -1390,25 +1422,12 @@ def run_worker(job, plan):
             remote_root = f"/content/{job.name}"
             offset = 0
             poll_failures = 0
-            poll_code = (
-                "from pathlib import Path\n"
-                f"root = Path({remote_root!r})\n"
-                "log = root / 'remote.log'\n"
-                "ex = root / 'remote.exit'\n"
-                "data = log.read_bytes() if log.is_file() else b''\n"
-                "off = {offset}\n"
-                "chunk = data[off:]\n"
-                "print('__H3_OFF__:' + str(len(data)))\n"
-                "if chunk:\n"
-                "    print(chunk.decode('utf-8', errors='replace'), end='')\n"
-                "if ex.is_file():\n"
-                "    print('\\n__H3_EXIT__:' + ex.read_text().strip())\n"
-            )
             while True:
                 check_cancel()
                 if time.time() >= deadline:
                     return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
-                reply = call(["exec", "-s", session, "--timeout", "20"], 30, stdin=poll_code.format(offset=offset))
+                reply = call(["exec", "-s", session, "--timeout", "20"], 30,
+                             stdin=detached_log_request(remote_root, offset))
                 if reply["exit_code"] != 0:
                     poll_failures += 1
                     log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,
@@ -1419,6 +1438,7 @@ def run_worker(job, plan):
                     continue
                 poll_failures = 0
                 exit_rc = None
+                more = False
                 for line in clean_cli_text(reply.get("stdout", "")).splitlines(keepends=True):
                     stripped = line.strip()
                     if stripped.startswith("__H3_OFF__:"):
@@ -1426,6 +1446,8 @@ def run_worker(job, plan):
                             offset = int(stripped.split(":", 1)[1])
                         except ValueError:
                             pass
+                    elif stripped == "__H3_MORE__":
+                        more = True
                     elif stripped.startswith("__H3_EXIT__:"):
                         try:
                             exit_rc = int(stripped.split(":", 1)[1])
@@ -1435,7 +1457,8 @@ def run_worker(job, plan):
                         stream(line)
                 if exit_rc is not None:
                     return {"exit_code": exit_rc, "stdout": "", "stderr": ""}
-                time.sleep(min(12, max(1, deadline - time.time())))
+                if not more:
+                    time.sleep(min(12, max(1, deadline - time.time())))
 
         def run_generation(budget):
             inner_cfg = {**remote_config, "timeout_seconds": budget,
