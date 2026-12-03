@@ -706,6 +706,81 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(event["http_status"], 503)
         self.assertEqual(controller.read_json(self.job / "lease.json")["release_evidence"], "no_active_server_sessions")
 
+    def unavailable_backend(self, provider, now, seconds=200):
+        def unavailable(_account, argv, timeout_seconds, stdin=None, on_output=None):
+            provider.calls.append(argv[:])
+            if argv[0] == "new":
+                now[0] += seconds
+                return {"exit_code": 1, "stdout": "", "stderr": (
+                    "ColabRequestError: Failed to issue request POST \n"
+                    "[REDACTED_URL]\n"
+                    "notebook-fragment-secret&variant=GPU&accelerator=A100&shape=hm: Service Unavailable\n")}
+            self.assertEqual(argv[0], "sessions")
+            now[0] += 20
+            return {"exit_code": 0, "stderr": "", "stdout": "[colab] No active sessions found on server.\n"}
+
+        return unavailable
+
+    def test_allocation_backend_503_keeps_probing_while_generation_time_is_reserved(self):
+        provider = ColabFixture()
+        now = [1000.0]
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 10800, "setup_timeout_seconds": 1200}
+
+        def advance(seconds):
+            now[0] += max(0, seconds)
+
+        provider.run_colab = self.unavailable_backend(provider, now)
+        with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "notify"),
+              patch.object(controller.time, "time", side_effect=lambda: now[0]),
+              patch.object(controller.time, "sleep", side_effect=advance)):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                controller.run_worker(self.job, plan)
+            controller.finish(self.job, plan, "failed")
+
+        actions = [call[0] for call in provider.calls]
+        self.assertGreater(actions.count("new"), 4)
+        self.assertEqual(actions.count("sessions"), actions.count("new"))
+        state = controller.status(self.job.name)
+        self.assertEqual(state["phase"], "failed")
+        self.assertTrue(state["runtime_released"])
+        lease = controller.read_json(self.job / "lease.json")
+        self.assertEqual((lease["released"], lease["release_evidence"]), (True, "no_active_server_sessions"))
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        retries = [event for event in events if event["event"] == "allocation_retry"]
+        self.assertTrue(any(event["patient"] for event in retries))
+        self.assertFalse(any(event["patient"] for event in retries[:3]))
+        self.assertNotIn("notebook-fragment-secret", json.dumps(state))
+
+    def test_allocation_backend_503_stops_before_generation_time_is_lost(self):
+        provider = ColabFixture()
+        now = [1000.0]
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 2000, "setup_timeout_seconds": 1200}
+
+        def advance(seconds):
+            now[0] += max(0, seconds)
+
+        provider.run_colab = self.unavailable_backend(provider, now)
+        with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "notify"),
+              patch.object(controller.time, "time", side_effect=lambda: now[0]),
+              patch.object(controller.time, "sleep", side_effect=advance)):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                controller.run_worker(self.job, plan)
+            controller.finish(self.job, plan, "failed")
+
+        actions = [call[0] for call in provider.calls]
+        self.assertEqual(actions.count("new"), 4)
+        state = controller.status(self.job.name)
+        self.assertEqual(state["phase"], "failed")
+        self.assertTrue(state["runtime_released"])
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        retries = [event for event in events if event["event"] == "allocation_retry"]
+        self.assertEqual(len(retries), 3)
+        self.assertFalse(any(event["patient"] for event in retries))
+
     def test_allocation_failure_before_the_request_releases_without_review(self):
         for index, stderr in enumerate((
                 "No valid default credentials found. To authenticate, run:\n",

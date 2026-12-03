@@ -43,13 +43,13 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 需要调试 LoRA、提示词或局部更换参考素材时，让 `plan_video` 带 `hold_for_generation: true`，用 `start_video` 开始准备。进入 `awaiting_generation` 后，可用 `resume_video` 提交原计划，或提交同账号、同底模的新计划（支持增补 LoRA、修改分镜或只替换部分参考图/参考视频）。两次调用共用同一台 Colab VM，继续使用已准备的动态权重和 Python 环境，按 `sha256` 增量对比仅上传发生变化的参考素材并清理已移除的旧参考文件，未改动的参考素材直接复用远端副本。生成后的取回、校验和释放仍由同一个作业负责。
 
-官方 CLI 先查询分配，再请求分配。HTTP 请求超时后，CLI 先按原请求标识核对服务端状态。插件为这条路径保留最多 390 秒，受总任务时限约束。外层超时后先尝试接回原会话，只有确认前一笔已清理且剩余预算足够才再提交一次。正式生成任务在分配阶段遇到 `HTTP 502/503/504`（`backend_unavailable`）时，若服务端列表无本作业的旧会话、会话均可识别且剩余预算充足，按指数退避（15s / 30s / 60s）最多有限重分 3 次，且不因先前的 `transport_lost` 耗尽 503 退避机会。预检内核瞬断时在同一会话有限重试。
+官方 CLI 先查询分配，再请求分配。HTTP 请求超时后，CLI 先按原请求标识核对服务端状态。插件为这条路径保留最多 390 秒，受总任务时限约束。外层超时后先尝试接回原会话，只有确认前一笔已清理且剩余预算足够才再提交一次。正式生成任务在分配阶段遇到 `HTTP 502/503/504`（`backend_unavailable`）时，若服务端列表无本作业的旧会话、会话均可识别且剩余预算充足，先按退避 15s / 30s / 30s 重分 3 次；此后只要剩余预算仍够「本次分配 + 环境准备与逐段渲染的预留时间」，就继续探测（最多 30 次，`allocation_retry` 事件带 `patient: true`），且不因先前的 `transport_lost` 耗尽 503 退避机会。预检内核瞬断时在同一会话有限重试。
 
-若生成命令的原生 CLI 在切换 `/content` 的前导 cell 中失去 WebSocket 且尚无正式脚本的事件，按 5、15、30 秒退避，在原任务时限内最多重连三次。每次都先核实原命名会话仍为空闲。模型准备或生成期间遇到 Jupyter WebSocket 瞬断（`RuntimeError: Connection was lost.`）时，不直接进入 `review_pending`：若远端仍处于 `BUSY`，先等待其执行完成回到 `IDLE`，再探测 `/content/<job_id>/` 下已产出的 `video.mp4`（或分段视频）并计算校验和直接拉回本地完成任务；若尚未开始渲染，则在原实例续传一次，沿用已下载的模型文件和缓存。重试耗尽或远端结果需要人工核实时，进入 `review_pending` 保留审核。若前导阶段明确没有发出正式脚本，核对 `review_runtime(action="inspect")` 返回的 `resume_plan`。用户授权后，把其中的计划 ID 和哈希填入 `resume_video`。插件只在原时限内、原命名会话再次确认空闲后恢复该冻结计划。提交结果不明或已经进入采样时，先找回远端进度或产物。
+若生成命令的原生 CLI 在切换 `/content` 的前导 cell 中失去 WebSocket 且尚无正式脚本的事件，按 5、15、30、60、120 秒退避，在原任务时限内最多重连五次。每次都先核实原命名会话仍为空闲。模型准备或生成期间遇到 Jupyter WebSocket 瞬断（`RuntimeError: Connection was lost.`）时，不直接进入 `review_pending`：若远端仍处于 `BUSY`，先等待其执行完成回到 `IDLE`，再探测 `/content/<job_id>/` 下已产出的 `video.mp4`（或分段视频）并计算校验和直接拉回本地完成任务；若尚未开始渲染，则在原实例续传一次，沿用已下载的模型文件和缓存。重试耗尽或远端结果需要人工核实时，进入 `review_pending` 保留审核。若前导阶段明确没有发出正式脚本，核对 `review_runtime(action="inspect")` 返回的 `resume_plan`。用户授权后，把其中的计划 ID 和哈希填入 `resume_video`。插件只在原时限内、原命名会话再次确认空闲后恢复该冻结计划。提交结果不明或已经进入采样时，先找回远端进度或产物。
 
 日常运行中，遇到需要接续动作或审核的真实阶段，在负责该阶段的插件里补 Hook。以持久回执验证触发和下游消费。队列结果触发硬件准备，环境就绪后可继续生成，片段校验后收片，故障进入审核。重连以首条有效远端回执为准，记录 `generation_transport_recovered`。监听掉线时记录 `generation_transport_failed` 及最后确认的远端阶段，先查原会话再决定是否续接。
 
-分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。CLI 在发出分配请求之前就失败（如 `No valid default credentials found.` 或 `_get_assignment` 阶段报错）时，作业记录 `allocation_not_issued`，租约按未发出请求直接释放，并在预算内退避重试，不会进入 `review_pending`。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
+分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。CLI 在发出分配请求之前就失败（如 `No valid default credentials found.` 或 `_get_assignment` 阶段报错）时，作业记录 `allocation_not_issued`，租约按未发出请求直接释放，并在预算内退避重试，不会进入 `review_pending`。503 重试耗尽且服务端列表确认没有本作业会话时，租约按该证据释放，作业直接进入 `failed`，同样不需要人工复核。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
 
 ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的虚拟环境，再向该环境安装依赖。Colab 实测 `ensurepip` 曾退出 1，而此路径成功。已配 `wheelhouse` 时从匹配当前 Python、Torch 和固定 ComfyUI 提交的 wheel 仓安装。排查仍区分虚拟环境创建、pip 安装和依赖导入。
 

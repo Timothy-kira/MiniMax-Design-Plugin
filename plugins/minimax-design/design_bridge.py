@@ -240,21 +240,6 @@ def project_tasks(project_id, limit=20, cursor=None, status=None, operation=None
                        query={k: v for k, v in options.items() if v is not None})
 
 
-def place_design_asset(project_id, composition_id, version_id, role):
-    selection = (project_id, composition_id, version_id, role)
-    if any(not isinstance(value, str) or not value.strip() for value in selection):
-        raise ValueError("Provide a Design project, composition, version and placement role")
-    request_id = "design-reuse-" + hash_bytes(json.dumps(selection).encode()).hexdigest()[:32]
-    with DELIVERIES.delivery(project_id) as (call, _):
-        asset = call("resource_get", versionId=version_id)
-        if asset["version"]["id"] != version_id or asset["resource"]["currentVersionId"] != version_id:
-            raise ValueError("The selected version is no longer current; confirm the intended Design asset")
-        return call("deliver", requestId=request_id, sources=[{"key": "asset", "versionId": version_id}],
-                    output={"resources": [{"key": "asset", "mode": "reuse"}],
-                            "composition": {"compositionId": composition_id,
-                                            "placements": [{"key": "asset", "role": role}]}})
-
-
 def continue_task(project_id, task_id, wait=False):
     if not project_id.strip() or not task_id.strip():
         raise ValueError("Provide the original Design project ID and task ID")
@@ -326,69 +311,6 @@ def read_workflow(project_id, source_node_id):
     return {"source_node_id": source_node_id, "workflow": graph, "model_dependencies": preflight}
 
 
-def version_file(project_id, version_id):
-    if not isinstance(version_id, str) or not version_id.strip():
-        raise ValueError("Provide the exact Design version ID")
-    output = READS.query("get_output", project=project_id, versionId=version_id)
-    if not isinstance(output, dict) or output.get("versionId") != version_id:
-        raise ValueError("Design did not return the requested version")
-    path = output.get("path")
-    if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
-        raise ValueError("The requested Design version has no readable local file")
-    return path
-
-
-def stage_video(video, root, request_id, digest, staged=None):
-    with tempfile.NamedTemporaryFile(dir=root, prefix=".minimax-design-", delete=False) as output:
-        temporary = Path(output.name)
-    try:
-        shutil.copyfile(video, temporary)
-        if sha256(temporary) != digest:
-            raise ValueError("Staged video failed integrity verification")
-        if staged is None:
-            token = temporary.name.removeprefix(".minimax-design-")
-            staged = root / f"H3-Colab-{request_id}-{token}.mp4"
-        if staged.is_symlink() or staged.exists():
-            raise ValueError("Design staging target already exists")
-        temporary.replace(staged)
-        return staged
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def stage_identity(path):
-    info = path.stat()
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
-
-
-def release_video_stage(call, staged, identity, delivery, digest):
-    if not isinstance(delivery, dict) or delivery.get("status") != "completed":
-        return
-    resources = delivery.get("resources")
-    if not isinstance(resources, list) or len(resources) != 1:
-        return
-    resource = resources[0]
-    if not isinstance(resource, dict) or resource.get("availability") != "available":
-        return
-    version = resource.get("versionId")
-    if not isinstance(version, str) or not version:
-        return
-    try:
-        output = call("get_output", versionId=version)
-        if not isinstance(output, dict) or output.get("versionId") != version:
-            return
-        path = Path(output["path"])
-        if (not path.is_absolute() or path.is_symlink() or not path.is_file()
-                or not path.resolve(strict=True).is_relative_to(staged.parent) or path.samefile(staged)
-                or path.stat().st_size != identity[2] or sha256(path) != digest):
-            return
-        if not staged.is_symlink() and stage_identity(staged) == identity:
-            staged.unlink()
-    except (OSError, IncompleteRead, RuntimeError, ValueError, TypeError, KeyError):
-        # Delivery is already recorded. Keep the stage if read-back cannot prove independence.
-        return
-
-
 def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
     if not 1 <= len(name.strip()) <= 200:
         raise ValueError("Design resource name must be 1–200 characters")
@@ -415,56 +337,43 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
         request_key += f"/{segment_id}"
     request_id = f"{job_id}-{hash_bytes(request_key.encode()).hexdigest()[:16]}"
     binding = job / f"design-{request_id}.json"
-    with controller.exclusive_file_lock(binding.with_suffix(".lock"), "This delivery is in progress"):
-        prior = binding.exists()
-        record = read_json(binding) if prior else {"project_id": project_id, "composition_id": composition_id, "name": name}
+    bound = binding.exists()
+    if bound:
+        record = read_json(binding)
         if record["name"] != name:
             raise ValueError("An earlier request for this destination used a different resource name")
-        digest = receipt["sha256"]
-        if prior and sha256(video) != digest:
-            raise ValueError("Local video changed after checksum verification")
         if "receipt" in record:
-            previous_receipt = record["receipt"]
-            delivery = previous_receipt.get("delivery") if isinstance(previous_receipt, dict) else None
-            if not isinstance(delivery, dict) or delivery.get("status") != "unknown":
-                return previous_receipt
-        with DELIVERIES.delivery(project_id) as (call, project):
-            root = Path(project["folderPath"]).resolve(strict=True)
-            owned = record.get("stage")
-            if owned:
-                staged = Path(owned["path"])
-                if staged.parent != root or not staged.name.startswith(f"H3-Colab-{request_id}-"):
-                    raise ValueError("The Design workspace changed since this delivery was prepared")
-            elif prior:
-                suffix = f"-{segment_id}" if segment_id is not None else ""
-                staged = root / f"H3-Colab-{job_id}{suffix}.mp4"
-            else:
-                staged = stage_video(video, root, request_id, digest)
-                owned = record["stage"] = {"path": str(staged), "identity": stage_identity(staged)}
-                try:
-                    save(binding, record)
-                except BaseException:
-                    try:
-                        if not staged.is_symlink() and stage_identity(staged) == owned["identity"]:
-                            staged.unlink()
-                    except OSError:
-                        pass
-                    raise
-            if prior:
-                if staged.is_symlink():
-                    raise ValueError("Design staging target is a symlink")
-                if not staged.exists():
-                    stage_video(video, root, request_id, digest, staged)
-                    if owned:
-                        owned["identity"] = stage_identity(staged)
-                        save(binding, record)
-                elif not staged.is_file() or sha256(staged) != digest:
-                    raise ValueError("Existing Design staging file has different content")
-            delivered = call("deliver", requestId=request_id, sources=[{"path": str(staged)}],
-                             output={"resources": [{"mode": "create", "name": name}],
-                                     "composition": {"compositionId": composition_id,
-                                                     "placements": [{"role": "成片"}]}})
-            save(binding, {**record, "receipt": delivered})
-            if owned and isinstance(delivered, dict):
-                release_video_stage(call, staged, owned["identity"], delivered.get("delivery"), digest)
-        return delivered
+            if sha256(video) != receipt["sha256"]:
+                raise ValueError("Local video changed after checksum verification")
+            return record["receipt"]
+    record = {"project_id": project_id, "composition_id": composition_id, "name": name}
+    with DELIVERIES.delivery(project_id) as (call, project):
+        root = Path(project["folderPath"]).resolve(strict=True)
+        suffix = f"-{segment_id}" if segment_id is not None else ""
+        staged = root / f"H3-Colab-{job_id}{suffix}.mp4"
+        if staged.is_symlink():
+            raise ValueError("Design staging target is a symlink")
+        if staged.exists():
+            if sha256(video) != receipt["sha256"]:
+                raise ValueError("Local video changed after checksum verification")
+            if sha256(staged) != receipt["sha256"]:
+                raise ValueError("Existing Design staging file has different content")
+        else:
+            with tempfile.NamedTemporaryFile(dir=root, prefix=".minimax-design-", delete=False) as output:
+                temporary = Path(output.name)
+            try:
+                # Verify the persisted copy against the download receipt before publishing it.
+                shutil.copyfile(video, temporary)
+                if sha256(temporary) != receipt["sha256"]:
+                    raise ValueError("Staged video failed integrity verification")
+                temporary.replace(staged)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if not bound:
+            save(binding, record)
+        delivered = call("deliver", requestId=request_id, sources=[{"path": str(staged)}],
+                         output={"resources": [{"mode": "create", "name": name}],
+                                 "composition": {"compositionId": composition_id,
+                                                 "placements": [{"role": "成片"}]}})
+        save(binding, {**record, "receipt": delivered})
+    return delivered

@@ -44,7 +44,11 @@ REMOTE_SETUP_EVENT_FIELDS = {
 COLAB_ALLOCATION_TIMEOUT = 390
 COLAB_ALLOCATION_SETTLE = 15
 COLAB_PREFLIGHT_RESERVE = 45
-GENERATION_PRELUDE_BACKOFF = (5, 15, 30)
+COLAB_BACKEND_RETRY_ATTEMPTS = 30
+COLAB_BACKEND_RETRY_BACKOFF_MAX = 30
+COLAB_SETUP_RESERVE = 900
+COLAB_RENDER_RESERVE_PER_SECOND = 72
+GENERATION_PRELUDE_BACKOFF = (5, 15, 30, 60, 120)
 CLI_TRANSPORTS = ("auto", "native", "configured")
 RUNTIME_SHAPES = ("auto", "standard", "high_mem")
 QUEUE_HOOK_MODES = ("events", "notify", "off")
@@ -1602,7 +1606,11 @@ def _run_worker(job, plan, run_log):
         memory_flag = ["--high-mem"] if high_memory else []
         rejected_gpu = False
         max_alloc_attempts = 2 if probe_only else 4
-        for alloc_attempt in range(max_alloc_attempts):
+        backend_retry_attempts = 2 if probe_only else COLAB_BACKEND_RETRY_ATTEMPTS
+        generation_reserve = (min(plan.get("setup_timeout_seconds", COLAB_SETUP_RESERVE), COLAB_SETUP_RESERVE)
+                              + sum(part.get("seconds", 0) for part in plan.get("segments", []))
+                              * COLAB_RENDER_RESERVE_PER_SECOND)
+        for alloc_attempt in range(max(max_alloc_attempts, backend_retry_attempts)):
             check_cancel()
             started = time.time()
             # Give CLI 0.8's assignment GET/POST and first same-hash reconciliation time to finish.
@@ -1640,19 +1648,34 @@ def _run_worker(job, plan, run_log):
                 update(job, "allocation_failed", allocation_failure=failure)
                 log_event(job, "allocation_failed", session=session, **failure)
                 retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
-                backoff = min(60, 15 * (2 ** alloc_attempt))
-                if (not probe_only and alloc_attempt < max_alloc_attempts - 1
-                        and deadline - time.time() >= retry_budget + backoff):
+                backoff = min(COLAB_BACKEND_RETRY_BACKOFF_MAX, 15 * (2 ** alloc_attempt))
+                remaining = deadline - time.time()
+                # A 503 from the assignment backend is the normal answer while a contended GPU shape has
+                # no capacity, and the streak can last for hours. Keep probing for as long as a late
+                # allocation could still set up and render every segment inside this job's budget.
+                patient = (alloc_attempt >= max_alloc_attempts - 1
+                           and alloc_attempt < backend_retry_attempts - 1
+                           and remaining >= retry_budget + backoff + generation_reserve)
+                if not probe_only and remaining >= retry_budget + backoff and (
+                        alloc_attempt < max_alloc_attempts - 1 or patient):
                     check_cancel()
                     sessions_reply = call(["sessions"], 20)
                     if evidence := provider_session_absence(sessions_reply, session):
                         log_event(job, "allocation_retry", gpu=item["gpu"], previous_session=session,
-                                  reason=f"http_{http_status}", backoff_seconds=backoff, release_evidence=evidence)
+                                  reason=f"http_{http_status}", backoff_seconds=backoff, release_evidence=evidence,
+                                  patient=patient)
                         emit_queue_hook(job, plan, "allocation_retry", session=session, gpu=item["gpu"])
                         time.sleep(backoff)
                         session_counter += 1
                         session = f"{job.name}-{session_counter}"
                         continue
+                elif not probe_only:
+                    # No retry is left. Record the authoritative absence so the job ends failed instead
+                    # of waiting for a human review of a session the provider never created.
+                    check_cancel()
+                    if evidence := provider_session_absence(call(["sessions"], 20), session):
+                        lease.update(released=True, release_evidence=evidence)
+                        save(job / "lease.json", lease)
                 raise RuntimeError(detail)
             if not uncertain and "in _post_assignment" not in reason and COLAB_ASSIGN_NOT_ISSUED.search(reason):
                 # The CLI stopped before it could send the assignment POST, so no provider session can exist.
