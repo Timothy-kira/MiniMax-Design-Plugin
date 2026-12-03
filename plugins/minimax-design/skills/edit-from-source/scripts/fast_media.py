@@ -14,6 +14,12 @@ import sys
 import tempfile
 import zlib
 
+from media_acceleration import (
+    PROXY_SCALE,
+    build_routes,
+    calibrated_routes,
+    mark_route_failed,
+)
 from media_index import digest, packet_index, read_index, write_index
 
 ENCODERS = {
@@ -33,6 +39,7 @@ ENCODERS = {
     "h264_qsv": ["-global_quality", "18"],
     "h264_amf": ["-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"],
     "h264_videotoolbox": ["-q:v", "65", "-allow_sw", "0"],
+    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "18"],
 }
 
 
@@ -109,6 +116,22 @@ def metadata(source):
                     avg_frame_rate=str(stream.average_rate or "0/0"),
                     pix_fmt=cc.format.name if cc.format else None,
                 )
+                disposition = getattr(stream, "disposition", None)
+                attached = getattr(type(disposition), "attached_pic", None)
+                if attached is not None:
+                    info["disposition"] = {
+                        "attached_pic": int(bool(disposition & attached))
+                    }
+                for output_key, codec_key in (
+                    ("color_range", "color_range"),
+                    ("color_space", "colorspace"),
+                    ("color_transfer", "color_trc"),
+                    ("color_primaries", "color_primaries"),
+                    ("chroma_location", "chroma_sample_location"),
+                ):
+                    value = getattr(cc, codec_key, None)
+                    if value is not None:
+                        info[output_key] = int(value)
             elif stream.type == "audio":
                 info.update(sample_rate=cc.sample_rate, channels=cc.channels)
             streams.append(info)
@@ -124,14 +147,6 @@ def metadata(source):
             },
             "streams": streams,
         }
-
-
-def encoder_order(requested):
-    if requested == "auto":
-        if sys.platform == "darwin":
-            return ["h264_videotoolbox", "libx264"]
-        return ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
-    return [requested] if requested == "libx264" else [requested, "libx264"]
 
 
 def cpu_threads():
@@ -157,8 +172,44 @@ def cpu_threads():
 
 
 def codec_args(name):
-    threads = ["-threads", str(cpu_threads())] if name == "libx264" else []
-    return ["-c:v", name, *ENCODERS[name], *threads, "-pix_fmt", "yuv420p"]
+    return list(build_routes(name, "picture", ENCODERS, cpu_threads())[0].output_args)
+
+
+def encoder_routes(
+    requested, source, workload, duration=None, video_index=None, start=0, media=None
+):
+    threads = cpu_threads()
+    routes = build_routes(requested, workload, ENCODERS, threads)
+    if requested != "auto":
+        return routes, None
+    try:
+        if media is None:
+            media = metadata(source)
+        stream = next(
+            item
+            for item in media["streams"]
+            if item["codec_type"] == "video"
+            and (video_index is None or item["index"] == video_index)
+        )
+        remaining = None
+        for value in (stream.get("duration"), media["format"].get("duration")):
+            try:
+                available = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(available) and available > 0:
+                remaining = max(0, available - start)
+                break
+        if remaining is not None:
+            duration = remaining if duration is None else min(duration, remaining)
+        if remaining == 0:
+            return routes[:1], {"status": "no sample at requested start"}
+        exe = shutil.which(ffmpeg()) or ffmpeg()
+    except (OSError, RuntimeError, ValueError, KeyError, StopIteration) as error:
+        return routes[:1], {"status": "calibration unavailable", "detail": str(error)}
+    return calibrated_routes(
+        exe, source, routes, stream, workload, threads, start, duration
+    )
 
 
 def decoded_index(source, cache, stage, fingerprint):
@@ -486,6 +537,14 @@ def segment(args):
     target = output_path(args.output, deps)
     attempts = []
     faststart = not getattr(args, "no_faststart", False)
+    workload = (
+        "subtitle+overlay"
+        if args.ass and args.cues
+        else ("subtitle" if args.ass else "overlay" if args.cues else "picture")
+    )
+    routes, calibration = encoder_routes(
+        args.encoder, source, workload, duration=args.duration, start=args.start
+    )
     # Source pixels, cue files, encoder settings and the local software build define a clean segment.
     # Styled text can depend on installed fonts, so it is deliberately outside this cache.
     cache_paths = {}
@@ -507,25 +566,28 @@ def segment(args):
         ]
         if not faststart:
             payload.append("mdat-first")
-        for candidate in encoder_order(args.encoder):
-            key = hashlib.sha256(
-                json.dumps([*payload, codec_args(candidate)]).encode()
-            ).hexdigest()
-            cache_paths[candidate] = args.cache / (key + ".mp4")
+        for route in routes:
+            encoding = [*payload, list(route.output_args)]
+            if route.input_args or route.video_filter:
+                encoding.extend([route.input_args, route.video_filter])
+            key = hashlib.sha256(json.dumps(encoding).encode()).hexdigest()
+            cache_paths[route] = args.cache / (key + ".mp4")
         if any(path.resolve() == target for path in cache_paths.values()):
             raise ValueError("Output must be outside the cache entry")
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         stage = Path(stage)
         result = stage / "render.mp4"
-        for encoder, cached in cache_paths.items():
+        for route, cached in cache_paths.items():
             if cached.is_file() and cached.stat().st_size:
                 shutil.copyfile(cached, result)
                 result.replace(target)
                 return {
                     "output": str(target),
-                    "encoder": encoder,
+                    "encoder": route.name,
+                    "route": route.id,
                     "cache": "hit",
                     "attempts": [],
+                    "calibration": calibration,
                 }
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
@@ -537,31 +599,31 @@ def segment(args):
         before = ["-abort_on", "empty_output", "-ss", str(args.start)]
         if args.duration is not None:
             before.extend(["-t", str(args.duration)])
-        before.extend(
-            [
-                "-i",
-                str(source),
-                *ins,
-                "-filter_complex_threads",
-                "4",
-                "-filter_complex",
-                ";".join([vf, *steps]),
-                "-map",
-                f"[{label}]",
-                "-an",
-                "-fps_mode",
-                "passthrough",
-            ]
-        )
-        if args.duration is not None:
-            before.extend(["-t", str(args.duration)])
-        # Opening the actual encoder on the actual picture is also its capability probe.
-        for encoder in encoder_order(args.encoder):
+        before.extend(["-i", str(source), *ins, "-filter_complex_threads", "4"])
+        for i, route in enumerate(routes):
+            graph = [vf, *steps]
+            output_label = label
+            if route.video_filter:
+                graph.append(f"[{label}]{route.video_filter[1:]}[encoded]")
+                output_label = "encoded"
             try:
                 transcode(
                     [
+                        *route.input_args,
                         *before,
-                        *codec_args(encoder),
+                        "-filter_complex",
+                        ";".join(graph),
+                        "-map",
+                        f"[{output_label}]",
+                        "-an",
+                        "-fps_mode",
+                        "passthrough",
+                        *(
+                            ["-t", str(args.duration)]
+                            if args.duration is not None
+                            else []
+                        ),
+                        *route.output_args,
                         *(["-movflags", "+faststart"] if faststart else []),
                         str(result),
                     ],
@@ -569,10 +631,17 @@ def segment(args):
                 )
                 break
             except RuntimeError as error:
-                if encoder == "libx264":
+                if i == len(routes) - 1:
                     raise
-                attempts.append({"encoder": encoder, "render_error": str(error)})
-        cached = cache_paths.get(encoder)
+                attempts.append(
+                    {
+                        "encoder": route.name,
+                        "route": route.id,
+                        "render_error": str(error),
+                    }
+                )
+                mark_route_failed(route, calibration, error)
+        cached = cache_paths.get(route)
         if cached:
             with tempfile.TemporaryDirectory(dir=args.cache) as staging_cache:
                 tmp = Path(staging_cache) / "picture.mp4"
@@ -586,9 +655,11 @@ def segment(args):
         result.replace(target)
     return {
         "output": str(target),
-        "encoder": encoder,
+        "encoder": route.name,
+        "route": route.id,
         "cache": "stored" if cached else "off",
         "attempts": attempts,
+        "calibration": calibration,
     }
 
 
@@ -596,43 +667,60 @@ def proxy(args):
     """Create an optional small SDR working copy with the source's audio tracks."""
     source = args.source.resolve(strict=True)
     target = output_path(args.output, [source])
+    routes, calibration = encoder_routes(
+        getattr(args, "encoder", "auto"), source, "proxy"
+    )
+    attempts = []
     with tempfile.TemporaryDirectory(dir=target.parent) as work:
         preview = Path(work) / "preview.mp4"
-        transcode(
-            [
-                "-i",
-                str(source),
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale=w='max(2,trunc(min(iw,960)/2)*2)':h=-2",
-                "-fps_mode",
-                "passthrough",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "27",
-                "-maxrate",
-                "1800k",
-                "-bufsize",
-                "3600k",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "96k",
-                "-movflags",
-                "+faststart",
-                str(preview),
-            ]
-        )
+        for i, route in enumerate(routes):
+            try:
+                transcode(
+                    [
+                        *route.input_args,
+                        "-abort_on",
+                        "empty_output",
+                        "-i",
+                        str(source),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a?",
+                        "-vf",
+                        PROXY_SCALE + route.video_filter,
+                        "-fps_mode",
+                        "passthrough",
+                        *route.output_args,
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        "-movflags",
+                        "+faststart",
+                        str(preview),
+                    ]
+                )
+                break
+            except RuntimeError as error:
+                if i == len(routes) - 1:
+                    raise
+                attempts.append(
+                    {
+                        "encoder": route.name,
+                        "route": route.id,
+                        "render_error": str(error),
+                    }
+                )
+                mark_route_failed(route, calibration, error)
         preview.replace(target)
-    return {"output": str(target), "purpose": "SDR viewing proxy"}
+    return {
+        "output": str(target),
+        "purpose": "SDR viewing proxy",
+        "encoder": route.name,
+        "route": route.id,
+        "attempts": attempts,
+        "calibration": calibration,
+    }
 
 
 def remux(args):
@@ -719,7 +807,11 @@ def main():
         type=Path,
         help="per-project cache directory for clean picture segments",
     )
-    render.add_argument("--encoder", choices=["auto", *ENCODERS], default="auto")
+    render.add_argument(
+        "--encoder",
+        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        default="auto",
+    )
     render.add_argument(
         "--no-faststart",
         action="store_true",
@@ -730,6 +822,11 @@ def main():
     )
     proxy_parser.add_argument("source", type=Path)
     proxy_parser.add_argument("output", type=Path)
+    proxy_parser.add_argument(
+        "--encoder",
+        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        default="auto",
+    )
     for command in (inspect, render):
         command.add_argument(
             "--fingerprint",

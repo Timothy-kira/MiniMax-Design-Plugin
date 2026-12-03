@@ -1,0 +1,562 @@
+"""Choose local encoder and decoder routes by timing a bounded sample."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+from time import perf_counter
+
+SCHEMA = 1
+SAMPLE_TIMEOUT = 7
+PROFILE_TIMEOUT = 24
+PROXY_SCALE = "scale=w='max(2,trunc(min(iw,960)/2)*2)':h=-2"
+PROXY_OPTIONS = {
+    "libx264": ["-preset", "veryfast", "-crf", "27"],
+    "h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0"],
+    "h264_qsv": ["-global_quality", "26"],
+    "h264_amf": ["-quality", "balanced", "-rc", "vbr_peak", "-b:v", "1400k"],
+    "h264_videotoolbox": ["-q:v", "52", "-allow_sw", "0"],
+    "h264_vaapi": ["-rc_mode", "VBR", "-b:v", "1400k"],
+}
+SUBTITLE_EXPORT_OPTIONS = {
+    "libx264": ["-preset", "fast", "-crf", "16"],
+    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
+}
+SAMPLE_ASS = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,1,2,60,60,100,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,Sample 123
+"""
+
+
+@dataclass(frozen=True)
+class EncoderRoute:
+    name: str
+    input_args: tuple
+    output_args: tuple
+    video_filter: str = ""
+
+    @property
+    def id(self):
+        return " ".join([self.name, *self.input_args])
+
+
+def _read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _windows_hardware():
+    import winreg
+
+    adapters = []
+    cpu = ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+        ) as key:
+            cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+    except OSError:
+        pass
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+        ) as display:
+            for i in range(winreg.QueryInfoKey(display)[0]):
+                with winreg.OpenKey(display, winreg.EnumKey(display, i)) as key:
+                    fields = []
+                    for name in ("DriverDesc", "MatchingDeviceId", "DriverVersion"):
+                        try:
+                            fields.append(winreg.QueryValueEx(key, name)[0])
+                        except OSError:
+                            fields.append("")
+                    if fields[0]:
+                        adapters.append(fields)
+    except OSError:
+        pass
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\VIDEO"
+        ) as video:
+            present = []
+            for i in range(winreg.QueryInfoKey(video)[1]):
+                name, value, _ = winreg.EnumValue(video, i)
+                present.append([name, str(value)])
+    except OSError:
+        present = []
+    return cpu, {"drivers": sorted(adapters), "active_mapping": sorted(present)}
+
+
+def _hardware(threads):
+    cpu = platform.machine()
+    graphics = []
+    if sys.platform == "win32":
+        cpu_name, graphics = _windows_hardware()
+        cpu = cpu_name.strip() or cpu
+    elif sys.platform.startswith("linux"):
+        lines = _read("/proc/cpuinfo").splitlines()
+        cpu = next(
+            (
+                line.partition(":")[2].strip()
+                for line in lines
+                if line.startswith("model name")
+            ),
+            cpu,
+        )
+        for node in sorted(Path("/sys/class/drm").glob("renderD*")):
+            dev = node / "device"
+            graphics.append(
+                [
+                    node.name,
+                    _read(dev / "vendor"),
+                    _read(dev / "device"),
+                    _read(dev / "revision"),
+                    os.path.realpath(dev / "driver"),
+                ]
+            )
+        graphics.append(["nvidia", _read("/proc/driver/nvidia/version")])
+        video_drivers = [Path("/usr/lib/dri")]
+        video_drivers += sorted(Path("/usr/lib").glob("*-linux-gnu/dri"))
+        video_drivers += [Path("/usr/lib64/dri")]
+        video_drivers += [
+            Path(path)
+            for path in os.environ.get("LIBVA_DRIVERS_PATH", "").split(os.pathsep)
+            if path
+        ]
+        fingerprints = []
+        for driver_dir in video_drivers:
+            for driver in sorted(driver_dir.glob("*_drv_video.so")):
+                try:
+                    stat = driver.stat()
+                except OSError:
+                    continue
+                fingerprints.append([str(driver), stat.st_size, stat.st_mtime_ns])
+        graphics.append(["vaapi-userspace", fingerprints])
+        wsl_gpu = Path("/usr/lib/wsl/lib/libcuda.so.1")
+        if wsl_gpu.is_file():
+            stat = wsl_gpu.stat()
+            graphics.append(["wsl-cuda", stat.st_size, stat.st_mtime_ns])
+    elif sys.platform == "darwin":
+        try:
+            # IOKit's PCI registry includes eGPUs and discrete adapters.
+            output = subprocess.check_output(
+                ["ioreg", "-r", "-c", "IOPCIDevice", "-l", "-w", "0"],
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            output = ""
+        graphics = [
+            line.strip()
+            for line in output.splitlines()
+            if re.search(r'"(device-id|vendor-id|class-code)"\s*=', line)
+        ]
+    return {
+        "platform": [platform.system(), platform.release(), platform.version()],
+        "architecture": platform.machine(),
+        "cpu": cpu,
+        "threads": threads,
+        "graphics": graphics,
+        "accelerator_env": {
+            name: os.environ[name]
+            for name in (
+                "CUDA_VISIBLE_DEVICES",
+                "NVIDIA_VISIBLE_DEVICES",
+                "LIBVA_DRIVER_NAME",
+                "LIBVA_DRIVERS_PATH",
+                "MFX_HOME",
+                "ONEVPL_SEARCH_PATH",
+            )
+            if name in os.environ
+        },
+    }
+
+
+def build_routes(requested, workload, codec_options, threads):
+    def make(name, decoder=(), devices=(), video_filter=""):
+        options = codec_options[name]
+        if workload == "proxy":
+            options = PROXY_OPTIONS[name]
+        elif workload == "subtitle-export":
+            options = SUBTITLE_EXPORT_OPTIONS.get(name, options)
+        pixel_format = "vaapi" if name == "h264_vaapi" else "yuv420p"
+        out = ["-c:v", name, *options]
+        if name == "libx264" and workload != "proxy":
+            out += ["-threads", str(threads)]
+        if workload == "proxy":
+            out += ["-maxrate", "1800k", "-bufsize", "3600k"]
+        return EncoderRoute(
+            name, (*devices, *decoder), (*out, "-pix_fmt", pixel_format), video_filter
+        )
+
+    cpu = make("libx264")
+    if requested == "libx264":
+        return [cpu]
+    if requested != "auto":
+        # Keep explicit requests on their legacy decode path.
+        return [make(requested), cpu]
+    routes = [cpu]
+    if sys.platform == "darwin":
+        routes.append(make("h264_videotoolbox"))
+    else:
+        routes += [
+            make("h264_nvenc"),
+            make("h264_nvenc", ("-hwaccel", "cuda")),
+            make("h264_qsv"),
+            make("h264_amf"),
+        ]
+        if sys.platform == "win32":
+            routes += [
+                make("h264_qsv", ("-hwaccel", "d3d11va")),
+                make("h264_amf", ("-hwaccel", "d3d11va")),
+            ]
+        elif sys.platform.startswith("linux"):
+            for node in sorted(Path("/dev/dri").glob("renderD*")):
+                devices = ("-vaapi_device", str(node))
+                routes.append(
+                    make(
+                        "h264_vaapi",
+                        devices=devices,
+                        video_filter=",format=nv12,hwupload",
+                    )
+                )
+    return routes
+
+
+def _cache_root():
+    configured = os.environ.get("MINIMAX_MEDIA_CACHE")
+    if configured:
+        return Path(configured)
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "minimax-design" / "media-acceleration"
+
+
+@contextmanager
+def _try_lock(root):
+    with (root / "calibration.lock").open("a+b") as fd:
+        if os.name == "nt":
+            import msvcrt
+
+            fd.seek(0)
+            try:
+                msvcrt.locking(fd.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                yield False
+                return
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+        # Closing fd releases the lock even if calibration fails.
+        yield True
+
+
+def _read_profile(path, ids):
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8"))
+        if profile["schema"] == SCHEMA and isinstance(profile["results"], list):
+            success = [row for row in profile["results"] if "seconds" in row]
+            if success and all(
+                row["id"] in ids
+                and isinstance(row["seconds"], (int, float))
+                and math.isfinite(row["seconds"])
+                and row["seconds"] >= 0
+                for row in success
+            ):
+                return profile
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _write_profile(path, profile):
+    # A killed process must not leave a valid-looking partial profile.
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        draft = Path(staging) / "profile.json"
+        draft.write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        draft.replace(path)
+
+
+def _advertised(ffmpeg):
+    output = subprocess.check_output(
+        [ffmpeg, "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL, timeout=4
+    ).decode("utf-8", "replace")
+    return set(re.findall(r"^\s+V\S+\s+(\S+)", output, flags=re.M))
+
+
+def _measure(
+    ffmpeg, source, routes, video_index, workload, start, duration, length, root
+):
+    available = _advertised(ffmpeg)
+    wanted, max_seconds = {"short": (16, 1.0), "medium": (72, 3.0), "long": (144, 6.0)}[
+        length
+    ]
+    time_limit = (
+        min(duration, max_seconds) if duration and duration > 0 else max_seconds
+    )
+    if length == "long" and duration:
+        # Very short samples overemphasize encoder startup; avoid title frames
+        # when timing a longer timeline and keep the sample within the cut.
+        start += max(0.0, min(duration * 0.25, duration - time_limit))
+    audio = (
+        ["-map", "0:a?", "-c:a", "aac", "-b:a", "96k"]
+        if workload == "proxy"
+        else ["-an"]
+    )
+    report = []
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        stage = Path(temp)
+        filters = ["setpts=PTS-STARTPTS"]
+        if workload == "proxy":
+            filters.append(PROXY_SCALE)
+        if workload in ("subtitle", "subtitle+overlay", "subtitle-export"):
+            (stage / "sample.ass").write_text(SAMPLE_ASS, encoding="utf-8")
+            filters.append("ass=sample.ass")
+        if workload in ("overlay", "subtitle+overlay"):
+            # Use the actual overlay filter with a small synthetic still.
+            inputs = [
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white@0.7:s=256x48:r=24:d=0.05,format=rgba",
+            ]
+        else:
+            inputs = []
+        deadline = perf_counter() + PROFILE_TIMEOUT
+        for route in routes:
+            if route.name not in available:
+                report.append({"id": route.id, "status": "not-advertised"})
+                continue
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                report.append({"id": route.id, "status": "budget"})
+                continue
+            dst = stage / "sample.mp4"
+            dst.unlink(missing_ok=True)
+            graph = f"[0:{video_index}]" + ",".join(filters)
+            graph += "[sample];[sample][1:v]overlay=x=0:y=0" if inputs else ""
+            graph += route.video_filter + "[encoded]"
+            begin = perf_counter()
+            try:
+                process = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        "-abort_on",
+                        "empty_output",
+                        *route.input_args,
+                        "-ss",
+                        str(start),
+                        "-i",
+                        str(source),
+                        *inputs,
+                        "-filter_complex_threads",
+                        "4",
+                        "-filter_complex",
+                        graph,
+                        "-map",
+                        "[encoded]",
+                        *audio,
+                        "-fps_mode",
+                        "passthrough",
+                        "-frames:v",
+                        str(wanted),
+                        "-t",
+                        str(time_limit),
+                        *route.output_args,
+                        "-movflags",
+                        "+faststart",
+                        dst.name,
+                    ],
+                    cwd=stage,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=min(remaining, SAMPLE_TIMEOUT),
+                )
+            except subprocess.TimeoutExpired:
+                report.append({"id": route.id, "status": "timeout"})
+                continue
+            if process.returncode or not dst.is_file() or dst.stat().st_size == 0:
+                stderr = process.stderr.decode("utf-8", "replace").replace(
+                    str(source), "<source>"
+                )
+                report.append(
+                    {
+                        "id": route.id,
+                        "status": "failed",
+                        "detail": stderr.strip()[-500:],
+                    }
+                )
+                continue
+            report.append({"id": route.id, "seconds": round(perf_counter() - begin, 5)})
+    return report
+
+
+def _selected(routes, profile):
+    ranks = sorted(
+        (row for row in profile["results"] if "seconds" in row),
+        key=lambda row: row["seconds"],
+    )
+    by_id = {route.id: route for route in routes}
+    ordered = [by_id[row["id"]] for row in ranks]
+    if routes[0] not in ordered:
+        ordered.append(routes[0])
+    return ordered
+
+
+def calibrated_routes(
+    ffmpeg, source, routes, stream, workload, threads, start, duration
+):
+    """Calibrate at first relevant use, then reuse the compatible timed routes."""
+    try:
+        target = Path(ffmpeg).resolve(strict=True)
+        stat = target.stat()
+        video_index = stream["index"]
+        pixels = (stream.get("width") or 0) * (stream.get("height") or 0)
+        size = "small" if pixels <= 921600 else "hd" if pixels <= 2228224 else "large"
+        if duration is None or duration > 10:
+            length = "long"
+        else:
+            length = "short" if duration <= 3 else "medium"
+        hardware = _hardware(threads)
+        key = [
+            SCHEMA,
+            str(target),
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ino,
+            hardware,
+            workload,
+            stream.get("codec_name"),
+            stream.get("pix_fmt"),
+            size,
+            length,
+            [vars(route) for route in routes],
+        ]
+        profile_id = hashlib.sha256(
+            json.dumps(key, sort_keys=True).encode()
+        ).hexdigest()
+        root = _cache_root()
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / (profile_id + ".json")
+        ids = {route.id for route in routes}
+        profile = _read_profile(path, ids)
+        if profile:
+            return _selected(routes, profile), {
+                **profile,
+                "status": "cached",
+                "profile_id": profile_id,
+            }
+        with _try_lock(root) as locked:
+            if not locked:
+                return routes[:1], {"status": "another process is calibrating"}
+            profile = _read_profile(path, ids)
+            if profile:
+                return _selected(routes, profile), {
+                    **profile,
+                    "status": "cached",
+                    "profile_id": profile_id,
+                }
+            begin = perf_counter()
+            results = _measure(
+                str(target),
+                source,
+                routes,
+                video_index,
+                workload,
+                start,
+                duration,
+                length,
+                root,
+            )
+            profile = {
+                "schema": SCHEMA,
+                "workload": workload,
+                "hardware": hardware,
+                "results": results,
+                "calibration_seconds": round(perf_counter() - begin, 3),
+                "sample_class": length,
+            }
+            status = "measured"
+            if any("seconds" in row for row in results):
+                # An unwritable cache must not discard a successful ranking.
+                try:
+                    _write_profile(path, profile)
+                except OSError:
+                    status = "measured without persistent cache"
+            else:
+                status = "no usable sample"
+        return _selected(routes, profile), {
+            **profile,
+            "status": status,
+            "profile_id": profile_id,
+        }
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        return routes[:1], {"status": "calibration unavailable", "detail": str(exc)}
+
+
+def mark_route_failed(route, record, error):
+    """Invalidate a cached route only on a positive device/driver rejection."""
+    if not record or route.name == "libx264":
+        return
+    if not re.search(
+        r"no (capable devices|supported devices|va display|device available)|"
+        r"cannot load (libcuda|nvcuda)|driver does not support|unsupported device|"
+        r"device (lost|removed)|cuda_error_no_device",
+        str(error),
+        flags=re.I,
+    ):
+        return
+    profile_id = record.get("profile_id", "")
+    if not re.fullmatch("[0-9a-f]{64}", profile_id):
+        return
+    root = _cache_root()
+    path = root / (profile_id + ".json")
+    try:
+        with _try_lock(root) as locked:
+            if not locked or not path.is_file():
+                return
+            profile = json.loads(path.read_text(encoding="utf-8"))
+            for row in profile["results"]:
+                if row["id"] == route.id and "seconds" in row:
+                    del row["seconds"]
+                    row["status"] = "device rejected during render"
+                    _write_profile(path, profile)
+                    break
+    except (OSError, TypeError, ValueError, KeyError):
+        pass

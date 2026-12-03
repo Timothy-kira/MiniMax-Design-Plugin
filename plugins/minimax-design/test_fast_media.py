@@ -68,6 +68,65 @@ class FastMediaTests(unittest.TestCase):
         self.assertNotEqual(ret.returncode, 0)
         return ret.stderr
 
+    def test_benchmark_runs_once_and_reuses_device_and_tool_profile(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(
+                os.environ, {"MINIMAX_MEDIA_CACHE": str(self.base / "profiles")}
+            ),
+        ):
+            from fast_media import ENCODERS, cpu_threads
+            from media_acceleration import (
+                build_routes,
+                calibrated_routes,
+                mark_route_failed,
+            )
+
+            threads = cpu_threads()
+            cpu = build_routes("libx264", "picture", ENCODERS, threads)[0]
+            rejected = build_routes("h264_nvenc", "picture", ENCODERS, threads)[0]
+            rejected = type(rejected)(
+                rejected.name,
+                ("-hwaccel", "not-an-ffmpeg-decoder"),
+                rejected.output_args,
+                rejected.video_filter,
+            )
+            stream = {"index": 0, "width": 160, "height": 96, "codec_name": "h264"}
+
+            def calibrate():
+                return calibrated_routes(
+                    FFMPEG,
+                    self.video,
+                    [cpu, rejected],
+                    stream,
+                    "picture",
+                    threads,
+                    0,
+                    2,
+                )
+
+            selected, first = calibrate()
+            self.assertEqual(selected, [cpu])
+            self.assertEqual(first["status"], "measured")
+            self.assertIsInstance(first["results"][0]["seconds"], float)
+            self.assertIn(first["results"][1]["status"], {"failed", "not-advertised"})
+
+            with patch(
+                "media_acceleration._hardware", return_value={"driver": "changed"}
+            ):
+                _, changed = calibrate()
+                self.assertEqual(changed["status"], "measured")
+                self.assertNotEqual(changed["profile_id"], first["profile_id"])
+
+            # Calibration need not open the media at all on a profile hit.
+            self.video.unlink()
+            selected, second = calibrate()
+            self.assertEqual(selected, [cpu])
+            self.assertEqual(second["status"], "cached")
+            self.assertEqual(first["results"], second["results"])
+            mark_route_failed(cpu, second, RuntimeError("No capable devices found"))
+            self.assertEqual(calibrate()[1]["status"], "cached")
+
     def test_preview_orders_original_indices_and_rejects_partial_result(self):
         directory = self.base / "preview"
         self.assertEqual(

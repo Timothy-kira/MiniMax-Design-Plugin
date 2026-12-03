@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import controller
 import local_assets
+import media_tools
 import design_bridge
 from runtime_remote import SEGMENT_ID
 from read_tools import BATCHABLE, LOCAL_READS
@@ -108,6 +109,28 @@ expose("design_asset_search", design_bridge.design_asset_search,
         "order": {"type": "object", "properties": {"by": {"enum": ["createdAt", "updatedAt", "position"]},
                   "direction": {"enum": ["asc", "desc"]}}, "required": ["by", "direction"]},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR}, ["project_id"])
+expose("align_edit_timeline", media_tools.align_timeline,
+       "Reuse approved local dialogue and BGM timings on another cut of the same source. "
+       "Uses original media, edit cuts, and optionally an existing clip match. "
+       "Follow-picture keeps source music phase. Continuous keeps the music bed playing through cuts. "
+       "Writes a new JSON result only when output is provided.",
+       {"project": STR, "reference_project": STR, "tracks": {"enum": ["dialogue", "bgm", "both"]},
+        "captions": mapping(STR), "matched_source": STR, "matched_receipt": STR,
+        "music_mode": {"enum": ["follow-picture", "continuous"]},
+        "music_projects": {"type": "array", "items": STR}, "output": STR}, ["project"])
+expose("extract_edit_dialogue", media_tools.extract_dialogue,
+       "Transcribe local original audio using an existing faster-whisper model, with cached source timings. "
+       "Use a Markdown script or storyboard for dialogue text and search windows. "
+       "Returns a draft and discrepancies for review before subtitle approval.",
+       {"source": STR, "model": STR, "cache": STR, "script": STR, "audio_stream": INT,
+        "language": STR, "review": {"type": "array", "items": {"type": "array", "minItems": 2,
+                                                    "maxItems": 2, "items": NUM}}},
+       ["source", "model", "cache"])
+expose("match_edit_clip", media_tools.match_clip,
+       "Find the time range of a single original-speed clip in its original video using a unique audio match. "
+       "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
+       {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
+
 expose("find_local_assets", local_assets.search,
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
        "Use scanned_at/refresh_recommended to assess freshness. Raise scan budgets for large roots or select a subfolder. "

@@ -86,7 +86,8 @@ def main():
     with (ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as job_controls,
           ThreadPoolExecutor(max_workers=1) as design_reads,
           ThreadPoolExecutor(max_workers=1) as batches,
-          ThreadPoolExecutor(max_workers=3) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads):
+          ThreadPoolExecutor(max_workers=3) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
+          ThreadPoolExecutor(max_workers=1) as media_edits):
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -106,6 +107,10 @@ def main():
                 asset_reads.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":
                 batches.submit(respond, packet)
+            elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
+                "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip",
+            }:
+                media_edits.submit(respond, packet)
             elif is_local_read(packet):
                 local_reads.submit(respond, packet)
             elif is_design_read(packet):

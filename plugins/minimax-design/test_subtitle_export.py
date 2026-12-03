@@ -1,0 +1,189 @@
+"""Check one-pass caption export against real MP4 frames and audio packets."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_fast_media import FFMPEG, av
+
+SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/burn_subtitles.py"
+ASS = r"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 160
+PlayResY: 96
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,16,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.60,0:00:01.00,Default,,0,0,0,,{\p1}m 0 0 l 96 0 96 24 0 24
+"""
+
+
+@unittest.skipUnless(FFMPEG and av, "Real FFmpeg and PyAV are required")
+class SubtitleExportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.source = self.folder / "previous.mp4"
+        self.ass = self.folder / "caption file.ass"
+        self.ass.write_text(ASS, encoding="utf8")
+        self.output = self.folder / "captioned.mp4"
+
+    def ff(self, *args):
+        subprocess.run(
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, args)],
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+
+    def cli(self, output=None, ok=True):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(SCRIPT),
+                str(self.source),
+                str(self.ass),
+                str(output or self.output),
+                "--encoder",
+                "libx264",
+            ],
+            env={**os.environ, "FFMPEG_BINARY": FFMPEG},
+            capture_output=True,
+            encoding="utf8",
+            timeout=20,
+        )
+        if not ok:
+            self.assertNotEqual(result.returncode, 0)
+            return result.stderr
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def create_input(self, audio_offset, video_offset, filtergraph="null"):
+        self.ff(
+            "-itsoffset",
+            audio_offset,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=2",
+            "-itsoffset",
+            video_offset,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=160x96:r=24:d=1.5",
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "aac",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+            "-bf",
+            "0",
+            "-vf",
+            filtergraph,
+            "-fps_mode",
+            "passthrough",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-video_track_timescale",
+            "24000",
+            "-bsf:v",
+            "h264_metadata=colour_primaries=1:transfer_characteristics=1",
+            self.source,
+        )
+
+    def audio(self, path):
+        with av.open(str(path)) as box:
+            stream = box.streams.audio[0]
+            duration = stream.duration * stream.time_base
+            packets = [
+                (bytes(p), p.pts * p.time_base, p.duration * p.time_base)
+                for p in box.demux(stream)
+                if p.size
+            ]
+            return duration, packets
+
+    def video(self, path):
+        with av.open(str(path)) as box:
+            stream = box.streams.video[0]
+            codec = stream.codec_context
+            tags = (
+                codec.color_range,
+                codec.colorspace,
+                codec.color_trc,
+                codec.color_primaries,
+            )
+            frames = {}
+            for frame in box.decode(stream):
+                pts = frame.pts * frame.time_base
+                # Inspect a center pixel inside the bottom-center ASS vector caption.
+                frames[pts] = frame.to_image().getpixel((80, 80))[0]
+            return box.start_time, stream.duration * stream.time_base, tags, frames
+
+    def test_audio_first_preserves_aac_and_timing_with_vfr_picture(self):
+        self.create_input("0", "0.25", r"setpts=PTS+gte(N\,15)*3")
+        with av.open(str(self.source)) as box:
+            self.assertEqual(box.streams.audio[0].index, 0)
+            self.assertEqual(box.streams.video[0].index, 1)
+
+        report = self.cli()
+        self.assertEqual(report["encoder"], "libx264")
+        self.assertEqual(report["audio"], "stream copy")
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+        source = self.video(self.source)
+        result = self.video(self.output)
+        # With delayed VFR tracks the MP4 stream-duration estimate may differ
+        # by one frame. Compare actual decoded PTS rather than the estimate.
+        self.assertEqual(source[0], result[0])
+        self.assertEqual(source[2], (1, 1, 1, 1))
+        self.assertEqual(source[2], result[2])
+        self.assertGreater(self.audio(self.output)[0], result[1])
+        self.assertEqual(list(source[3]), list(result[3]))
+        self.assertGreater(
+            len({b - a for a, b in zip(source[3], list(source[3])[1:])}), 1
+        )
+        for pts, luma in result[3].items():
+            with self.subTest(pts=pts):
+                self.assertEqual(luma > 200, 0.60 <= float(pts) < 1.00)
+
+    def test_caption_times_are_relative_to_nonzero_source_origin(self):
+        self.create_input("0.5", "0.5")
+        self.cli()
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+        source = self.video(self.source)
+        result = self.video(self.output)
+        self.assertGreater(source[0], 0)
+        self.assertEqual(source[:3], result[:3])
+        self.assertEqual(list(source[3]), list(result[3]))
+        start = source[0] / av.time_base
+        for pts, luma in result[3].items():
+            with self.subTest(pts=pts):
+                self.assertEqual(luma > 200, 0.60 <= float(pts) - start < 1.00)
+
+    def test_rejects_output_path_that_is_the_source(self):
+        self.create_input("0", "0")
+        data = self.source.read_bytes()
+        self.assertIn("separate from input", self.cli(self.source, ok=False))
+        self.assertEqual(self.source.read_bytes(), data)
