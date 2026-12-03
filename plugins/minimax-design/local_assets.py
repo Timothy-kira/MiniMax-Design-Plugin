@@ -23,9 +23,10 @@ EXTENSIONS = frozenset("""
 
 def records(root, max_entries, deadline):
     visited = 0
-    pending = [root]
+    pending = [(root, "")]
     while pending:
-        with os.scandir(pending.pop()) as entries:
+        folder, prefix = pending.pop()
+        with os.scandir(folder) as entries:
             for entry in entries:
                 visited += 1
                 if visited > max_entries or time.monotonic() >= deadline:
@@ -37,10 +38,10 @@ def records(root, max_entries, deadline):
                     if entry.is_dir(follow_symlinks=False):
                         if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                             continue
-                        pending.append(entry.path)
+                        pending.append((entry.path, prefix + entry.name + os.sep))
                     elif Path(entry.name).suffix.casefold() in EXTENSIONS and entry.is_file(follow_symlinks=False):
                         info = entry.stat(follow_symlinks=False)
-                        yield (entry.name.casefold(), os.path.relpath(entry.path, root),
+                        yield (entry.name.casefold(), prefix + entry.name,
                                info.st_size, info.st_mtime_ns)
                 except FileNotFoundError:
                     continue

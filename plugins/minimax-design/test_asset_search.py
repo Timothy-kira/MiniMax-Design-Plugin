@@ -29,9 +29,9 @@ class AssetSearchTests(unittest.TestCase):
     def test_local_inventory_pages_are_stable_until_refresh(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(controller, "ROOT", Path(tmp) / "state"):
             folder = Path(tmp) / "assets"
-            (folder / "other").mkdir(parents=True)
+            (folder / "other" / "海洋馆").mkdir(parents=True)
             (folder / ".hilo").mkdir()
-            for name in ("11%_A.mp4", "11%_B.PNG", "other/11%_B.PNG", "11xx.mkv",
+            for name in ("11%_A.mp4", "11%_B.PNG", "other/11%_B.PNG", "other/海洋馆/11%_B.PNG", "11xx.mkv",
                          ".hilo/11%_C.png", "ignore.bin"):
                 (folder / name).write_bytes(b"123")
 
@@ -41,7 +41,7 @@ class AssetSearchTests(unittest.TestCase):
             first = query()
             second = query(cursor=first["nextCursor"])
             self.assertEqual([Path(i["path"]).relative_to(folder).as_posix() for i in first["items"] + second["items"]],
-                             ["11%_A.mp4", "11%_B.PNG", "other/11%_B.PNG"])
+                             ["11%_A.mp4", "11%_B.PNG", "other/11%_B.PNG", "other/海洋馆/11%_B.PNG"])
             self.assertIsNone(second["nextCursor"])
             (folder / "11%_A.mp4").unlink()
             (folder / "11%_New.jpg").write_bytes(b"123456")
