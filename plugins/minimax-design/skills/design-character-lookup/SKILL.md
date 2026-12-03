@@ -1,6 +1,6 @@
 ---
 name: design-character-lookup
-description: Resolve character aliases and original character sheets for storyboards and asset assignments. Use also when fitting a new outfit to an established character, preparing a masked turnaround, or saving the finished look to the Design canvas.
+description: 查找画布角色、英文名和原始设定图。用户要给角色穿一整套新造型、制作打码三视图或归档造型时使用；整套换装用含大头像的完整原图生成，再打码。
 ---
 
 # 查找画布角色与素材
@@ -13,8 +13,6 @@ description: Resolve character aliases and original character sheets for storybo
 
 用户要求把多张已选素材放进同一张画布时，可用一次 `deliver`，给每份来源、资源及对应位置填写相同的 key。已有版本直接引用 versionId。替换已有位置时按资源 ID 和基准版本提交 `new_version`。不同项目分别处理。
 
-在已确认的造型上换鞋、换单品或只改右侧三视图，使用[局部换装](../partial-wardrobe/SKILL.md)，从用户指定的当前造型取原像素。
+给角色穿一整套新造型（如「这一套给他穿」）时，走[角色换装与三视图](references/wardrobe-turnaround.md)。用清晰的完整原始设定图一次换好大头像与三视图，核对各视角后再给右侧正面和侧面的整颗头打码。衣物提取与独立打码也见该流程。
 
-衣物参考、整套角色换装或三视图头像打码，按[角色换装与三视图](references/wardrobe-turnaround.md)处理。角色姓名相符之后，还要核对所用图片确实是该角色的原始设定图。
-
-用户说「按规则换到角色身上」时，将清晰、未打码的原始角色设定图与本次确认的衣物图交给生成工具，沿用原图脸型、发型发色、耳形、身形和三视图排版。先在清晰的换装结果中核对五官、耳形和服装，再用本地像素工具另存交付副本，只给右侧正面和侧面全身像的整颗头打满马赛克，保留独立大头像与背面视图。若用户另行指定打码范围，则按当次要求执行。
+在已确认的造型上微调单品或装饰时，走[局部换装](../partial-wardrobe/SKILL.md)。根据改动是否影响大头像取景内的外观决定编辑范围；用户明确指定的区域和打码范围优先。
