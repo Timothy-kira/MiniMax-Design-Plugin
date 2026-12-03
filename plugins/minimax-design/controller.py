@@ -2,6 +2,7 @@
 import argparse
 import base64
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -43,6 +44,7 @@ REMOTE_SETUP_EVENT_FIELDS = {
 COLAB_ALLOCATION_TIMEOUT = 390
 COLAB_ALLOCATION_SETTLE = 15
 COLAB_PREFLIGHT_RESERVE = 45
+GENERATION_PRELUDE_BACKOFF = (5, 15, 30)
 CLI_TRANSPORTS = ("auto", "native", "configured")
 RUNTIME_SHAPES = ("auto", "standard", "high_mem")
 QUEUE_HOOK_MODES = ("events", "notify", "off")
@@ -840,6 +842,8 @@ def resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud):
         raise ValueError("Cloud execution needs explicit authorization for the chosen plan and assets")
     job = directory(job_id)
     state = status(job_id)
+    if state["phase"] == "review_pending":
+        return submit_review_resume(job, plan_job_id, plan_sha256)
     if state["phase"] != "awaiting_generation":
         raise ValueError("Wait for the retained runtime to finish preparing")
     original = read_json(job / "plan.json")
@@ -852,6 +856,80 @@ def resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud):
         os.fsync(stream.fileno())
     return {"job_id": job_id, "replacement_plan_id": plan_job_id, "phase": "resume_requested",
             "session": state["session"]}
+
+
+@contextmanager
+def runtime_review_lock(job):
+    # Serialize release and resume across MCP servers and background workers.
+    with (job / "runtime-review.lock").open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise ValueError("Another runtime review action is being recorded") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("Another runtime review action is being recorded") from error
+        yield
+
+
+def reviewed_generation_checkpoint(job, state):
+    path = job / "generation-checkpoint.json"
+    interruption = state.get("generation_transport") or {}
+    if (state["phase"] != "review_pending" or state.get("runtime_released") is not False
+            or interruption.get("state") != "interrupted" or interruption.get("stage") != "cli_prelude"
+            or not path.is_file() or (job / "artifact.json").exists() or (job / "segment-outputs.json").exists()):
+        raise ValueError("Resume requires a retained runtime with a verified pre-dispatch interruption")
+    checkpoint = read_json(path)
+    lease = read_json(job / "lease.json")
+    session = checkpoint["session"]
+    if (not re.fullmatch(re.escape(job.name) + r"-[1-9][0-9]*", session)
+            or lease["released"] or lease["new_outcome"] != "returned"
+            or any(session != source.get("session") for source in (lease, state["runtime_review"], interruption))
+            or (checkpoint["gpu"], checkpoint["variant"]) != (state["gpu"], state["variant"])):
+        raise ValueError("The generation checkpoint does not match the retained runtime")
+    if time.time() >= checkpoint["deadline"] - 43:
+        raise TimeoutError("The original generation deadline leaves no budget for a safe resume")
+    if not (job / "started").is_file() or (job / "started").read_text() != sha256(job / "plan.json"):
+        raise RuntimeError("Refusing to resume an unapproved or modified original plan")
+    return checkpoint
+
+
+def review_resume_pending(job):
+    path = job / "runtime-review-resume.json"
+    if not path.exists():
+        return False
+    request = read_json(path)
+    return request["state"] != "finished" and time.time() < request["checkpoint"]["deadline"] + 16
+
+
+def submit_review_resume(job, plan_job_id, plan_sha256):
+    with runtime_review_lock(job):
+        state = status(job.name)
+        checkpoint = reviewed_generation_checkpoint(job, state)
+        if (job / "runtime-review-release.json").exists() or review_resume_pending(job):
+            raise ValueError("A release or resume review has already been submitted for this runtime")
+        if (plan_job_id, plan_sha256) != (checkpoint["plan_job_id"], checkpoint["plan_sha256"]):
+            raise ValueError("Resume requires the exact generation plan and digest approved before interruption")
+        read_replacement(plan_job_id, plan_sha256)
+        path = job / "runtime-review-resume.json"
+        request = {"state": "requested", "checkpoint": checkpoint, "requested_at": time.time(),
+                   "id": uuid.uuid4().hex}
+        save(path, request)
+        try:
+            process = background("resume-monitor", job, "monitor.log")
+        except OSError:
+            save(path, {**request, "state": "finished", "error": "monitor_start_failed"})
+            raise
+        log_event(job, "runtime_review_resume_requested", session=checkpoint["session"],
+                  plan_job_id=plan_job_id, request_id=request["id"])
+        return {"job_id": job.name, "replacement_plan_id": plan_job_id, "phase": "resume_requested",
+                "session": checkpoint["session"], "monitor_pid": process.pid}
 
 
 def update(job, phase, **fields):
@@ -1047,12 +1125,12 @@ else:
 
 
 def exec_connection_lost(reply):
-    text = reply.get("stderr", "") + "\n" + reply.get("stdout", "")
+    text = clean_cli_text(reply.get("stderr", "") + "\n" + reply.get("stdout", ""))
     return reply["exit_code"] != 0 and "RuntimeError: Connection was lost." in text
 
 
 def disconnected_in_exec_prelude(reply):
-    text = reply.get("stderr", "") + "\n" + reply.get("stdout", "")
+    text = clean_cli_text(reply.get("stderr", "") + "\n" + reply.get("stdout", ""))
     return (exec_connection_lost(reply) and re.search(r"execution\.py:\d+ in exec_command", text) is not None
             and "os.makedirs('/content', exist_ok=True)" in text)
 
@@ -1178,8 +1256,17 @@ def review_runtime(job_id, action, reason="", *, probe_exec=False):
                                    if line.startswith(f"[{session}] ") and " | Status: " in line), "")
             if session_status == "IDLE" or session_status.startswith("BUSY ("):
                 receipt.update(provider_state="active", session_idle=session_status == "IDLE")
-                if probe_exec and session_status == "IDLE":
-                    receipt.update(probe_session_exec(transport, plan["account"], session))
+                if session_status == "IDLE":
+                    if probe_exec:
+                        receipt.update(probe_session_exec(transport, plan["account"], session))
+                    if not review_resume_pending(job) and not (job / "runtime-review-release.json").exists():
+                        try:
+                            checkpoint = reviewed_generation_checkpoint(job, state)
+                        except (ValueError, OSError, RuntimeError):
+                            pass
+                        else:
+                            receipt["resume_plan"] = {key: checkpoint[key] for key in
+                                                      ("plan_job_id", "plan_sha256", "deadline")}
             elif explicit_session_missing(reply, session) and allocation_has_settled(lease):
                 sessions = transport.run_colab(plan["account"], ["sessions"], timeout_seconds=20)
                 evidence = provider_session_absence(sessions, session)
@@ -1190,6 +1277,17 @@ def review_runtime(job_id, action, reason="", *, probe_exec=False):
                   session_idle=receipt["session_idle"],
                   **({"exec_reachable": receipt["exec_reachable"]} if "exec_reachable" in receipt else {}))
         return receipt
+    with runtime_review_lock(job):
+        state = status(job_id)
+        lease = read_json(job / "lease.json")
+        if state["phase"] != "review_pending" or lease["released"] or state["runtime_review"]["session"] != session:
+            raise ValueError("The retained runtime no longer matches the review")
+        return submit_review_decision(job, action, reason, session)
+
+
+def submit_review_decision(job, action, reason, session):
+    if review_resume_pending(job):
+        raise ValueError("A resume review has already been submitted for this runtime")
     release_request = job / "runtime-review-release.json"
     if release_request.exists():
         raise ValueError("A release review has already been submitted for this runtime")
@@ -1197,7 +1295,7 @@ def review_runtime(job_id, action, reason="", *, probe_exec=False):
     if action == "keep":
         save(job / "runtime-review-keep.json", decision)
         log_event(job, "runtime_review_kept", session=session, reason=reason)
-        return status(job_id)
+        return status(job.name)
     if not reason:
         raise ValueError("Provide a reason before releasing the retained runtime")
     if not (job / "started").exists() or (job / "started").read_text() != sha256(job / "plan.json"):
@@ -1212,7 +1310,7 @@ def review_runtime(job_id, action, reason="", *, probe_exec=False):
     except OSError:
         release_request.unlink(missing_ok=True)
         raise
-    return {"job_id": job_id, "phase": "review_release_requested", "session": session,
+    return {"job_id": job.name, "phase": "review_release_requested", "session": session,
             "monitor_pid": process.pid}
 
 
@@ -1290,17 +1388,119 @@ def cleanup(job, transport, plan, lease):
     return False
 
 
+def require_colab_reply(reply, phase):
+    if reply["exit_code"] != 0:
+        raise RuntimeError(f"{phase} failed (Colab exit {reply['exit_code']}). Check run.log.")
+    return reply
+
+
+def require_remote(markers, reply, phase):
+    if failure := markers.get("failed"):
+        kind = failure.get("error_kind") or "remote_failure"
+        detail = failure.get("message") or "Check run.log."
+        raise RuntimeError(f"{phase} failed ({kind}). {detail}")
+    return require_colab_reply(reply, phase)
+
+
+def generation_config(job, plan, item, nonce):
+    remote_config = {**plan["runtime_options"], "job_id": job.name, "nonce": nonce, "gpu": item["gpu"],
+                     "min_vram_gib": item["min_vram_gib"], "min_ram_gib": item["min_ram_gib"],
+                     "comfy_revision": plan["comfy_revision"], "timeout_seconds": plan["timeout_seconds"],
+                     "setup_timeout_seconds": plan["setup_timeout_seconds"],
+                     "assets": item["assets"], "reference_uploads": item["uploads"],
+                     "audio_mode": plan.get("audio_mode", "generated")}
+    workflow_keys = ("segments",) if "segments" in item else ("graph", "output_node")
+    remote_config.update({key: item[key] for key in workflow_keys})
+    remote_config["reference_uploads"] = [{k: ref[k] for k in ("name", "sha256")}
+                                            for ref in item["uploads"] if ref["name"].startswith("reference-")]
+    return remote_config
+
+
+def apply_replacement(remote_config, replacement, active_plan):
+    for key in ("segments", "graph", "output_node"):
+        remote_config.pop(key, None)
+        if key in replacement:
+            remote_config[key] = replacement[key]
+    remote_config["assets"] = replacement["assets"]
+    remote_config["audio_mode"] = active_plan.get("audio_mode", "generated")
+
+
+def approved_runner(plan):
+    runner = HERE / "runtime_remote.py"
+    if sha256(runner) != plan["runner_sha256"]:
+        raise RuntimeError("The remote runner changed after planning; create a new plan")
+    return runner.read_text(encoding="utf-8")
+
+
+def run_review_resume_worker(job, plan, request):
+    checkpoint = request["checkpoint"]
+    session = checkpoint["session"]
+    request_path = job / "runtime-review-resume.json"
+    with runtime_review_lock(job):
+        stored = read_json(request_path)
+        lease = read_json(job / "lease.json")
+        if (stored != request or request["state"] != "monitoring"
+                or status(job.name)["phase"] != "review_resuming"
+                or lease["released"] or lease["session"] != session
+                or (job / "runtime-review-release.json").exists()):
+            raise ValueError("The review no longer authorizes generation on this runtime")
+        save(request_path, {**request, "state": "started"})
+
+    active_plan = read_replacement(checkpoint["plan_job_id"], checkpoint["plan_sha256"])
+    item = next(item for item in plan["candidates"]
+                if (item["gpu"], item["variant"]) == (checkpoint["gpu"], checkpoint["variant"]))
+    source = approved_runner(plan)
+    nonce = uuid.uuid4().hex
+    remote_config = generation_config(job, plan, item, nonce)
+    if drive := plan.get("drive_cache_relative"):
+        remote_config.update(cache_dir=f"/content/drive/MyDrive/{drive}", local_environment=True)
+    if plan.get("hold_for_generation"):
+        replacement = replacement_candidate(plan, active_plan, item["gpu"], item["variant"])
+        apply_replacement(remote_config, replacement, active_plan)
+
+    _, transport, pool = identity(plan, job)
+    claim_id = read_json(job / "claim.json")["id"]
+    claims = pool.status(provider="colab", account_id=plan["profile_id"], active_only=True)["claims"]
+    if not any(claim["id"] == claim_id and claim["thread_id"] == job.name and claim["run_id"] == job.name
+               and claim["state"] != "stopping" for claim in claims):
+        raise RuntimeError("The original runtime claim is no longer active for this job")
+
+    def call(arguments, timeout, **options):
+        return transport.run_colab(plan["account"], arguments, timeout_seconds=timeout, **options)
+
+    def check_cancel():
+        if (job / "cancel").exists():
+            raise InterruptedError("Cancellation requested")
+
+    check_cancel()
+    if time.time() >= checkpoint["deadline"] - 43:
+        raise TimeoutError("The original generation deadline leaves no budget for a safe resume")
+    if not named_session_idle(call(["status", "-s", session], 15), session):
+        raise RuntimeError("The exact retained Colab session was not confirmed IDLE")
+    check_cancel()
+
+    log_event(job, "runtime_review_generation_resumed", session=session, request_id=request["id"])
+    markers = {}
+    output_events = Queue()
+    reconnecting = threading.Event()
+    reconnecting.set()
+    seen = set()
+    with RunLog(job / "run.log") as run_log:
+        stream, flush_sampling = remote_stream(
+            job, session, nonce, run_log, markers, output_events, reconnecting,
+            lambda marker: record_remote_setup_event(job, session, marker, None, seen),
+        )
+        generate_on_session(job, plan, active_plan, remote_config, checkpoint, source, call,
+                            check_cancel, stream, flush_sampling, markers, output_events, reconnecting)
+
+
 def run_worker(job, plan):
     with RunLog(job / "run.log") as run_log:
         return _run_worker(job, plan, run_log)
 
 
 def _run_worker(job, plan, run_log):
-    log_lock = threading.Lock()
-    runner = HERE / "runtime_remote.py"
-    if sha256(runner) != plan["runner_sha256"]:
-        raise RuntimeError("The remote runner changed after planning; create a new plan")
-    source = runner.read_text(encoding="utf-8")
+    source = approved_runner(plan)
     accounts, transport, pool = identity(plan, job)
     probe_only = plan.get("preflight_only", False)
     if plan.get("drive_cache_relative") and not probe_only and not isinstance(transport, managed_cli.NativeCLI):
@@ -1322,11 +1522,6 @@ def _run_worker(job, plan, run_log):
     def call(arguments, timeout, **options):
         return transport.run_colab(plan["account"], arguments, timeout_seconds=timeout, **options)
 
-    def require(reply, phase):
-        if reply["exit_code"] != 0:
-            raise RuntimeError(f"{phase} failed (Colab exit {reply['exit_code']}). Check run.log.")
-        return reply
-
     def check_cancel():
         if (job / "cancel").exists():
             raise InterruptedError("Cancellation requested")
@@ -1342,68 +1537,18 @@ def _run_worker(job, plan, run_log):
         session_counter += 1
         session = f"{job.name}-{session_counter}"
         nonce = uuid.uuid4().hex
-        output_events = Queue()
         preflight_stage = None
         seen_setup_events = set()
-        awaiting_generation_reconnect = False
-        def flush_sampling(pending):
-            if pending:
-                update(job, "sampling", sampling_progress=pending.copy())
-                pending.clear()
-
-        def stream(line, pending=None):
-            nonlocal awaiting_generation_reconnect
-            clean_line = line.replace("\x00", "")
-            if clean_line:
-                with log_lock:
-                    run_log.write(clean_line)
-                marker_start = clean_line.find(MARK)
-                if marker_start >= 0:
-                    try:
-                        marker = json.loads(clean_line[marker_start + len(MARK):])
-                    except (TypeError, ValueError):
-                        return
-                    if (isinstance(marker, dict) and isinstance(marker.get("phase"), str)
-                            and marker.get("job_id") == job.name and marker.get("nonce") == nonce):
-                        marker_phase = marker["phase"]
-                        if marker_phase == "sampling_heartbeat":
-                            if isinstance(marker.get("step"), int) and isinstance(marker.get("max_steps"), int):
-                                progress = {"step": marker["step"], "max_steps": marker["max_steps"]}
-                                if "segment_id" in marker:
-                                    progress["segment_id"] = marker["segment_id"]
-                                if pending is None:
-                                    update(job, "sampling", sampling_progress=progress)
-                                else:
-                                    if pending.get("segment_id") != progress.get("segment_id"):
-                                        flush_sampling(pending)
-                                    pending.update(progress)
-                            return
-                        flush_sampling(pending)
-                        markers[marker_phase] = marker
-                        phase = "remote_failed" if marker_phase == "failed" else marker_phase
-                        fields = {"remote_marker": {k: v for k, v in marker.items() if k != "nonce"}}
-                        if awaiting_generation_reconnect:
-                            awaiting_generation_reconnect = False
-                            recovery = {"state": "recovered", "session": session, "remote_phase": marker_phase}
-                            fields["generation_transport"] = recovery
-                            log_event(job, "generation_transport_recovered", **recovery)
-                        update(job, phase, **fields)
-                        record_remote_setup_event(job, session, marker, preflight_stage, seen_setup_events)
-                        if marker_phase == "output_ready":
-                            output_events.put(marker)
-
-        started = time.time()
+        output_events = Queue()
+        reconnecting = threading.Event()
         markers = {}
-        remote_config = {**plan["runtime_options"], "job_id": job.name, "nonce": nonce, "gpu": item["gpu"],
-                         "min_vram_gib": item["min_vram_gib"], "min_ram_gib": item["min_ram_gib"],
-                         "comfy_revision": plan["comfy_revision"], "timeout_seconds": plan["timeout_seconds"],
-                         "setup_timeout_seconds": plan["setup_timeout_seconds"],
-                         "assets": item["assets"], "reference_uploads": item["uploads"],
-                         "audio_mode": plan.get("audio_mode", "generated")}
-        workflow_keys = ("segments",) if "segments" in item else ("graph", "output_node")
-        remote_config.update({key: item[key] for key in workflow_keys})
-        remote_config["reference_uploads"] = [{k: ref[k] for k in ("name", "sha256")}
-                                                for ref in item["uploads"] if ref["name"].startswith("reference-")]
+        stream, flush_sampling = remote_stream(
+            job, session, nonce, run_log, markers, output_events, reconnecting,
+            lambda marker: record_remote_setup_event(job, session, marker, preflight_stage, seen_setup_events),
+        )
+
+        remote_config = generation_config(job, plan, item, nonce)
+
         def preflight_config():
             config = {key: value for key, value in remote_config.items()
                       if key not in {"graph", "output_node", "segments", "reference_uploads", "assets"}}
@@ -1415,13 +1560,6 @@ def _run_worker(job, plan, run_log):
         def remote_exec(config, budget):
             return call(["exec", "-s", session, "--timeout", str(budget)], budget + 8,
                         stdin="CONFIG = " + repr(config) + "\n" + source, on_output=stream)
-
-        def require_remote(reply, phase):
-            if failure := markers.get("failed"):
-                kind = failure.get("error_kind") or "remote_failure"
-                detail = failure.get("message") or "Check run.log."
-                raise RuntimeError(f"{phase} failed ({kind}). {detail}")
-            require(reply, phase)
 
         runtime_shape = plan.get("runtime_shape", "auto")
         high_memory = runtime_shape == "high_mem" or (runtime_shape == "auto" and item["min_ram_gib"] >= 20)
@@ -1533,7 +1671,7 @@ def _run_worker(job, plan, run_log):
             log_event(job, "preflight_retry", session=session, exit_code=result["exit_code"])
             time.sleep(2)
             result = remote_exec(initial, 35)
-        require_remote(result, "Hardware and storage preflight")
+        require_remote(markers, result, "Hardware and storage preflight")
         if not markers.get("gpu_verified") or not markers.get("preflight_ready"):
             raise RuntimeError("Colab did not report a completed hardware and storage preflight")
         if probe_only:
@@ -1549,10 +1687,10 @@ def _run_worker(job, plan, run_log):
             update(job, "mounting_model_cache")
             preflight_stage = "model_cache"
             log_event(job, "preflight_started", session=session, stage=preflight_stage)
-            require(call(["drivemount", "-s", session, "/content/drive"], 75, on_output=stream),
+            require_colab_reply(call(["drivemount", "-s", session, "/content/drive"], 75, on_output=stream),
                     "Authorized Drive cache mount")
             model_cache = f"/content/drive/MyDrive/{drive}"
-            require(call(["exec", "-s", session, "--timeout", "20"], 28, stdin=(
+            require_colab_reply(call(["exec", "-s", session, "--timeout", "20"], 28, stdin=(
                 "from pathlib import Path\n"
                 "drive = Path('/content/drive/MyDrive')\n"
                 "if not drive.is_dir(): raise RuntimeError('Colab Drive mount is missing')\n"
@@ -1560,7 +1698,7 @@ def _run_worker(job, plan, run_log):
                 "Initialize the configured Drive model folder")
             remote_config.update(cache_dir=model_cache, local_environment=True)
             markers.clear()
-            require_remote(remote_exec(preflight_config(), 35), "Persistent model cache preflight")
+            require_remote(markers, remote_exec(preflight_config(), 35), "Persistent model cache preflight")
             if not markers.get("preflight_ready"):
                 raise RuntimeError("Drive model cache preflight did not report usable storage")
         cached = set(markers.get("preflight_ready", {}).get("cached_asset_sha256", []))
@@ -1580,7 +1718,7 @@ def _run_worker(job, plan, run_log):
                 log_event(job, "upload_mkdir_retry", session=session, exit_code=mkdir_reply["exit_code"])
                 time.sleep(2)
                 mkdir_reply = call(mkdir_cmd, 35, stdin=mkdir_stdin)
-            require(mkdir_reply, "Create remote input directory")
+            require_colab_reply(mkdir_reply, "Create remote input directory")
             def upload_with_retry(local_path, remote_path, label):
                 for attempt in range(2):
                     check_cancel()
@@ -1595,7 +1733,7 @@ def _run_worker(job, plan, run_log):
                         log_event(job, "upload_retry", session=session, target=remote_path, exit_code=reply["exit_code"])
                         time.sleep(2)
                         continue
-                    require(reply, label)
+                    require_colab_reply(reply, label)
 
             for ref in refs:
                 if sha256(ref["local_path"]) != ref["sha256"]:
@@ -1617,7 +1755,7 @@ def _run_worker(job, plan, run_log):
                     f"with tarfile.open(bundle, 'r') as tf:\n    tf.extractall({remote!r})\n"
                     "bundle.unlink(missing_ok=True)\n"
                 )
-                require(call(["exec", "-s", session, "--timeout", "45"], 55, stdin=extract_stdin),
+                require_colab_reply(call(["exec", "-s", session, "--timeout", "45"], 55, stdin=extract_stdin),
                         "Extract approved input bundle")
             finally:
                 bundle.unlink(missing_ok=True)
@@ -1635,7 +1773,7 @@ def _run_worker(job, plan, run_log):
             update(job, "preparing_runtime")
             setup_config = {key: value for key, value in remote_config.items()
                             if key not in ("graph", "segments", "output_node")}
-            require_remote(remote_exec({**setup_config, "prepare_only": True,
+            require_remote(markers, remote_exec({**setup_config, "prepare_only": True,
                                         "timeout_seconds": setup_budget, "setup_timeout_seconds": setup_budget},
                                        setup_budget), "Prepare retained Colab runtime")
             if "prepared" not in markers:
@@ -1665,204 +1803,280 @@ def _run_worker(job, plan, run_log):
                 rm_stdin = "from pathlib import Path\n" + "\n".join(
                     f"Path({repr(remote_input + '/' + name)}).unlink(missing_ok=True)" for name in removed_refs
                 ) + "\n"
-                require(call(["exec", "-s", session, "--timeout", "20"], 30, stdin=rm_stdin),
+                require_colab_reply(call(["exec", "-s", session, "--timeout", "20"], 30, stdin=rm_stdin),
                         "Remove stale reference inputs")
             changed_uploads = [ref for ref in replacement["uploads"] if previous_uploads.get(ref["name"]) != ref["sha256"]]
             upload_inputs(changed_uploads)
-            for key in ("segments", "graph", "output_node"):
-                remote_config.pop(key, None)
-                if key in replacement:
-                    remote_config[key] = replacement[key]
-            remote_config["assets"] = replacement["assets"]
-            remote_config["audio_mode"] = active_plan.get("audio_mode", "generated")
+            apply_replacement(remote_config, replacement, active_plan)
             update(job, "resume_accepted", replacement_plan_id=request["job_id"], loras=active_plan.get("loras", {}),
                    segments=active_plan.get("segments", []), audio_mode=remote_config["audio_mode"],
                    continuation=active_plan.get("continuation", "independent"), takes=active_plan.get("takes", 1))
             log_event(job, "generation_resumed", session=session, replacement_plan_id=request["job_id"])
-        check_cancel()
-        remaining = math.floor(deadline - time.time())
-        if remaining < 20:
-            raise TimeoutError("Video generation deadline reached before setup")
-        update(job, "generating")
         preflight_stage = None
-        markers.clear()
-        result = {}
-        def poll_detached_remote():
-            remote_root = f"/content/{job.name}"
-            offset = 0
-            poll_failures = 0
-            quiet = False
-            while True:
-                check_cancel()
-                if time.time() >= deadline:
-                    return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
-                # Observe quiet runs in one remote invocation. New output or exit wakes it early.
-                wait = max(0, min(48 if quiet else 24, int(deadline - time.time()) - 10))
-                poll_started = time.monotonic()
-                reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
-                             stdin=detached_log_request(remote_root, offset, wait))
-                if reply["exit_code"] != 0:
-                    poll_failures += 1
-                    log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,
-                              exit_code=reply["exit_code"])
-                    if poll_failures >= 8:
-                        return reply
-                    time.sleep(5)
-                    continue
-                poll_failures = 0
-                exit_rc = None
-                more = False
-                previous_offset = offset
-                pending = {}
-                for line in clean_cli_text(reply.get("stdout", "")).splitlines(keepends=True):
-                    stripped = line.strip()
-                    if stripped.startswith("__H3_OFF__:"):
-                        try:
-                            offset = int(stripped.split(":", 1)[1])
-                        except ValueError:
-                            pass
-                    elif stripped == "__H3_MORE__":
-                        more = True
-                    elif stripped.startswith("__H3_EXIT__:"):
-                        try:
-                            exit_rc = int(stripped.split(":", 1)[1])
-                        except ValueError:
-                            exit_rc = 1
-                    else:
-                        stream(line, pending)
-                flush_sampling(pending)
-                if exit_rc is not None:
-                    return {"exit_code": exit_rc, "stdout": "", "stderr": ""}
-                quiet = offset == previous_offset and not more
-                if not more:
-                    # A partial log line may still return immediately without advancing the cursor.
-                    pause = max(0, 12 - (time.monotonic() - poll_started)) if quiet else 12
-                    time.sleep(min(pause, max(0, deadline - time.time())))
-
-        def run_generation(budget):
-            inner_cfg = {**remote_config, "timeout_seconds": budget,
-                         "setup_timeout_seconds": min(budget, plan["setup_timeout_seconds"])}
-            if budget >= 600:
-                runner_src = "CONFIG = " + repr(inner_cfg) + "\n" + source
-                launch_cfg = {**inner_cfg, "detached": True,
-                              "_runner_b64": base64.b64encode(runner_src.encode("utf-8")).decode("ascii")}
-                reply = call(["exec", "-s", session, "--timeout", "60"], 70,
-                             stdin="CONFIG = " + repr(launch_cfg) + "\n" + source, on_output=stream)
-                if "detached_started" in markers:
-                    return poll_detached_remote()
-                return reply
-            return call(["exec", "-s", session, "--timeout", str(budget)], budget + 8,
-                        stdin="CONFIG = " + repr(inner_cfg) + "\n" + source, on_output=stream)
-
-        def generate():
-            nonlocal awaiting_generation_reconnect
-            try:
-                reply = run_generation(remaining)
-                if not markers and disconnected_in_exec_prelude(reply) and deadline - time.time() >= 45:
-                    check_cancel()
-                    session_status = call(["status", "-s", session], 15)
-                    if named_session_idle(session_status, session):
-                        check_cancel()
-                        awaiting_generation_reconnect = True
-                        log_event(job, "generation_transport_retry", session=session, stage="cli_prelude")
-                        reply = run_generation(math.floor(deadline - time.time()))
-                if exec_connection_lost(reply) and "failed" not in markers:
-                    last = status(job.name).get("remote_marker", {}).get("phase")
-                    batch_list = [entry["id"] for entry in active_plan.get("segments", [])]
-                    session_st = named_session_state(call(["status", "-s", session], 15), session)
-                    if session_st == "BUSY" and deadline - time.time() >= 60:
-                        log_event(job, "generation_transport_waiting", session=session, remote_phase=last)
-                        while session_st == "BUSY" and deadline - time.time() >= 45:
-                            check_cancel()
-                            time.sleep(min(10, max(1, deadline - time.time() - 45)))
-                            session_st = named_session_state(call(["status", "-s", session], 15), session)
-                    if session_st == "IDLE" and deadline - time.time() >= 45:
-                        outcome_probe = probe_remote_preparation_or_outputs(call, session, job.name, batch_list)
-                        if outcome_probe["outputs"]:
-                            already_done = {item["id"] for item in downloaded}
-                            pending_outputs = [
-                                item_out for item_out in outcome_probe["outputs"]
-                                if not batch_list or item_out["name"].removeprefix("video-").removesuffix(".mp4") not in already_done
-                            ]
-                            log_event(job, "generation_transport_recovered", state="recovered",
-                                      session=session, remote_phase="output_ready",
-                                      recovered_outputs=len(pending_outputs))
-                            for item_out in pending_outputs:
-                                extra = {}
-                                if batch_list:
-                                    extra["segment_id"] = item_out["name"].removeprefix("video-").removesuffix(".mp4")
-                                output_events.put({
-                                    "job_id": job.name, "nonce": nonce, "phase": "output_ready",
-                                    "sha256": item_out["sha256"], "size_bytes": item_out["size_bytes"], **extra,
-                                })
-                            result["response"] = {"exit_code": 0, "stdout": "", "stderr": ""}
-                            return
-                        if (last in PREPARING_GENERATION and "sampling" not in markers
-                                and "output_ready" not in markers and deadline - time.time() >= 75
-                                and outcome_probe["can_resume"]):
-                            check_cancel()
-                            awaiting_generation_reconnect = True
-                            log_event(job, "generation_transport_retry", session=session, stage="preparation",
-                                      remote_phase=last)
-                            reply = run_generation(math.floor(deadline - time.time()))
-                if exec_connection_lost(reply) and "failed" not in markers:
-                    stage = "cli_prelude" if not markers and disconnected_in_exec_prelude(reply) else (
-                        "script_dispatched" if markers else "dispatch_unconfirmed")
-                    detail = ("Colab's Jupyter connection dropped before the generation script was sent."
-                              if stage == "cli_prelude" else
-                              "Lost the Colab Jupyter connection. Inspect the retained session for generation progress.")
-                    failure = {"state": "interrupted", "session": session, "stage": stage,
-                               "remote_phase": (status(job.name).get("remote_marker", {}).get("phase")
-                                                if markers else None)}
-                    log_event(job, "generation_transport_failed", **failure)
-                    state = status(job.name)
-                    update(job, state["phase"], generation_transport=failure)
-                    raise RuntimeError(detail)
-                result["response"] = reply
-            except Exception as error:
-                result["error"] = error
-            finally:
-                output_events.put(None)
-
-        threading.Thread(target=generate, name="colab-render", daemon=True).start()
-        batch_ids = [entry["id"] for entry in active_plan.get("segments", [])]
-        downloaded = []
-        while True:
-            try:
-                artifact = output_events.get(timeout=max(0, deadline + 16 - time.time()))
-            except Empty as error:
-                raise TimeoutError("Colab did not report a completed output before the deadline") from error
-            if artifact is None:
-                if "error" in result:
-                    raise result["error"]
-                all_verified = bool(batch_ids) and len(downloaded) == len(batch_ids)
-                if all_verified and markers.get("failed", {}).get("error_kind") == "timeout":
-                    log_event(job, "verified_outputs_after_timeout", segments=batch_ids)
-                else:
-                    require_remote(result["response"], "ComfyUI inference")
-                if not all_verified:
-                    raise RuntimeError("ComfyUI did not report all planned outputs")
-                save(job / "artifact.json", {"segment_outputs": downloaded})
-                return
-            check_cancel()
-            segment_id = artifact.get("segment_id")
-            if batch_ids:
-                if len(downloaded) >= len(batch_ids) or segment_id != batch_ids[len(downloaded)]:
-                    raise RuntimeError("ComfyUI output did not match the next planned segment")
-                stem = f"video-{segment_id}"
-            else:
-                if segment_id is not None:
-                    raise RuntimeError("Unexpected segment ID in single video output")
-                update(job, "downloading")
-                stem = "video"
-            receipt = download_output(job, session, call, stream, check_cancel, artifact, stem)
-            if not batch_ids:
-                save(job / "artifact.json", receipt)
-                return
-            downloaded.append({"id": segment_id, **receipt})
-            save(job / "segment-outputs.json", downloaded)
-            update(job, status(job.name)["phase"], segment_outputs=downloaded)
+        approval = job / "started"
+        active_id, active_digest = (request["job_id"], request["plan_sha256"]) if plan.get("hold_for_generation") else (
+            job.name, approval.read_text().strip() if approval.is_file() else None)
+        checkpoint = {"session": session, "deadline": deadline, "gpu": item["gpu"], "variant": item["variant"],
+                      "plan_job_id": active_id, "plan_sha256": active_digest}
+        return generate_on_session(job, plan, active_plan, remote_config, checkpoint, source, call,
+                                   check_cancel, stream, flush_sampling, markers, output_events, reconnecting)
     raise RuntimeError("No compatible Colab GPU was allocated from the allowed candidates")
+
+
+def remote_stream(job, session, nonce, run_log, markers, output_events, reconnecting, setup_event):
+    log_lock = threading.Lock()
+    def flush_sampling(pending):
+        if pending:
+            update(job, "sampling", sampling_progress=pending.copy())
+            pending.clear()
+
+    def stream(line, pending=None):
+        clean_line = line.replace("\x00", "")
+        if clean_line:
+            with log_lock:
+                run_log.write(clean_line)
+            marker_start = clean_line.find(MARK)
+            if marker_start >= 0:
+                try:
+                    marker = json.loads(clean_line[marker_start + len(MARK):])
+                except (TypeError, ValueError):
+                    return
+                if (isinstance(marker, dict) and isinstance(marker.get("phase"), str)
+                        and marker.get("job_id") == job.name and marker.get("nonce") == nonce):
+                    marker_phase = marker["phase"]
+                    if marker_phase == "sampling_heartbeat":
+                        markers["sampling"] = marker
+                        if isinstance(marker.get("step"), int) and isinstance(marker.get("max_steps"), int):
+                            progress = {"step": marker["step"], "max_steps": marker["max_steps"]}
+                            if "segment_id" in marker:
+                                progress["segment_id"] = marker["segment_id"]
+                            if pending is None:
+                                update(job, "sampling", sampling_progress=progress)
+                            else:
+                                if pending.get("segment_id") != progress.get("segment_id"):
+                                    flush_sampling(pending)
+                                pending.update(progress)
+                        return
+                    flush_sampling(pending)
+                    markers[marker_phase] = marker
+                    phase = "remote_failed" if marker_phase == "failed" else marker_phase
+                    fields = {"remote_marker": {k: v for k, v in marker.items() if k != "nonce"}}
+                    if reconnecting.is_set():
+                        reconnecting.clear()
+                        recovery = {"state": "recovered", "session": session, "remote_phase": marker_phase}
+                        fields["generation_transport"] = recovery
+                        log_event(job, "generation_transport_recovered", **recovery)
+                    update(job, phase, **fields)
+                    setup_event(marker)
+                    if marker_phase == "output_ready":
+                        output_events.put(marker)
+
+    return stream, flush_sampling
+
+
+def generate_on_session(job, plan, active_plan, remote_config, checkpoint, source, call, check_cancel,
+                        stream, flush_sampling, markers, output_events, reconnecting):
+    session = checkpoint["session"]
+    deadline = checkpoint["deadline"]
+    check_cancel()
+    remaining = math.floor(deadline - time.time())
+    if remaining < 20:
+        raise TimeoutError("Video generation deadline reached before setup")
+    update(job, "generating", generation_transport=None, error=None, runtime_review=None)
+    markers.clear()
+    result = {}
+    nonce = remote_config["nonce"]
+    def poll_detached_remote():
+        remote_root = f"/content/{job.name}"
+        offset = 0
+        poll_failures = 0
+        quiet = False
+        while True:
+            check_cancel()
+            if time.time() >= deadline:
+                return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
+            # Observe quiet runs in one remote invocation. New output or exit wakes it early.
+            wait = max(0, min(48 if quiet else 24, int(deadline - time.time()) - 10))
+            poll_started = time.monotonic()
+            reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
+                         stdin=detached_log_request(remote_root, offset, wait))
+            if reply["exit_code"] != 0:
+                poll_failures += 1
+                log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,
+                          exit_code=reply["exit_code"])
+                if poll_failures >= 8:
+                    return reply
+                time.sleep(5)
+                continue
+            poll_failures = 0
+            exit_rc = None
+            more = False
+            previous_offset = offset
+            pending = {}
+            for line in clean_cli_text(reply.get("stdout", "")).splitlines(keepends=True):
+                stripped = line.strip()
+                if stripped.startswith("__H3_OFF__:"):
+                    try:
+                        offset = int(stripped.split(":", 1)[1])
+                    except ValueError:
+                        pass
+                elif stripped == "__H3_MORE__":
+                    more = True
+                elif stripped.startswith("__H3_EXIT__:"):
+                    try:
+                        exit_rc = int(stripped.split(":", 1)[1])
+                    except ValueError:
+                        exit_rc = 1
+                else:
+                    stream(line, pending)
+            flush_sampling(pending)
+            if exit_rc is not None:
+                return {"exit_code": exit_rc, "stdout": "", "stderr": ""}
+            quiet = offset == previous_offset and not more
+            if not more:
+                # A partial log line may still return immediately without advancing the cursor.
+                pause = max(0, 12 - (time.monotonic() - poll_started)) if quiet else 12
+                time.sleep(min(pause, max(0, deadline - time.time())))
+
+    def run_generation(budget):
+        inner_cfg = {**remote_config, "timeout_seconds": budget,
+                     "setup_timeout_seconds": min(budget, plan["setup_timeout_seconds"])}
+        if budget >= 600:
+            runner_src = "CONFIG = " + repr(inner_cfg) + "\n" + source
+            launch_cfg = {**inner_cfg, "detached": True,
+                          "_runner_b64": base64.b64encode(runner_src.encode("utf-8")).decode("ascii")}
+            reply = call(["exec", "-s", session, "--timeout", "60"], 70,
+                         stdin="CONFIG = " + repr(launch_cfg) + "\n" + source, on_output=stream)
+            if "detached_started" in markers:
+                return poll_detached_remote()
+            return reply
+        return call(["exec", "-s", session, "--timeout", str(budget)], budget + 8,
+                    stdin="CONFIG = " + repr(inner_cfg) + "\n" + source, on_output=stream)
+
+    def generate():
+        try:
+            reply = run_generation(remaining)
+            for attempt, delay in enumerate(GENERATION_PRELUDE_BACKOFF, 1):
+                if markers or not disconnected_in_exec_prelude(reply):
+                    break
+                # Reserve time for the IDLE query, a viable render budget and CLI shutdown.
+                if deadline - time.time() < delay + 15 + 20 + 8:
+                    break
+                until = time.monotonic() + delay
+                while (sleep := until - time.monotonic()) > 0:
+                    check_cancel()
+                    time.sleep(min(1, sleep))
+                check_cancel()
+                if not named_session_idle(call(["status", "-s", session], 15), session):
+                    break
+                budget = math.floor(deadline - time.time()) - 8
+                if budget < 20:
+                    break
+                check_cancel()
+                reconnecting.set()
+                log_event(job, "generation_transport_retry", session=session, stage="cli_prelude",
+                          attempt=attempt, backoff_seconds=delay)
+                reply = run_generation(budget)
+            confirmed_prelude = not markers and disconnected_in_exec_prelude(reply)
+            if not confirmed_prelude and exec_connection_lost(reply) and "failed" not in markers:
+                last = status(job.name).get("remote_marker", {}).get("phase")
+                batch_list = [entry["id"] for entry in active_plan.get("segments", [])]
+                session_st = named_session_state(call(["status", "-s", session], 15), session)
+                if session_st == "BUSY" and deadline - time.time() >= 60:
+                    log_event(job, "generation_transport_waiting", session=session, remote_phase=last)
+                    while session_st == "BUSY" and deadline - time.time() >= 45:
+                        check_cancel()
+                        time.sleep(min(10, max(1, deadline - time.time() - 45)))
+                        session_st = named_session_state(call(["status", "-s", session], 15), session)
+                if session_st == "IDLE" and deadline - time.time() >= 45:
+                    outcome_probe = probe_remote_preparation_or_outputs(call, session, job.name, batch_list)
+                    if outcome_probe["outputs"]:
+                        already_done = {item["id"] for item in downloaded}
+                        pending_outputs = [
+                            item_out for item_out in outcome_probe["outputs"]
+                            if not batch_list or item_out["name"].removeprefix("video-").removesuffix(".mp4") not in already_done
+                        ]
+                        log_event(job, "generation_transport_recovered", state="recovered",
+                                  session=session, remote_phase="output_ready",
+                                  recovered_outputs=len(pending_outputs))
+                        for item_out in pending_outputs:
+                            extra = {}
+                            if batch_list:
+                                extra["segment_id"] = item_out["name"].removeprefix("video-").removesuffix(".mp4")
+                            output_events.put({
+                                "job_id": job.name, "nonce": nonce, "phase": "output_ready",
+                                "sha256": item_out["sha256"], "size_bytes": item_out["size_bytes"], **extra,
+                            })
+                        result["response"] = {"exit_code": 0, "stdout": "", "stderr": ""}
+                        return
+                    if (last in PREPARING_GENERATION and "sampling" not in markers
+                            and "output_ready" not in markers and "detached_started" not in markers
+                            and deadline - time.time() >= 75
+                            and outcome_probe["can_resume"]):
+                        check_cancel()
+                        reconnecting.set()
+                        log_event(job, "generation_transport_retry", session=session, stage="preparation",
+                                  remote_phase=last)
+                        reply = run_generation(math.floor(deadline - time.time()))
+            if exec_connection_lost(reply) and "failed" not in markers:
+                stage = "cli_prelude" if confirmed_prelude else (
+                    "script_dispatched" if markers else "dispatch_unconfirmed")
+                detail = ("Colab's Jupyter connection dropped before the generation script was sent."
+                          if stage == "cli_prelude" else
+                          "Lost the Colab Jupyter connection. Inspect the retained session for generation progress.")
+                failure = {"state": "interrupted", "session": session, "stage": stage,
+                           "remote_phase": (status(job.name).get("remote_marker", {}).get("phase")
+                                            if markers else None)}
+                if confirmed_prelude and checkpoint["plan_sha256"]:
+                    save(job / "generation-checkpoint.json", checkpoint)
+                log_event(job, "generation_transport_failed", **failure)
+                state = status(job.name)
+                update(job, state["phase"], generation_transport=failure)
+                raise RuntimeError(detail)
+            result["response"] = reply
+        except Exception as error:
+            result["error"] = error
+        finally:
+            output_events.put(None)
+
+    batch_ids = [entry["id"] for entry in active_plan.get("segments", [])]
+    downloaded = []
+    threading.Thread(target=generate, name="colab-render", daemon=True).start()
+    while True:
+        try:
+            artifact = output_events.get(timeout=max(0, deadline + 16 - time.time()))
+        except Empty as error:
+            raise TimeoutError("Colab did not report a completed output before the deadline") from error
+        if artifact is None:
+            if "error" in result:
+                raise result["error"]
+            all_verified = bool(batch_ids) and len(downloaded) == len(batch_ids)
+            if all_verified and markers.get("failed", {}).get("error_kind") == "timeout":
+                log_event(job, "verified_outputs_after_timeout", segments=batch_ids)
+            else:
+                require_remote(markers, result["response"], "ComfyUI inference")
+            if not all_verified:
+                raise RuntimeError("ComfyUI did not report all planned outputs")
+            save(job / "artifact.json", {"segment_outputs": downloaded})
+            return
+        check_cancel()
+        segment_id = artifact.get("segment_id")
+        if batch_ids:
+            if len(downloaded) >= len(batch_ids) or segment_id != batch_ids[len(downloaded)]:
+                raise RuntimeError("ComfyUI output did not match the next planned segment")
+            stem = f"video-{segment_id}"
+        else:
+            if segment_id is not None:
+                raise RuntimeError("Unexpected segment ID in single video output")
+            update(job, "downloading")
+            stem = "video"
+        receipt = download_output(job, session, call, stream, check_cancel, artifact, stem)
+        if not batch_ids:
+            save(job / "artifact.json", receipt)
+            return
+        downloaded.append({"id": segment_id, **receipt})
+        save(job / "segment-outputs.json", downloaded)
+        update(job, status(job.name)["phase"], segment_outputs=downloaded)
 
 
 def download_output(job, session, call, stream, check_cancel, marker, stem):
@@ -1973,10 +2187,11 @@ def release_reviewed_runtime(job, plan):
            runtime_review={**state["runtime_review"], **decision})
 
 
-def monitor(job, plan):
+def monitor(job, plan, *, resume_request=None):
     log_event(job, "monitor_started", pid=os.getpid())
-    worker = background("worker", job, "worker.log")
-    expires = time.time() + plan["timeout_seconds"] + 160
+    worker = background("resume-worker" if resume_request else "worker", job, "worker.log")
+    expires = (resume_request["checkpoint"]["deadline"] + 16 if resume_request
+               else time.time() + plan["timeout_seconds"] + 160)
     seen = set()
     last_observation = time.time()
     reason = ""
@@ -2007,8 +2222,11 @@ def monitor(job, plan):
                 break
             time.sleep(2)
     result = {"monitor_reason": reason} if reason else {}
-    if (job / "worker-result.json").exists():
-        result.update(read_json(job / "worker-result.json"))
+    result_path = job / ("resume-worker-result.json" if resume_request else "worker-result.json")
+    if result_path.exists():
+        worker_result = read_json(result_path)
+        if not resume_request or worker_result.pop("request_id", None) == resume_request["id"]:
+            result.update(worker_result)
     if (job / "artifact.json").exists():
         result.update(read_json(job / "artifact.json"))
         outcome = "completed"
@@ -2018,6 +2236,33 @@ def monitor(job, plan):
     else:
         outcome = "cancelled" if reason == "cancelled" or result.get("cancelled") else "failed"
     finish(job, plan, outcome, **result)
+
+
+def monitor_review_resume(job, plan):
+    path = job / "runtime-review-resume.json"
+    with runtime_review_lock(job):
+        request = read_json(path)
+        if request["state"] != "requested":
+            raise ValueError("This runtime resume is already being handled")
+        try:
+            checkpoint = reviewed_generation_checkpoint(job, status(job.name))
+            if checkpoint != request["checkpoint"] or (job / "runtime-review-release.json").exists():
+                raise ValueError("The retained runtime changed before resume")
+            save(path, {**request, "state": "monitoring"})
+            update(job, "review_resuming", error=None)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+            save(path, {**request, "state": "finished", "error": str(error)})
+            log_event(job, "runtime_review_resume_aborted", request_id=request["id"], detail=str(error))
+            raise
+    try:
+        monitor(job, plan, resume_request=request)
+    except Exception as error:
+        # The monitor may have lost its worker after spawning it. Keep the request
+        # in flight through its original deadline rather than dispatching twice.
+        log_event(job, "runtime_review_resume_monitor_failed", request_id=request["id"], detail=str(error))
+        finish(job, plan, "failed", error=str(error))
+    else:
+        save(path, {**request, "state": "finished"})
 
 
 def retry_cleanup(job_id):
@@ -2044,7 +2289,7 @@ def retry_cleanup(job_id):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("monitor", "worker", "recovery", "review-release", "status"))
+    parser.add_argument("command", choices=("monitor", "worker", "recovery", "review-release", "resume-monitor", "resume-worker", "status"))
     parser.add_argument("job_id")
     parser.add_argument("--log-file", default="")
     args = parser.parse_args()
@@ -2069,6 +2314,15 @@ def main():
             monitor(job, plan)
         except Exception as error:
             finish(job, plan, "failed", error=str(error))
+    elif args.command == "resume-monitor":
+        monitor_review_resume(job, plan)
+    elif args.command == "resume-worker":
+        request = read_json(job / "runtime-review-resume.json")
+        try:
+            run_review_resume_worker(job, plan, request)
+        except Exception as error:
+            save(job / "resume-worker-result.json", {"request_id": request["id"], "error": str(error),
+                                                     "cancelled": isinstance(error, InterruptedError)})
     elif args.command == "review-release":
         release_reviewed_runtime(job, plan)
     elif args.command == "recovery":

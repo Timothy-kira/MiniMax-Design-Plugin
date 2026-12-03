@@ -10,7 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import controller
 import design_bridge
@@ -39,14 +39,16 @@ class Pool:
     def __init__(self):
         self.releases = []
         self.claims = []
+    def admit(self, **fields):
+        claim = {"id": "test-owned-claim", "state": "reserved", "external": False,
+                 "created_at": time.time(), **fields}
+        self.claims.append(claim)
+        return {"claim": claim}
 
     def status(self, *, provider, account_id, active_only=False):
         identifiers = [claim["id"] for claim in self.claims]
         usage = {"total": len(identifiers), "total_limit": 2, "active_claim_ids": identifiers}
         return {"claims": self.claims, "usage": [usage]}
-
-    def admit(self, **unused):
-        return {"claim": {"id": "test-owned-claim"}}
 
     def update(self, *args):
         pass
@@ -975,6 +977,107 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(transport["state"], "recovered")
         self.assertEqual(transport["remote_phase"], "output_ready")
 
+    def test_review_resumes_only_the_approved_plan_on_the_same_idle_runtime(self):
+        provider = ColabFixture()
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 180}
+        self.approve_fixture_plan(plan)
+        approved = sha256(self.job / "plan.json")
+        original = provider.run_colab
+        def interrupt(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "exec" and stdin and stdin.startswith("CONFIG"):
+                config = ast.literal_eval(stdin.splitlines()[0].partition("=")[2].strip())
+                if not config.get("preflight_only"):
+                    provider.calls.append(argv[:])
+                    return {"exit_code": 1, "stdout": "", "stderr": EXEC_PRELUDE_DISCONNECT}
+            return original(account, argv, timeout_seconds, stdin, on_output)
+
+        with (patch.object(provider, "run_colab", side_effect=interrupt),
+              patch.object(controller, "GENERATION_PRELUDE_BACKOFF", (0, 0, 0))):
+            self.exercise(plan, provider, "failed", raises="generation script was sent")
+        phases = [call[0] for call in provider.calls]
+        self.assertEqual(phases, ["new", "exec", "exec", "status", "exec", "status", "exec", "status", "exec"])
+        self.assertEqual(controller.status(self.job.name)["generation_transport"]["stage"], "cli_prelude")
+
+        with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller, "notify"),
+              patch.object(controller, "background", return_value=SimpleNamespace(pid=123)) as background):
+            with self.assertRaisesRegex(ValueError, "exact generation plan"):
+                controller.resume_video(self.job.name, self.job.name, "0" * 64, authorize_cloud=True)
+            submitted = controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+            self.assertEqual(submitted["session"], self.job.name + "-1")
+            background.assert_called_once_with("resume-monitor", self.job, "monitor.log")
+            with self.assertRaisesRegex(ValueError, "already been submitted"):
+                controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+            with self.assertRaisesRegex(ValueError, "already been submitted"):
+                controller.review_runtime(self.job.name, "release", reason="conflicting action")
+
+            def background_worker(command, job, log_path):
+                self.assertEqual((command, job, log_path), ("resume-worker", self.job, "worker.log"))
+                request = controller.read_json(job / "runtime-review-resume.json")
+                controller.run_review_resume_worker(job, plan, request)
+                with self.assertRaisesRegex(ValueError, "no longer authorizes"):
+                    controller.run_review_resume_worker(job, plan, request)
+                return SimpleNamespace(poll=lambda: 0)
+
+            background.side_effect = background_worker
+            controller.monitor_review_resume(self.job, plan)
+
+        self.assertEqual([call[0] for call in provider.calls][len(phases):], ["status", "exec", "download", "stop"])
+        self.assertEqual(len({call[2] for call in provider.calls}), 1)
+        state = controller.status(self.job.name)
+        self.assertEqual(state["phase"], "completed")
+        self.assertTrue(state["runtime_released"])
+        self.assertEqual(controller.read_json(self.job / "runtime-review-resume.json")["state"], "finished")
+        self.assertEqual(Path(state["video_path"]).read_bytes(), provider.video)
+
+    def test_review_resume_preserves_a_busy_runtime_and_original_deadline(self):
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 180}
+        self.approve_fixture_plan(plan)
+        approved = sha256(self.job / "plan.json")
+        session = self.job.name + "-1"
+        checkpoint = {"session": session, "deadline": time.time() + 150, "gpu": "A100",
+                      "variant": plan["candidates"][0]["variant"], "plan_job_id": self.job.name,
+                      "plan_sha256": approved}
+        controller.save(self.job / "generation-checkpoint.json", checkpoint)
+        controller.save(self.job / "lease.json", {"session": session, "released": False, "new_outcome": "returned"})
+        claim = self.pool.admit(thread_id=self.job.name, run_id=self.job.name)["claim"]
+        controller.save(self.job / "claim.json", claim)
+        controller.update(self.job, "review_pending", runtime_released=False, outcome="failed", gpu="A100",
+                          variant=checkpoint["variant"], runtime_review={"session": session},
+                          generation_transport={"state": "interrupted", "session": session, "stage": "cli_prelude"})
+        reply = {"exit_code": 0, "stdout": f"[{session}] active | Status: BUSY (executing)", "stderr": ""}
+        transport = SimpleNamespace(run_colab=Mock(return_value=reply))
+        with (patch.object(controller, "background", return_value=SimpleNamespace(pid=123)),
+              patch.object(controller, "identity", return_value=(self.accounts, transport, self.pool)),
+              patch.object(controller, "notify")):
+            controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+
+            def worker(command, job, log_path):
+                self.assertEqual(command, "resume-worker")
+                request = controller.read_json(job / "runtime-review-resume.json")
+                with self.assertRaisesRegex(RuntimeError, "not confirmed IDLE"):
+                    controller.run_review_resume_worker(job, plan, request)
+                controller.save(job / "resume-worker-result.json", {"request_id": request["id"],
+                                                                    "error": "The retained runtime is busy"})
+                return SimpleNamespace(poll=lambda: 0)
+
+            with patch.object(controller, "background", side_effect=worker):
+                controller.monitor_review_resume(self.job, plan)
+            state = controller.status(self.job.name)
+            self.assertEqual(state["phase"], "review_pending")
+            self.assertFalse(state["runtime_released"])
+            self.assertEqual(state["generation_transport"]["stage"], "cli_prelude")
+            controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+            with patch.object(controller, "monitor", side_effect=OSError("observer failure")):
+                controller.monitor_review_resume(self.job, plan)
+            with self.assertRaisesRegex(ValueError, "already been submitted"):
+                controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+            controller.save(self.job / "generation-checkpoint.json", {**checkpoint, "deadline": time.time()})
+            with self.assertRaisesRegex(TimeoutError, "original generation deadline"):
+                controller.resume_video(self.job.name, self.job.name, approved, authorize_cloud=True)
+        transport.run_colab.assert_called_once_with(plan["account"], ["status", "-s", session], timeout_seconds=15)
+
     def test_disconnect_during_download_resumes_on_same_runtime(self):
         self.exercise_download_disconnect(remote_safe=True)
 
@@ -1037,6 +1140,9 @@ class ControllerTests(unittest.TestCase):
             "state": "interrupted", "session": self.job.name + "-1", "stage": "script_dispatched",
             "remote_phase": "sampling"})
         self.assertEqual(state["remote_marker"]["phase"], "sampling")
+        controller.save(self.job / "generation-checkpoint.json", {"session": self.job.name + "-1"})
+        with self.assertRaisesRegex(ValueError, "verified pre-dispatch interruption"):
+            controller.resume_video(self.job.name, self.job.name, "0" * 64, authorize_cloud=True)
 
     def test_batch_plans_distinct_outputs_on_shared_model_and_reference_graph(self):
         image = self.root / "reference.png"

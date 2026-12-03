@@ -91,7 +91,7 @@ expose("reconcile_video_claim", controller.reconcile_video_claim,
 expose("review_runtime", controller.review_runtime, "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
        {"job_id": STR, "action": {"type": "string", "enum": ["inspect", "keep", "release"]}, "reason": STR},
        ["job_id", "action"])
-expose("resume_video", controller.resume_video, "Submit a frozen generation plan with a new LoRA or prompt to a runtime waiting after setup.",
+expose("resume_video", controller.resume_video, "Submit a frozen plan after retained setup, or resume the exact approved plan after a verified pre-dispatch disconnect.",
        {"job_id": STR, "plan_job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL},
        ["job_id", "plan_job_id", "plan_sha256", "authorize_cloud"])
 expose("retry_cleanup", controller.retry_cleanup, "Recover and release the exact owned session from an unresolved or interrupted job.",

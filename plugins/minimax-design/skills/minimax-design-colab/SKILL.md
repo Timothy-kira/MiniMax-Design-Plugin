@@ -35,7 +35,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 官方 CLI 先查询分配，再请求分配。HTTP 请求超时后，CLI 先按原请求标识核对服务端状态。插件为这条路径保留最多 390 秒，受总任务时限约束。外层超时后先尝试接回原会话，只有确认前一笔已清理且剩余预算足够才再提交一次。正式生成任务在分配阶段遇到 `HTTP 502/503/504`（`backend_unavailable`）时，若服务端列表无本作业的旧会话、会话均可识别且剩余预算充足，按指数退避（15s / 30s / 60s）最多有限重分 3 次，且不因先前的 `transport_lost` 耗尽 503 退避机会。预检内核瞬断时在同一会话有限重试。
 
-若生成命令的原生 CLI 在切换 `/content` 的前导 cell 中失去 WebSocket 且尚无正式脚本的事件，先核对原会话是否空闲，确认后在同一实例重连一次。模型准备或生成期间遇到 Jupyter WebSocket 瞬断（`RuntimeError: Connection was lost.`）时，不直接进入 `review_pending`：若远端仍处于 `BUSY`，先等待其执行完成回到 `IDLE`，再探测 `/content/<job_id>/` 下已产出的 `video.mp4`（或分段视频）并计算校验和直接拉回本地完成任务；若尚未开始渲染，则在原实例续传一次，沿用已下载的模型文件和缓存。只有会话确实丢失、超时或不可恢复时才进入 `review_pending` 保留审核。
+若生成命令的原生 CLI 在切换 `/content` 的前导 cell 中失去 WebSocket 且尚无正式脚本的事件，按 5、15、30 秒退避，在原任务时限内最多重连三次。每次都先核实原命名会话仍为空闲。模型准备或生成期间遇到 Jupyter WebSocket 瞬断（`RuntimeError: Connection was lost.`）时，不直接进入 `review_pending`：若远端仍处于 `BUSY`，先等待其执行完成回到 `IDLE`，再探测 `/content/<job_id>/` 下已产出的 `video.mp4`（或分段视频）并计算校验和直接拉回本地完成任务；若尚未开始渲染，则在原实例续传一次，沿用已下载的模型文件和缓存。重试耗尽或远端结果需要人工核实时，进入 `review_pending` 保留审核。若前导阶段明确没有发出正式脚本，核对 `review_runtime(action="inspect")` 返回的 `resume_plan`。用户授权后，把其中的计划 ID 和哈希填入 `resume_video`。插件只在原时限内、原命名会话再次确认空闲后恢复该冻结计划。提交结果不明或已经进入采样时，先找回远端进度或产物。
 
 日常运行中，遇到需要接续动作或审核的真实阶段，在负责该阶段的插件里补 Hook。以持久回执验证触发和下游消费。队列结果触发硬件准备，环境就绪后可继续生成，片段校验后收片，故障进入审核。重连以首条有效远端回执为准，记录 `generation_transport_recovered`。监听掉线时记录 `generation_transport_failed` 及最后确认的远端阶段，先查原会话再决定是否续接。
 
