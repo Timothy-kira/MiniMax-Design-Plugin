@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import uuid
 
 import managed_cli
+from job_log import RunLog, LogCursor
 from model_cards import (
     GPU_MEMORY, HERE, SHA256, build_lora, list_lora_registrations, load_cards, make_plan, read_json, sha256,
     validate_card,
@@ -219,6 +220,9 @@ def status(job_id):
     hook = job / "queue-hook.json"
     if hook.is_file():
         value.update(queue_hook=read_json(hook), queue_hook_path=str(hook))
+    archived_log = job / "run.log.1"
+    if archived_log.is_file():
+        value["previous_log_path"] = str(archived_log)
     return {**value, "status_path": str(job / "status.json"), "log_path": str(job / "run.log"), "events_path": str(job / "events.jsonl"),
             "cancel_requested": (job / "cancel").exists()}
 
@@ -387,6 +391,7 @@ def parse_cli_version(stdout):
 
 
 def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
+    """An unbound native selection always verifies this profile with a live whoami."""
     validate_cli_transport(cli_transport)
     if ((cli_transport == "native" and bound == "legacy")
             or (cli_transport == "configured" and bound not in (None, "legacy"))):
@@ -411,6 +416,15 @@ def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
     if cli_transport == "native" or (os.name == "nt" and profile["transport"] == "native"):
         raise RuntimeError("The native CLI could not verify this account. Check ADC and the official CLI version.")
     return legacy, "legacy"
+
+
+def checked_cli(profile, accounts, legacy, bound=None, *, cli_transport, timeout):
+    client, selected = select_cli(profile, accounts, legacy, bound, cli_transport=cli_transport)
+    if bound is None and selected != "legacy":
+        return client, selected, True
+    reply = client.run_colab(profile["name"], ["whoami"], timeout_seconds=timeout)
+    verified = reply["exit_code"] == 0 and accounts.parse_whoami(reply["stdout"])["email"] == profile.get("verified_email")
+    return client, selected, verified
 
 
 def check_cli_update(name="", cli_transport="auto"):
@@ -447,10 +461,8 @@ def doctor(name="", live=False, cli_transport="auto"):
     result = {key: state[key] for key in keys if key in state}
     if live:
         profile = accounts.resolve(name)
-        client, selected = select_cli(profile, accounts, transport, cli_transport=cli_transport)
-        reply = client.run_colab(profile["name"], ["whoami"], timeout_seconds=20)
-        result["cli_authenticated"] = reply["exit_code"] == 0 and (
-            accounts.parse_whoami(reply["stdout"])["email"] == profile.get("verified_email"))
+        client, selected, result["cli_authenticated"] = checked_cli(
+            profile, accounts, transport, cli_transport=cli_transport, timeout=20)
         result["active_cli"] = f"native {selected}" if selected != "legacy" else profile["transport"]
         if result["cli_authenticated"]:
             version_reply = client.run_colab(profile["name"], ["version"], timeout_seconds=15)
@@ -761,10 +773,9 @@ def identity(plan, job):
         raise RuntimeError("Saved Colab profile changed after planning")
     binding = job / "bound-cli.json"
     version = read_json(binding)["version"] if binding.exists() else None
-    transport, selected = select_cli(profile, accounts, transport, version,
-                                     cli_transport=plan.get("cli_transport", "auto"))
-    who = transport.run_colab(profile["name"], ["whoami"], timeout_seconds=18)
-    if who["exit_code"] or accounts.parse_whoami(who["stdout"])["email"] != profile["verified_email"]:
+    transport, selected, verified = checked_cli(
+        profile, accounts, transport, version, cli_transport=plan.get("cli_transport", "auto"), timeout=18)
+    if not verified:
         raise RuntimeError("Colab CLI account identity could not be verified")
     if version is None:
         save(binding, {"version": selected})
@@ -1111,7 +1122,7 @@ def cleanup(job, transport, plan, lease):
 
 
 def run_worker(job, plan):
-    with (job / "run.log").open("a", encoding="utf-8") as run_log:
+    with RunLog(job / "run.log") as run_log:
         return _run_worker(job, plan, run_log)
 
 
@@ -1160,13 +1171,17 @@ def _run_worker(job, plan, run_log):
         preflight_stage = None
         seen_setup_events = set()
         awaiting_generation_reconnect = False
-        def stream(line):
+        def flush_sampling(pending):
+            if pending:
+                update(job, "sampling", sampling_progress=pending.copy())
+                pending.clear()
+
+        def stream(line, pending=None):
             nonlocal awaiting_generation_reconnect
             clean_line = line.replace("\x00", "")
             if clean_line:
                 with log_lock:
                     run_log.write(clean_line)
-                    run_log.flush()
                 marker_start = clean_line.find(MARK)
                 if marker_start >= 0:
                     try:
@@ -1181,8 +1196,14 @@ def _run_worker(job, plan, run_log):
                                 progress = {"step": marker["step"], "max_steps": marker["max_steps"]}
                                 if "segment_id" in marker:
                                     progress["segment_id"] = marker["segment_id"]
-                                update(job, "sampling", sampling_progress=progress)
+                                if pending is None:
+                                    update(job, "sampling", sampling_progress=progress)
+                                else:
+                                    if pending.get("segment_id") != progress.get("segment_id"):
+                                        flush_sampling(pending)
+                                    pending.update(progress)
                             return
+                        flush_sampling(pending)
                         markers[marker_phase] = marker
                         phase = "remote_failed" if marker_phase == "failed" else marker_phase
                         fields = {"remote_marker": {k: v for k, v in marker.items() if k != "nonce"}}
@@ -1494,12 +1515,14 @@ def _run_worker(job, plan, run_log):
             remote_root = f"/content/{job.name}"
             offset = 0
             poll_failures = 0
+            quiet = False
             while True:
                 check_cancel()
                 if time.time() >= deadline:
                     return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
                 # Observe quiet runs in one remote invocation. New output or exit wakes it early.
-                wait = max(0, min(24, int(deadline - time.time()) - 10))
+                wait = max(0, min(48 if quiet else 24, int(deadline - time.time()) - 10))
+                poll_started = time.monotonic()
                 reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
                              stdin=detached_log_request(remote_root, offset, wait))
                 if reply["exit_code"] != 0:
@@ -1513,6 +1536,8 @@ def _run_worker(job, plan, run_log):
                 poll_failures = 0
                 exit_rc = None
                 more = False
+                previous_offset = offset
+                pending = {}
                 for line in clean_cli_text(reply.get("stdout", "")).splitlines(keepends=True):
                     stripped = line.strip()
                     if stripped.startswith("__H3_OFF__:"):
@@ -1528,11 +1553,15 @@ def _run_worker(job, plan, run_log):
                         except ValueError:
                             exit_rc = 1
                     else:
-                        stream(line)
+                        stream(line, pending)
+                flush_sampling(pending)
                 if exit_rc is not None:
                     return {"exit_code": exit_rc, "stdout": "", "stderr": ""}
+                quiet = offset == previous_offset and not more
                 if not more:
-                    time.sleep(min(12, max(1, deadline - time.time())))
+                    # A partial log line may still return immediately without advancing the cursor.
+                    pause = max(0, 12 - (time.monotonic() - poll_started)) if quiet else 12
+                    time.sleep(min(pause, max(0, deadline - time.time())))
 
         def run_generation(budget):
             inner_cfg = {**remote_config, "timeout_seconds": budget,
@@ -1760,35 +1789,35 @@ def monitor(job, plan):
     log_event(job, "monitor_started", pid=os.getpid())
     worker = background("worker", job, "worker.log")
     expires = time.time() + plan["timeout_seconds"] + 160
-    offsets = 0
     seen = set()
     last_observation = time.time()
     reason = ""
-    while worker.poll() is None:
-        (job / "monitor-heartbeat").touch()
-        log_file = job / "run.log"
-        if log_file.exists():
-            with log_file.open("rb") as stream:
-                stream.seek(offsets)
-                body = stream.read(1048576).decode("utf-8", errors="replace")
-                offsets = stream.tell()
+    keywords = (MARK, "Traceback", "out of memory", "RESOURCE_EXHAUSTED", "output_ready", "assets_ready")
+    overlap = max(map(len, keywords)) - 1
+    tail = ""
+    with LogCursor(job / "run.log") as logs:
+        while worker.poll() is None:
+            (job / "monitor-heartbeat").touch()
+            body = logs.read()
             if body:
                 last_observation = time.time()
-            for keyword in (MARK, "Traceback", "out of memory", "RESOURCE_EXHAUSTED", "output_ready", "assets_ready"):
-                if keyword.lower() in body.lower() and keyword not in seen:
-                    seen.add(keyword)
-                    log_event(job, "new_log_keyword", keyword=keyword)
-        stalled = time.time() - last_observation > 300
-        if stalled and "stalled" not in seen:
-            log_event(job, "no_log_progress", duration_seconds=300)
-            seen.add("stalled")
-        cancelled = (job / "cancel").exists()
-        if cancelled or time.time() > expires:
-            reason = "cancelled" if cancelled else "deadline"
-            worker.kill()
-            worker.wait(timeout=12)
-            break
-        time.sleep(2)
+                text = tail + body.lower()
+                tail = text[-overlap:]
+                for keyword in keywords:
+                    if keyword not in seen and keyword.lower() in text:
+                        seen.add(keyword)
+                        log_event(job, "new_log_keyword", keyword=keyword)
+            stalled = time.time() - last_observation > 300
+            if stalled and "stalled" not in seen:
+                log_event(job, "no_log_progress", duration_seconds=300)
+                seen.add("stalled")
+            cancelled = (job / "cancel").exists()
+            if cancelled or time.time() > expires:
+                reason = "cancelled" if cancelled else "deadline"
+                worker.kill()
+                worker.wait(timeout=12)
+                break
+            time.sleep(2)
     result = {"monitor_reason": reason} if reason else {}
     if (job / "worker-result.json").exists():
         result.update(read_json(job / "worker-result.json"))

@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPDefaultErrorHandler, HTTPErrorProcessor, HTTPHandler, OpenerDirector, Request
 
 import controller
 from controller import directory, read_json, save, settings, sha256
@@ -26,9 +26,12 @@ ENDPOINT = "http://127.0.0.1:18810/mcp"
 _LAUNCH_LOCK = threading.Lock()
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, url):
-        return None
+def local_opener():
+    # The fixed loopback endpoint uses HTTP. Do not load a trust store, proxies or redirects.
+    opener = OpenerDirector()
+    for handler in (HTTPHandler(), HTTPDefaultErrorHandler(), HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
 
 
 def port_ready():
@@ -82,7 +85,7 @@ def wake_design():
 def connect(wake=True, timeout=25):
     if wake:
         wake_design()
-    opener = build_opener(ProxyHandler({}), NoRedirect())
+    opener = local_opener()
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     index = 0
 
@@ -112,11 +115,6 @@ def connect(wake=True, timeout=25):
             raise RuntimeError(str(result["error"]))
         return result["result"]
 
-    init = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                              "clientInfo": {"name": "minimax-design-compute", "version": PLUGIN_VERSION}})
-    headers["MCP-Protocol-Version"] = init["protocolVersion"]
-    rpc("notifications/initialized", {}, notification=True)
-
     def call(name, **arguments):
         result = rpc("tools/call", {"name": name, "arguments": arguments})
         if result.get("isError"):
@@ -127,6 +125,10 @@ def connect(wake=True, timeout=25):
         return json.loads(chunks[0]) if len(chunks) == 1 else chunks
 
     try:
+        init = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                  "clientInfo": {"name": "minimax-design-compute", "version": PLUGIN_VERSION}})
+        headers["MCP-Protocol-Version"] = init["protocolVersion"]
+        rpc("notifications/initialized", {}, notification=True)
         yield call
     finally:
         if "Mcp-Session-Id" in headers:
@@ -137,8 +139,12 @@ def connect(wake=True, timeout=25):
                 pass
 
 
-class ReadSession:
-    """Serialize reads through a single session; all mutations keep their own sessions."""
+def can_reconnect(error):
+    return not isinstance(error, HTTPError) or error.code in (404, 408, 410, 502, 503, 504)
+
+
+class DesignSession:
+    """Own one native MCP session and its project selection."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -154,6 +160,34 @@ class ReadSession:
         with self.lock:
             self.reset()
 
+    def start(self):
+        context = connect()
+        self.call = context.__enter__()
+        self.context = context
+
+    @contextmanager
+    def delivery(self, project_id):
+        with self.lock:
+            for attempt in range(2):
+                try:
+                    if self.call is None:
+                        self.start()
+                    project = self.call("open_project", projectId=project_id)["project"]
+                    break
+                except (OSError, IncompleteRead) as error:
+                    self.reset()
+                    if attempt or not can_reconnect(error):
+                        raise
+            # Only the project lookup above can be replayed. Delivery may already
+            # have committed if its response is interrupted.
+            try:
+                yield self.call, project
+            except (OSError, IncompleteRead):
+                self.reset()
+                raise
+
+
+class ReadSession(DesignSession):
     def query(self, name, project=None, **args):
         if name != "list_projects" and (not isinstance(project, str) or not project.strip()):
             raise ValueError("Provide a Design project ID")
@@ -161,9 +195,7 @@ class ReadSession:
             for attempt in range(2):
                 try:
                     if self.call is None:
-                        context = connect()
-                        self.call = context.__enter__()
-                        self.context = context
+                        self.start()
                         if name != "list_projects":
                             self.call("list_projects")
                     if project is not None and project != self.project:
@@ -173,12 +205,14 @@ class ReadSession:
                     return self.call(name, **args)
                 except (OSError, IncompleteRead) as error:
                     self.reset()
-                    if attempt or isinstance(error, HTTPError) and error.code not in (404, 408, 410, 502, 503, 504):
+                    if attempt or not can_reconnect(error):
                         raise
 
 
 READS = ReadSession()
+DELIVERIES = DesignSession()
 atexit.register(READS.close)
+atexit.register(DELIVERIES.close)
 
 
 def list_projects():
@@ -214,13 +248,14 @@ def continue_task(project_id, task_id, wait=False):
     record = {"provider": "design", "project_id": project_id, "task_id": task_id}
     if not binding.exists():
         save(binding, record)
-    with connect(timeout=45 if wait else 25) as call:
-        call("list_projects")
-        call("open_project", projectId=project_id)
-        if wait:
+    if wait:
+        # Waiting on a single task must leave the shared reads session available.
+        with connect(timeout=45) as call:
+            call("list_projects")
+            call("open_project", projectId=project_id)
             result = call("task_wait", taskId=task_id)
-        else:
-            result = call("task_query", mode="get", taskId=task_id)
+    else:
+        result = READS.query("task_query", project=project_id, mode="get", taskId=task_id)
     task = result["task"]
     save(binding, {**record, "status": task.get("status"), "revision": task.get("revision")})
     return {**record, "task": task}
@@ -312,8 +347,7 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
                 raise ValueError("Local video changed after checksum verification")
             return record["receipt"]
     record = {"project_id": project_id, "composition_id": composition_id, "name": name}
-    with connect() as call:
-        project = call("open_project", projectId=project_id)["project"]
+    with DELIVERIES.delivery(project_id) as (call, project):
         root = Path(project["folderPath"]).resolve(strict=True)
         suffix = f"-{segment_id}" if segment_id is not None else ""
         staged = root / f"H3-Colab-{job_id}{suffix}.mp4"
@@ -341,5 +375,5 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
                          output={"resources": [{"mode": "create", "name": name}],
                                  "composition": {"compositionId": composition_id,
                                                  "placements": [{"role": "成片"}]}})
-    save(binding, {**record, "receipt": delivered})
+        save(binding, {**record, "receipt": delivered})
     return delivered

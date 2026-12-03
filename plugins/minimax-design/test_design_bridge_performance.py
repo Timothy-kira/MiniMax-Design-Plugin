@@ -14,6 +14,7 @@ from unittest.mock import patch
 import controller
 import design_bridge
 import server
+import tool_registry
 
 
 class DesignBridgeTests(unittest.TestCase):
@@ -48,11 +49,11 @@ class DesignBridgeTests(unittest.TestCase):
                         release.set()
                 return super().write(data)
 
-        methods = dict(server.TOOLS)
+        methods = dict(tool_registry.TOOLS)
         for name, fn in (("review_runtime", slow_tool), ("design_projects", list_tool)):
             methods[name] = (fn, {"inputSchema": {"properties": {}, "required": []}})
         request_stream = io.BytesIO(b"".join(json.dumps(p).encode() + b"\n" for p in requests))
-        with (patch.dict(server.TOOLS, methods), patch.object(controller, "check_cli_update"),
+        with (patch.dict(tool_registry.TOOLS, methods), patch.object(controller, "check_cli_update"),
               patch.object(server.sys, "stdin", SimpleNamespace(buffer=request_stream)),
               patch.object(server.sys, "stdout", SimpleNamespace(buffer=Output()))):
             server.main()
@@ -60,6 +61,35 @@ class DesignBridgeTests(unittest.TestCase):
         self.assertFalse(any(r["result"].get("isError") for r in trace))
         self.assertEqual(next(x for x in trace if x["id"] == 2)["result"]["structuredContent"]["projects"],
                          ["first"])
+
+    def test_delivery_recovers_an_expired_session_before_the_write_only(self):
+        calls = []
+        closed = []
+
+        @contextmanager
+        def connect():
+            session = len(closed) + 1
+            def call(name, **arguments):
+                calls.append((session, name))
+                if session == 1 or name == "deliver":
+                    raise ConnectionResetError()
+                return {"project": {"folderPath": "/tmp/test"}}
+            try:
+                yield call
+            finally:
+                closed.append(session)
+
+        sessions = design_bridge.DesignSession()
+        with patch.object(design_bridge, "connect", connect):
+            with self.assertRaises(ConnectionResetError):
+                with sessions.delivery("project-1") as (call, _):
+                    call("deliver")
+            with sessions.delivery("project-2"):
+                pass
+            sessions.close()
+        self.assertEqual(calls, [(1, "open_project"), (2, "open_project"),
+                                 (2, "deliver"), (3, "open_project")])
+        self.assertEqual(closed, [1, 2, 3])
 
     def test_changed_download_is_never_delivered_or_accepted_as_completed(self):
         with tempfile.TemporaryDirectory() as root:
@@ -86,7 +116,8 @@ class DesignBridgeTests(unittest.TestCase):
                     return {"delivery": {"status": "completed"}}
                 yield call
 
-            with patch.object(controller, "ROOT", base), patch.object(design_bridge, "connect", connect):
+            with (patch.object(controller, "ROOT", base), patch.object(design_bridge, "connect", connect),
+                  patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession())):
                 def deliver():
                     return design_bridge.deliver_video(job_id, "project", "canvas", "Final")
                 with self.assertRaises(ValueError):

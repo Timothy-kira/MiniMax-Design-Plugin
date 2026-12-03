@@ -2,6 +2,13 @@
 
 面向 **Antigravity**、**Codex** 与 **MiniMax Code** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并将成片导入 MiniMax Design 画布。
 
+
+## 0.1.41 的读取与剪辑
+
+- 同时列模型卡、LoRA 或多个作业状态时，用一次 `read_batch` 提交独立查询。最多 20 项、三路并行，按输入顺序返回结果。需要遇错即停时设 `stop_on_error`，后续项不会启动。
+- 全文件强校验仍是默认。受信本地盘可显式使用 `--fingerprint trusted-local` 复用已核验摘要。兼容的 AVC 时间线可按包建立精确帧索引，其他时间线走解码。仅在导出本地中间片时，可用 `--no-faststart` 跳过 MP4 索引搬移。
+- 计划计算期间可以独立查询或取消已有作业。大目录扫描超限会回滚并保留旧索引。完成画布交付后继续以全文件 SHA-256 校验收据。
+
 ## 安装
 
 需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+、uv，以及带 Colab 账户传输模块的 Relax Agent。原有账户信息保存在 Relax Agent 的用户目录，插件包不含 ADC、项目素材或模型权重。

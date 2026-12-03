@@ -5,6 +5,8 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 先用 `doctor` 或 `list_cards` 查看账号、缓存设置和模型卡。用 `colab_accounts` 管理账号，用 `configure_runtime` 核对或修改本地设置。用 `plan_video` 查看模型精度顺序、候选显卡、时长及需要传输的素材。模型卡可以通过 `register_card` 导入。
 
+同时查询模型卡、LoRA 或近期交接记录时，用 `read_batch` 把独立读取合成一次宿主调用，按输入顺序取回结果。下一项依赖前一项返回值时，分开调用。
+
 原生 H3 的 LoRA 用 `register_lora` 独立登记，明确选择底模卡和兼容变体。用 `list_loras` 核对可用绑定。用 `plan_video` 分别选择模型卡 `card` 和 `loras` 名称与强度，使用纯底模时传空的 `loras`。卡中的底模权重变化后，旧绑定会从对应变体停用。登记回执仅表示检查了文件来源和底模绑定，只有实际加载验证后才能报告 GPU 兼容。
 
 用 `preflight_only: true` 核对实际 GPU、内存与磁盘空间。生成任务在同一台 VM 上完成这些检查后再加载模型。模型精度、剪枝和编码器量化从卡里读取。
@@ -39,7 +41,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的虚拟环境，再向该环境安装依赖。Colab 实测 `ensurepip` 曾退出 1，而此路径成功。已配 `wheelhouse` 时从匹配当前 Python、Torch 和固定 ComfyUI 提交的 wheel 仓安装。排查仍区分虚拟环境创建、pip 安装和依赖导入。
 
-`plan_video(cli_transport="configured")` 将已保存的账号传输方式固定到该任务，比如该账号的 WSL CLI。`native` 要求本机受管 CLI 验证成功，`auto` 对已配置 WSL 的账号保留 WSL 路由。
+`plan_video(cli_transport="configured")` 将已保存的账号传输方式固定到该任务，比如该账号的 WSL CLI。`native` 要求本机受管 CLI 验证成功，`auto` 对已配置 WSL 的账号保留 WSL 路由。原生模式优先使用 uv 工具目录中版本匹配的官方 CLI；版本不匹配或入口缺失时，通过 uv 启动绑定版本。每次分配、恢复核查和释放各自验证当前账号。一次操作内的版本选择与身份核对共用该次实时验证结果。
 
 MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启动本机 Design 并确认 `list_projects` 返回项目。撰写或优化各模型的分镜提示词时使用官方 `sd25-pe`。已有提示词直接按用户要求提交。Design 生成返回任务 ID 后，调用 `continue_design_task` 保存项目和任务 ID。任意使用相同本地状态目录的 MCP 客户端可用 `list_task_handoffs` 找回登记的 Design 任务和 Colab 作业。若原客户端还没登记就掉线，用 `find_design_tasks` 从原 Design 项目找回任务。用 `continue_design_task(wait=true)` 等待原任务。任务失败时读取原任务提供的恢复操作，按用户授权处理。Colab 作业用原 ID 调用 `video_status`。生成 H3 时使用内置 `minimax-h3-design` 的素材标记和模型实际支持的输入与秒数。用 `read_design_workflow` 读取现有 ComfyUI 节点和模型依赖，经用户授权用 `deliver_video_to_design` 导入本地成片。导入批次中的单段时传入 `segment_id`。
 
@@ -51,7 +53,9 @@ MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启�
 
 权重按缓存回执复用。冷启动中下载带 SHA-256 的权重时同步计算哈希，续传从既有前缀接着核验。将本地上传的权重或 LoRA 从 VM 暂存盘复制到另一块缓存盘时，边复制边核对 SHA-256，匹配后才写入缓存回执。性能对照分别看缓存命中、首段模型初始化和稳定采样耗时。Drive 缓存由受管 CLI 挂载，`cache_dir` 用于已挂载的持久目录。
 
-后台生成按上次读到的字节位置接收新增日志。安静阶段由当前远端读取等待新日志或退出标记，积压的完整日志行分批读完，才交付任务退出状态。用本地状态和队列事件观察进度；需要立即复查 CLI 版本时调用 `check_colab_cli_update`，自动启动检查会复用最近 24 小时的成功回执。连接中断后，恢复检查先核对计划中的分段是否出齐，出齐后再读取视频计算 SHA-256。
+后台生成按字节位置接收新增日志。远端首次最多等待 24 秒，一次空读后最多等待 48 秒；新日志或退出标记会提前唤醒读取。积压的完整日志行按批读完再交付退出状态。状态页显示本批同一段的最新采样步数，阶段变化和成片回执仍单独记录。每个任务的 `run.log` 与 `run.log.1` 各保留最近约 8 MiB；Windows 外部程序锁住文件时会推迟轮转，历史任务事件和交付回执单独保存。用 `video_status` 查看当前日志及存在时的上一份日志路径。
+
+需要立即复查 CLI 版本时调用 `check_colab_cli_update`，自动启动检查会复用最近 24 小时的成功回执。连接中断后，恢复检查先核对计划中的分段是否出齐，出齐后再读取视频计算 SHA-256。
 
 用户要求任务触发当前会话时，用 `video_status(job_id)` 的 `status_path` 填写 Relax Agent 的授权回执，再从当前宿主调用 `prepare_video_watch`。传入原 `job_id`、新 `watch_id`、目标 `thread_id`、回执路径和用户选定的 `phases`。MiniMax Code 还需提供该会话原工作区，可填在 `workspace` 或回执中。可订阅等待提交生成、等待人工复核、清理待处理、失败、完成或取消。该监控读取作业状态快照；逐段成片记录在作业的事件日志与输出清单。
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/fast_media.py"
 try:
@@ -179,11 +180,95 @@ class FastMediaTests(unittest.TestCase):
         self.assertAlmostEqual(float(streams[0]["duration"]), 2, delta=0.05)
         self.cli("proxy", source, source, ok=False)
 
+    @unittest.skipUnless(
+        av and hasattr(av.Packet, "has_sidedata"), "PyAV packet metadata is optional"
+    )
+    def test_fast_avc_samples_and_edit_list_preroll(self):
+        cfr = self.base / "plain.mp4"
+        self.ff(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=24:d=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-g",
+            "24",
+            "-bf",
+            "0",
+            cfr,
+        )
+        trimmed = self.base / "with edit list.mp4"
+        self.ff("-ss", "0.375", "-i", cfr, "-c:v", "copy", trimmed)
+        for source, route in [(cfr, "packet-index"), (trimmed, "decoded-index")]:
+            with self.subTest(source=source.name):
+                wanted = [0, 1, 41, 69]
+                cache = self.base / (source.stem + "-cache")
+                report = self.cli(
+                    "frames",
+                    source,
+                    self.base / (source.stem + "-fast"),
+                    *wanted,
+                    "--index",
+                    cache,
+                )
+                self.assertEqual(report["route"], route)
+                baseline = self.cli(
+                    "frames", source, self.base / (source.stem + "-seq"), *wanted
+                )
+                for actual, expected in zip(report["files"], baseline["files"]):
+                    self.assertEqual(
+                        Path(actual).read_bytes(), Path(expected).read_bytes()
+                    )
+                self.assertEqual(len(list(cache.glob("*.pts.z"))), 1)
+
+    def test_trusted_local_cache_detects_middle_edit_with_original_size_and_mtime(self):
+        source = self.base / "padded source.mp4"
+        shutil.copyfile(self.video, source)
+        # Padding is a valid MP4 free box and makes the input large enough for the local memo.
+        with source.open("ab") as f:
+            size = 10 * 1024**2
+            f.write(size.to_bytes(4, "big") + b"free" + bytes(size - 8))
+        cache = self.base / "clips"
+
+        def run(mode):
+            return self.cli(
+                "segment",
+                source,
+                self.base / "cut.mp4",
+                "--start",
+                0,
+                "--duration",
+                0.25,
+                "--cache",
+                cache,
+                "--encoder",
+                "libx264",
+                "--fingerprint",
+                mode,
+            )["cache"]
+
+        self.assertEqual(run("trusted-local"), "stored")
+        self.assertEqual(run("trusted-local"), "hit")
+        before = source.stat()
+        with source.open("r+b") as f:
+            f.seek(2 * 1024**2)
+            f.write(b"new content")
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(source.stat().st_size, before.st_size)
+        self.assertEqual(source.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(run("trusted-local"), "stored")
+        self.assertEqual(run("strict"), "hit")
+
     def test_clean_segment_reuse_and_edit_invalidation(self):
         target = self.base / "cut.mp4"
         cache = self.base / "cache"
 
-        def render(start):
+        def render(start, *options):
             return self.cli(
                 "segment",
                 self.video,
@@ -196,12 +281,23 @@ class FastMediaTests(unittest.TestCase):
                 "0.5",
                 "--cache",
                 cache,
+                *options,
             )
 
         self.assertEqual(render(0)["cache"], "stored")
         first = target.read_bytes()
+        self.assertLess(first.index(b"moov"), first.index(b"mdat"))
+        target.write_bytes(b"edited export")
         self.assertEqual(render(0)["cache"], "hit")
         self.assertEqual(target.read_bytes(), first)
+        target.write_bytes(b"edited cache-hit export")
+        self.assertEqual(render(0)["cache"], "hit")
+        self.assertEqual(target.read_bytes(), first)
+        self.assertEqual(render(0, "--no-faststart")["cache"], "stored")
+        local = target.read_bytes()
+        self.assertLess(local.index(b"mdat"), local.index(b"moov"))
+        self.assertEqual(render(0, "--no-faststart")["cache"], "hit")
+        self.assertEqual(target.read_bytes(), local)
         self.assertEqual(render("0.5")["cache"], "stored")
         self.assertNotEqual(target.read_bytes(), first)
         previous = target.read_bytes()
@@ -272,6 +368,9 @@ class FastMediaTests(unittest.TestCase):
         )
 
     def test_png_applies_only_during_cue_and_pixels_match_looping_reference(self):
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            from fast_media import codec_args
+
         image = self.base / "coloured overlay.png"
         self.ff(
             "-f",
@@ -333,16 +432,7 @@ class FastMediaTests(unittest.TestCase):
             "[v]",
             "-frames:v",
             "24",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "15",
-            "-threads",
-            "6",
-            "-pix_fmt",
-            "yuv420p",
+            *codec_args("libx264"),
             reference,
         )
 

@@ -374,6 +374,24 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(provider.calls, [])
         self.assertFalse((self.job / "bound-cli.json").exists())
 
+    def test_native_identity_is_live_once_per_operation_and_rechecked_for_bound_jobs(self):
+        native = ColabFixture()
+        self.profile.update(verified_email=native.email, transport="native")
+        legacy = SimpleNamespace(doctor=lambda name: {"status": "ready_for_identity_check"})
+        plan = self.plan()
+        with (patch.object(controller, "backend", return_value=(self.accounts, legacy, self.pool)),
+              patch.object(controller.managed_cli, "supports", return_value=True),
+              patch.object(controller.managed_cli, "latest", return_value=controller.managed_cli.BASELINE),
+              patch.object(controller.managed_cli, "NativeCLI", return_value=native)):
+            self.assertTrue(controller.doctor("test", live=True)["cli_authenticated"])
+            self.assertEqual(native.calls, [["whoami"], ["version"]])
+            controller.identity(plan, self.job)
+            self.assertEqual(native.calls[2:], [["whoami"]])
+            native.email = "different@example.com"
+            with self.assertRaisesRegex(RuntimeError, "identity could not be verified"):
+                controller.identity(plan, self.job)
+            self.assertEqual(native.calls[3:], [["whoami"]])
+
     def test_configured_doctor_promotes_healthy_transport_after_matching_whoami(self):
         self.profile.update(verified_email="test@example.com", transport="wsl")
         for initial, email, expected in (
@@ -910,6 +928,48 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "segment prompts"):
             self.plan(segments=entries, prompt="Ambiguous prompt")
 
+    def test_detached_quiet_wait_and_burst_progress_preserve_final_receipt(self):
+        provider = ColabFixture()
+        original = provider.run_colab
+        waits = []
+        binding = {}
+        progress = []
+        real_update = controller.update
+
+        def record(job, phase, **fields):
+            if "sampling_progress" in fields:
+                progress.append(fields["sampling_progress"]["step"])
+            real_update(job, phase, **fields)
+
+        def remote(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "exec" and stdin.startswith("CONFIG"):
+                config = ast.literal_eval(stdin.splitlines()[0].partition("=")[2].strip())
+                if config.get("detached"):
+                    binding.update(job_id=config["job_id"], nonce=config["nonce"])
+                    on_output(controller.MARK + json.dumps({**binding, "phase": "detached_started"}) + "\n")
+                    return {"exit_code": 0, "stdout": "", "stderr": ""}
+            if argv[0] == "exec" and "__H3_OFF__" in stdin:
+                waits.append(int(argv[-1]))
+                if len(waits) == 1:
+                    return {"exit_code": 0, "stdout": "__H3_OFF__:0\n", "stderr": ""}
+                messages = [{"phase": "sampling_heartbeat", "step": n, "max_steps": 20} for n in range(20)]
+                messages.append({"phase": "output_ready", "size_bytes": len(provider.video),
+                                 "sha256": hash_bytes(provider.video).hexdigest()})
+                body = "".join(controller.MARK + json.dumps({**binding, **msg}) + "\n" for msg in messages)
+                return {"exit_code": 0, "stdout": f"__H3_OFF__:{len(body)}\n{body}__H3_EXIT__:0\n",
+                        "stderr": ""}
+            return original(account, argv, timeout_seconds, stdin, on_output)
+
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 1200}
+        real_sleep = controller.time.sleep
+        with (patch.object(provider, "run_colab", side_effect=remote),
+              patch.object(controller.time, "sleep", side_effect=lambda delay: real_sleep(min(delay, 0.01))),
+              patch.object(controller, "update", side_effect=record)):
+            self.exercise(plan, provider, "completed")
+        self.assertEqual(waits, [44, 68])
+        self.assertEqual(progress, [19])
+        self.assertEqual((self.job / "run.log").read_text().count("sampling_heartbeat"), 20)
+
     def test_batch_downloads_each_segment_and_releases_one_session_after_the_batch(self):
         provider = ColabFixture()
         provider.download_throws = True
@@ -1063,7 +1123,7 @@ class ControllerTests(unittest.TestCase):
                 return {"requestId": args["requestId"]}
             yield call
 
-        with patch.object(design_bridge, "connect", connect):
+        with patch.object(design_bridge, "connect", connect), patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession()):
             first = design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "First", segment_id="first")
             second = design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "Second", segment_id="second")
             self.assertEqual(first, design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "First",

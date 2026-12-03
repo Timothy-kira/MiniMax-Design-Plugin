@@ -1,6 +1,7 @@
 """Local FFmpeg shortcuts for inspection, exact-frame previews, picture segments and remuxing."""
 
 import argparse
+from array import array
 from fractions import Fraction
 import hashlib
 import json
@@ -11,9 +12,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
+
+from media_index import digest, packet_index, read_index, write_index
 
 ENCODERS = {
-    "libx264": ["-preset", "veryfast", "-crf", "15", "-threads", "6"],
+    "libx264": ["-preset", "veryfast", "-crf", "15"],
     "h264_nvenc": [
         "-preset",
         "p4",
@@ -130,23 +134,73 @@ def encoder_order(requested):
     return [requested] if requested == "libx264" else [requested, "libx264"]
 
 
+def cpu_threads():
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    if os.name == "nt":
+        import ctypes
+
+        process_mask = ctypes.c_size_t()
+        system_mask = ctypes.c_size_t()
+        if (
+            ctypes.windll.kernel32.GetProcessAffinityMask(
+                ctypes.c_void_p(-1),
+                ctypes.byref(process_mask),
+                ctypes.byref(system_mask),
+            )
+            and process_mask.value
+        ):
+            return process_mask.value.bit_count()
+    return os.cpu_count() or 1
+
+
 def codec_args(name):
-    return ["-c:v", name, *ENCODERS[name], "-pix_fmt", "yuv420p"]
+    threads = ["-threads", str(cpu_threads())] if name == "libx264" else []
+    return ["-c:v", name, *ENCODERS[name], *threads, "-pix_fmt", "yuv420p"]
 
 
-def decoded_index(source, cache, stage):
+def decoded_index(source, cache, stage, fingerprint):
     # Presentations with B frames, edit lists or VFR cannot be indexed by packet ordinal.
     binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
     stat = binary.stat()
-    key = json.dumps([1, digest(source), str(binary), stat.st_size, stat.st_mtime_ns])
+    key = json.dumps(
+        [
+            1,
+            digest(source, cache, fingerprint),
+            str(binary),
+            stat.st_size,
+            stat.st_mtime_ns,
+        ]
+    )
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / ("frames-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
-    if target.is_file():
+    compact = target.with_suffix(".pts.z")
+    try:
+        return read_index(compact)
+    except (
+        FileNotFoundError,
+        ValueError,
+        OverflowError,
+        ZeroDivisionError,
+        zlib.error,
+    ):
+        pass
+    if target.is_file():  # Existing 0.1.39 cache already contains decoded timestamps.
         try:
             record = json.loads(target.read_bytes())
-            return Fraction(record["time_base"]), record["pts"]
+            return "decoded-index", Fraction(record["time_base"]), record["pts"]
         except (ValueError, KeyError, TypeError, ZeroDivisionError):
             pass
+    try:
+        quick = packet_index(source)
+    except (OSError, ValueError, AttributeError):
+        quick = None
+    if quick is not None:
+        unit, stamps = quick
+        write_index(compact, "packet-index", unit, stamps)
+        return "packet-index", unit, stamps
     transcode(
         [
             "-copyts",
@@ -171,7 +225,7 @@ def decoded_index(source, cache, stage):
         ],
         stage,
     )
-    stamps = []
+    stamps = array("q")
     scale = None
     with (stage / "pts.txt").open(encoding="ascii") as stream:
         for line in stream:
@@ -183,14 +237,8 @@ def decoded_index(source, cache, stage):
             scale = unit
     if scale is None:
         raise ValueError("No decoded video timestamps")
-    with tempfile.TemporaryDirectory(dir=cache) as work:
-        tmp = Path(work) / "index.json"
-        tmp.write_text(
-            json.dumps({"time_base": scale, "pts": stamps}, separators=(",", ":")),
-            "ascii",
-        )
-        tmp.replace(target)
-    return Fraction(scale), stamps
+    write_index(compact, "decoded-index", scale, stamps)
+    return "decoded-index", Fraction(scale), stamps
 
 
 def write_frames(source, pattern, select, width, count, before=()):
@@ -209,16 +257,16 @@ def write_frames(source, pattern, select, width, count, before=()):
             "-frames:v",
             str(count),
             "-threads",
-            "1",
+            str(min(count, cpu_threads())),
             str(pattern),
         ]
     )
 
 
-def seek_frames(source, stage, wanted, width, cache):
-    unit, pts = decoded_index(source, cache, stage)
+def seek_frames(source, stage, wanted, width, cache, fingerprint):
+    route, unit, pts = decoded_index(source, cache, stage, fingerprint)
     if wanted[-1] >= len(pts):
-        return []
+        return route, []
     groups = []
     for n in wanted:
         if not groups or (pts[n] - pts[groups[-1][-1]]) * unit > 2:
@@ -245,7 +293,7 @@ def seek_frames(source, stage, wanted, width, cache):
         if len(batch) != len(group):
             raise ValueError("Container seek did not yield every timestamp")
         files.extend(batch)
-    return files
+    return route, files
 
 
 def frames(args):
@@ -263,14 +311,14 @@ def frames(args):
         files = None
         if getattr(args, "index", None):
             try:
-                files = seek_frames(
+                route, files = seek_frames(
                     args.source.resolve(strict=True),
                     stage,
                     wanted,
                     args.width,
                     args.index,
+                    getattr(args, "fingerprint", "strict"),
                 )
-                route = "decoded-index"
             except (RuntimeError, ValueError):
                 # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
                 pass
@@ -365,11 +413,6 @@ def overview(args):
     return {"directory": str(args.directory), "samples": samples}
 
 
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def overlays(sheet, rate):
     """Decode each PNG once and clone just the frames its cue actually needs."""
     fps = Fraction(rate)
@@ -442,6 +485,7 @@ def segment(args):
         deps.append(args.ass.resolve(strict=True))
     target = output_path(args.output, deps)
     attempts = []
+    faststart = not getattr(args, "no_faststart", False)
     # Source pixels, cue files, encoder settings and the local software build define a clean segment.
     # Styled text can depend on installed fonts, so it is deliberately outside this cache.
     cache_paths = {}
@@ -450,7 +494,10 @@ def segment(args):
         stat = Path(shutil.which(ffmpeg()) or ffmpeg()).stat()
         payload = [
             2,
-            [(str(p), digest(p)) for p in deps],
+            [
+                (str(p), digest(p, args.cache, getattr(args, "fingerprint", "strict")))
+                for p in deps
+            ],
             args.start,
             args.duration,
             args.fps,
@@ -458,6 +505,8 @@ def segment(args):
             stat.st_size,
             stat.st_mtime_ns,
         ]
+        if not faststart:
+            payload.append("mdat-first")
         for candidate in encoder_order(args.encoder):
             key = hashlib.sha256(
                 json.dumps([*payload, codec_args(candidate)]).encode()
@@ -513,8 +562,7 @@ def segment(args):
                     [
                         *before,
                         *codec_args(encoder),
-                        "-movflags",
-                        "+faststart",
+                        *(["-movflags", "+faststart"] if faststart else []),
                         str(result),
                     ],
                     stage,
@@ -528,7 +576,12 @@ def segment(args):
         if cached:
             with tempfile.TemporaryDirectory(dir=args.cache) as staging_cache:
                 tmp = Path(staging_cache) / "picture.mp4"
-                shutil.copyfile(result, tmp)
+                # The source is our freshly encoded file. On Windows 3.12+ copy2
+                # uses the native CopyFile2 API and keeps the cache independently editable.
+                if os.name == "nt" and sys.version_info >= (3, 12):
+                    shutil.copy2(result, tmp)
+                else:
+                    shutil.copyfile(result, tmp)
                 tmp.replace(cached)
         result.replace(target)
     return {
@@ -667,11 +720,23 @@ def main():
         help="per-project cache directory for clean picture segments",
     )
     render.add_argument("--encoder", choices=["auto", *ENCODERS], default="auto")
+    render.add_argument(
+        "--no-faststart",
+        action="store_true",
+        help="skip relocating MP4 metadata for a local intermediate segment",
+    )
     proxy_parser = subs.add_parser(
         "proxy", help="create a small H.264 SDR viewing copy"
     )
     proxy_parser.add_argument("source", type=Path)
     proxy_parser.add_argument("output", type=Path)
+    for command in (inspect, render):
+        command.add_argument(
+            "--fingerprint",
+            choices=["strict", "trusted-local"],
+            default="strict",
+            help="strict rehashes content; trusted-local allows filesystem change metadata on local disks",
+        )
     mux = subs.add_parser("remux-audio")
     mux.add_argument("source", type=Path)
     mux.add_argument("audio", type=Path)
