@@ -61,6 +61,8 @@ COLAB_ASSIGN_BACKEND_ERROR = re.compile(
 COLAB_ASSIGN_DISCONNECT = re.compile(
     r"^(?:requests\.exceptions\.)?ConnectionError:[ \t]+\('Connection aborted\.',\s*"
     r"RemoteDisconnected\('Remote end closed\s+connection without response'\)\)", re.M)
+COLAB_ASSIGN_NOT_ISSUED = re.compile(
+    r"No valid default credentials found\.|google\.auth\.exceptions\.|\bin _get_assignment\b")
 COLAB_SESSION_ROW = re.compile(r"\[([^\]]+)\] .+ \| Hardware: [^|]+ \| Shape: [^|]+ \| Variant: \S+")
 COLAB_PRUNED_SESSIONS = re.compile(r"\[colab\] Pruned \d+ stale local session\(s\)\.")
 
@@ -1652,6 +1654,28 @@ def _run_worker(job, plan, run_log):
                         session = f"{job.name}-{session_counter}"
                         continue
                 raise RuntimeError(detail)
+            if not uncertain and "in _post_assignment" not in reason and COLAB_ASSIGN_NOT_ISSUED.search(reason):
+                # The CLI stopped before it could send the assignment POST, so no provider session can exist.
+                lease.update(new_outcome="not_issued", released=True, release_evidence="request_not_issued")
+                save(job / "lease.json", lease)
+                detail = "Colab CLI failed before it sent the allocation request."
+                update(job, "allocation_failed", allocation_failure={
+                    "kind": "not_issued", "message": detail, "cli_exit_code": reply["exit_code"]})
+                log_event(job, "allocation_not_issued", session=session, cli_exit_code=reply["exit_code"])
+                retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
+                backoff = min(60, 15 * (2 ** alloc_attempt))
+                if (alloc_attempt < max_alloc_attempts - 1
+                        and deadline - time.time() >= retry_budget + backoff):
+                    check_cancel()
+                    log_event(job, "allocation_retry", gpu=item["gpu"], previous_session=session,
+                              reason="request_not_issued", backoff_seconds=backoff,
+                              release_evidence="request_not_issued")
+                    emit_queue_hook(job, plan, "allocation_retry", session=session, gpu=item["gpu"])
+                    time.sleep(backoff)
+                    session_counter += 1
+                    session = f"{job.name}-{session_counter}"
+                    continue
+                raise RuntimeError(detail)
             if not uncertain and "Assignment request failed; retrying" not in reason and CAPACITY.search(reason):
                 lease["new_outcome"] = "rejected"
                 save(job / "lease.json", lease)
@@ -2193,7 +2217,7 @@ def finish(job, plan, outcome, *, reviewed_session=None, **fields):
                 final = outcome if lease else "not_submitted"
                 evidence = {"confirmed": True, "source": "provider" if lease else "owner",
                             "reference": str(lease_path if lease else job / "status.json"), "observed_state": final,
-                            "remote_request_issued": bool(lease)}
+                            "remote_request_issued": bool(lease) and lease.get("new_outcome") != "not_issued"}
                 pool.release(claim["id"], final, job.name, evidence=evidence)
             else:
                 pool.update(claim["id"], "unknown", job.name)

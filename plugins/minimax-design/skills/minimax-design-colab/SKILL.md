@@ -3,7 +3,7 @@ name: minimax-design-colab
 description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 ComfyUI 视频工作流，管理自定义模型卡与 LoRA，自动下载成片并释放当前任务专属算力。
 ---
 
-先用 `doctor` 或 `list_cards` 查看账号、缓存设置和模型卡。用 `colab_accounts` 管理账号，用 `configure_runtime` 核对或修改本地设置。用 `plan_video` 查看模型精度顺序、候选显卡、时长及需要传输的素材。模型卡可以通过 `register_card` 导入。
+先用 `doctor` 或 `list_cards` 查看账号、缓存设置和模型卡。用 `colab_accounts` 管理账号，用 `configure_runtime` 核对或修改本地设置。用 `plan_video` 查看模型精度顺序、候选显卡、时长及需要传输的素材。生成任务的素材清单须排除导演白模及其截帧。模型卡可以通过 `register_card` 导入。
 
 同时查询模型卡、LoRA 或近期交接记录时，用 `read_batch` 把独立读取合成一次宿主调用，按输入顺序取回结果。下一项依赖前一项返回值时，分开调用。
 
@@ -49,7 +49,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 日常运行中，遇到需要接续动作或审核的真实阶段，在负责该阶段的插件里补 Hook。以持久回执验证触发和下游消费。队列结果触发硬件准备，环境就绪后可继续生成，片段校验后收片，故障进入审核。重连以首条有效远端回执为准，记录 `generation_transport_recovered`。监听掉线时记录 `generation_transport_failed` 及最后确认的远端阶段，先查原会话再决定是否续接。
 
-分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
+分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。CLI 在发出分配请求之前就失败（如 `No valid default credentials found.` 或 `_get_assignment` 阶段报错）时，作业记录 `allocation_not_issued`，租约按未发出请求直接释放，并在预算内退避重试，不会进入 `review_pending`。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
 
 ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的虚拟环境，再向该环境安装依赖。Colab 实测 `ensurepip` 曾退出 1，而此路径成功。已配 `wheelhouse` 时从匹配当前 Python、Torch 和固定 ComfyUI 提交的 wheel 仓安装。排查仍区分虚拟环境创建、pip 安装和依赖导入。
 
@@ -69,8 +69,10 @@ MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启�
 
 需要立即复查 CLI 版本时调用 `check_colab_cli_update`，自动启动检查会复用最近 24 小时的成功回执。连接中断后，恢复检查先核对计划中的分段是否出齐，出齐后再读取视频计算 SHA-256。
 
-用户要求任务触发当前会话时，用 `video_status(job_id)` 的 `status_path` 填写 Relax Agent 的授权回执，再从当前宿主调用 `prepare_video_watch`。传入原 `job_id`、新 `watch_id`、目标 `thread_id`、回执路径和用户选定的 `phases`。MiniMax Code 还需提供该会话原工作区，可填在 `workspace` 或回执中。可订阅等待提交生成、等待人工复核、清理待处理、失败、完成或取消。该监控读取作业状态快照；逐段成片记录在作业的事件日志与输出清单。
+用户要求任务触发当前会话时，先写一份 Relax Agent 授权回执 JSON，再从当前宿主调用 `prepare_video_watch`。回执必须含 `authorized: true`、`thread_id` 与 `allowed_thread_id`（都等于目标会话 ID）、`user_request`（记录用户的原话）、`authorization_source`（记录授权来源）和 `allowed_progress_files`（非空数组，填入 `video_status(job_id)` 返回的 `status_path` 绝对路径）；`workspace` 与 `delivery_host` 可选，填了就必须与 `prepare_video_watch` 的参数一致。`status.json` 本身不是回执，把它的路径直接传给 `authorization_receipt` 会得到 `Explicit human authorization must bind this exact current thread`。回执写好后把回执路径作为 `authorization_receipt` 传入，并传入原 `job_id`、新 `watch_id`、目标 `thread_id` 和用户选定的 `phases`。MiniMax Code 还需提供该会话原工作区，可填在 `workspace` 或回执中。prepare 之后不要再改这份回执，watch 每次读取都会校验它的哈希。可订阅等待提交生成、等待人工复核、清理待处理、失败、完成或取消。该监控读取作业状态快照；逐段成片记录在作业的事件日志与输出清单。
 
 核对返回的 `delivery_host`、`watch_id` 和冻结配置哈希，通过同一宿主的 Relax Agent `kaggle_stage_watch` 执行 `start`、`status` 或 `stop`。Codex 使用 App 当前对话，Antigravity 使用该会话授权的 Sidecar，MiniMax Code 使用绑定的原生会话。按 Relax Agent 的 `log-monitor` 用独立 canary 核对该会话的实际投递回执。失败或结果不明时保留事件和回执供排查。
+
+投递是否真的落到会话以事件回执为准：只有 `status: accepted` 且 `delivery_verified: true` 才算送达；`session_busy` 表示目标会话正在跑回合，适配器按 5/15/30 秒重试后放弃且不会重发；`no_matching_native_receipt` 表示启动器层就失败。Windows 上先查 `mcode` 启动器：适配器用 `powershell … -ExecutionPolicy Bypass -File mcode.ps1` 启动（`LocalMachine` 为 `Restricted` 时不加进程级 `Bypass` 会被直接拦下），并把 stdin 源写成 `--input=-`（PowerShell 启动器无法转发裸 `-` 参数）；没有 `.ps1` 时回退到 `mcode.cmd`。这些需要 Relax Agent 1.39.10 及以上。会话空闲时先用 `minimax_watch_event.dispatch_event` 对一个一次性会话自检，拿到 `accepted` 再开始正式通知。
 
 在启用了 PTC 的 MiniMax Code 会话里，从当前 `run_code` 工具清单选择已注册的插件工具名。可以把 `list_cards` 和 `list_loras` 放在同一段程序并行查询，检查各子调用的 `isError`，再从成功结果中返回需要的字段。支持 MCP 结构化结果的宿主将模型卡列表放在 `r.data.items`，文本结果保留原 JSON 数组，供 `JSON.parse(r.output)` 读取。启动、恢复、取消和交付按实际任务顺序执行。

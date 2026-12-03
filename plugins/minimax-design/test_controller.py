@@ -706,6 +706,70 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(event["http_status"], 503)
         self.assertEqual(controller.read_json(self.job / "lease.json")["release_evidence"], "no_active_server_sessions")
 
+    def test_allocation_failure_before_the_request_releases_without_review(self):
+        for index, stderr in enumerate((
+                "No valid default credentials found. To authenticate, run:\n",
+                "Traceback (most recent call last):\n"
+                "  File \"client.py\", line 338, in _get_assignment\n"
+                "ConnectionError: connection reset\n")):
+            with self.subTest(stderr=stderr):
+                self.job = controller.directory("h3-" + chr(ord("a") + index) * 24)
+                self.job.mkdir(parents=True, exist_ok=True)
+                self.pool = Pool()
+                provider = ColabFixture()
+                plan = self.plan(gpus=["A100"]) | {"preflight_only": True, "timeout_seconds": 900}
+
+                def not_issued(_account, argv, timeout_seconds, stdin=None, on_output=None):
+                    provider.calls.append(argv[:])
+                    if argv[0] == "new":
+                        return {"exit_code": 1, "stdout": f"[colab] Creating session '{argv[2]}'...\n",
+                                "stderr": stderr}
+                    raise AssertionError(f"unexpected provider call {argv}")
+
+                provider.run_colab = not_issued
+                with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+                      patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
+                      patch.object(controller, "notify"), patch.object(controller.time, "sleep")):
+                    with self.assertRaisesRegex(RuntimeError, "before it sent the allocation request"):
+                        controller.run_worker(self.job, plan)
+                    controller.finish(self.job, plan, "failed")
+                self.assertEqual([call[0] for call in provider.calls], ["new", "new"])
+                state = controller.status(self.job.name)
+                self.assertEqual(state["phase"], "failed")
+                self.assertTrue(state["runtime_released"])
+                self.assertEqual(state["allocation_failure"]["kind"], "not_issued")
+                lease = controller.read_json(self.job / "lease.json")
+                self.assertEqual((lease["new_outcome"], lease["released"], lease["release_evidence"]),
+                                 ("not_issued", True, "request_not_issued"))
+                self.assertEqual(self.pool.releases, [("test-owned-claim", "failed", self.job.name)])
+
+    def test_allocation_failure_before_the_request_retries_with_a_new_session(self):
+        provider = ColabFixture()
+        original = provider.run_colab
+        now = [1000.0]
+
+        def flaky(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "new" and argv[2].endswith("-1"):
+                provider.calls.append(argv[:])
+                return {"exit_code": 1, "stdout": f"[colab] Creating session '{argv[2]}'...\n",
+                        "stderr": "No valid default credentials found. To authenticate, run:\n"}
+            return original(account, argv, timeout_seconds, stdin=stdin, on_output=on_output)
+
+        def advance(seconds):
+            now[0] += max(0, seconds)
+
+        provider.run_colab = flaky
+        plan = self.plan(gpus=["A100"]) | {"preflight_only": True, "timeout_seconds": 900}
+        with patch.object(controller.time, "time", side_effect=lambda: now[0]), \
+                patch.object(controller.time, "sleep", side_effect=advance):
+            self.exercise(plan, provider, "completed")
+        self.assertEqual([call[0] for call in provider.calls], ["new", "new", "exec", "stop"])
+        self.assertNotEqual(provider.calls[0][2], provider.calls[1][2])
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        self.assertIn("allocation_not_issued", [event["event"] for event in events])
+        retry = next(event for event in events if event["event"] == "allocation_retry")
+        self.assertEqual(retry["release_evidence"], "request_not_issued")
+
     def test_old_plan_budget_never_starts_a_second_allocation_without_time(self):
         provider = ColabFixture()
         original = provider.run_colab
