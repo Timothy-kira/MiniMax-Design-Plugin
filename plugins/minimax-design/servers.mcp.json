@@ -12,7 +12,7 @@
         "PYTHONIOENCODING": "utf-8",
         "RELAX_AGENT_HOST": "minimax"
       },
-      "description": "Freeze MiniMax H3 video plans, launch and monitor Colab GPU jobs, open the visual prompt and asset canvas MiniApp, and deliver verified MP4 outputs.",
+      "description": "Freeze MiniMax H3 video plans, launch and monitor Colab GPU jobs, and deliver verified MP4 outputs.",
       "timeout": 120000
     }
   }

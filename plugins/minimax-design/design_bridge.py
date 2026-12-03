@@ -1,5 +1,8 @@
 """Use the installed Design MCP's documented local project interfaces."""
+import atexit
 from contextlib import contextmanager
+import heapq
+from http.client import IncompleteRead
 from hashlib import sha256 as hash_bytes
 import json
 from pathlib import Path
@@ -11,10 +14,13 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import controller
 from controller import directory, read_json, save, settings, sha256
+
+PLUGIN_VERSION = json.loads(Path(__file__).with_name("plugin.json").read_bytes())["version"]
 
 ENDPOINT = "http://127.0.0.1:18810/mcp"
 _LAUNCH_LOCK = threading.Lock()
@@ -86,7 +92,8 @@ def connect(wake=True, timeout=25):
         packet = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
             packet["id"] = index
-        with opener.open(Request(ENDPOINT, json.dumps(packet).encode(), headers), timeout=timeout) as response:
+        response_timeout = max(70, timeout) if params.get("name") == "open_project" else timeout
+        with opener.open(Request(ENDPOINT, json.dumps(packet).encode(), headers), timeout=response_timeout) as response:
             if session := response.headers.get("Mcp-Session-Id"):
                 headers["Mcp-Session-Id"] = session
             if notification:
@@ -98,7 +105,7 @@ def connect(wake=True, timeout=25):
                         if result.get("id") == index:
                             break
                 else:
-                    raise RuntimeError("Design MCP closed before its response")
+                    raise ConnectionError("Design MCP closed before its response")
             else:
                 result = json.load(response)
         if "error" in result:
@@ -106,7 +113,7 @@ def connect(wake=True, timeout=25):
         return result["result"]
 
     init = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
-                              "clientInfo": {"name": "minimax-design-compute", "version": "0.1.28"}})
+                              "clientInfo": {"name": "minimax-design-compute", "version": PLUGIN_VERSION}})
     headers["MCP-Protocol-Version"] = init["protocolVersion"]
     rpc("notifications/initialized", {}, notification=True)
 
@@ -130,22 +137,73 @@ def connect(wake=True, timeout=25):
                 pass
 
 
+class ReadSession:
+    """Serialize reads through a single session; all mutations keep their own sessions."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.context = self.call = self.project = None
+
+    def reset(self):
+        context = self.context
+        self.context = self.call = self.project = None
+        if context is not None:
+            context.__exit__(None, None, None)
+
+    def close(self):
+        with self.lock:
+            self.reset()
+
+    def query(self, name, project=None, **args):
+        if name != "list_projects" and (not isinstance(project, str) or not project.strip()):
+            raise ValueError("Provide a Design project ID")
+        with self.lock:
+            for attempt in range(2):
+                try:
+                    if self.call is None:
+                        context = connect()
+                        self.call = context.__enter__()
+                        self.context = context
+                        if name != "list_projects":
+                            self.call("list_projects")
+                    if project is not None and project != self.project:
+                        self.project = None
+                        self.call("open_project", projectId=project)
+                        self.project = project
+                    return self.call(name, **args)
+                except (OSError, IncompleteRead) as error:
+                    self.reset()
+                    if attempt or isinstance(error, HTTPError) and error.code not in (404, 408, 410, 502, 503, 504):
+                        raise
+
+
+READS = ReadSession()
+atexit.register(READS.close)
+
+
 def list_projects():
-    with connect() as call:
-        return call("list_projects")
+    return READS.query("list_projects")
 
 
 def ensure_design():
     launch = wake_design()
-    with connect(wake=False) as call:
-        return {**launch, "projects": call("list_projects")}
+    return {**launch, "projects": list_projects()}
 
 
-def project_tasks(project_id, limit=20):
-    with connect() as call:
-        call("list_projects")
-        call("open_project", projectId=project_id)
-        return call("task_query", mode="list", query={"limit": limit})
+def design_asset_search(project_id, text=None, type=None, attributes=None, lifecycle=None, order=None,
+                        limit=20, cursor=None):
+    options = {"text": text, "type": type, "attributes": attributes, "lifecycle": lifecycle,
+               "order": order, "limit": limit, "cursor": cursor}
+    return READS.query("composition_search", project=project_id,
+                       **{key: value for key, value in options.items() if value is not None})
+
+
+def project_tasks(project_id, limit=20, cursor=None, status=None, operation=None,
+                  resource_id=None, composition_id=None):
+    options = {"limit": limit, "cursor": cursor, "status": status, "operation": operation,
+               "resourceId": resource_id, "compositionId": composition_id}
+    return READS.query("task_query", project=project_id, mode="list",
+                       query={k: v for k, v in options.items() if v is not None})
 
 
 def continue_task(project_id, task_id, wait=False):
@@ -171,25 +229,50 @@ def continue_task(project_id, task_id, wait=False):
 def list_handoffs(limit=20):
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Limit must be an integer from 1 to 100")
-    design = (controller.ROOT / "design-task-handoffs").glob("*.json")
-    colab = (controller.ROOT / "jobs").glob("h3-*/status.json")
-    candidates = [(path, "design") for path in design] + [(path, "colab") for path in colab]
-    recent = sorted(candidates, key=lambda item: item[0].stat().st_mtime, reverse=True)[:limit]
+    def candidates():
+        for provider, folder_name in (("design", "design-task-handoffs"), ("colab", "jobs")):
+            try:
+                entries = os.scandir(controller.ROOT / folder_name)
+            except FileNotFoundError:
+                continue
+            with entries:
+                for entry in entries:
+                    if provider == "design" and entry.name.endswith(".json"):
+                        path = entry.path
+                        stat = entry.stat
+                    elif provider == "colab" and entry.name.startswith("h3-"):
+                        path = os.path.join(entry.path, "status.json")
+                        stat = None
+                    else:
+                        continue
+                    try:
+                        stamp = (stat() if stat else os.stat(path)).st_mtime_ns
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    yield stamp, path, provider
+
+    recent = heapq.nlargest(limit, candidates())
     items = []
-    for path, provider in recent:
-        record = read_json(path)
-        if provider == "colab":
-            record = {"provider": provider, "task_id": path.parent.name, "status": record.get("phase"),
-                      "runtime_released": record.get("runtime_released")}
+    for _, filename, provider in recent:
+        path = Path(filename)
+        try:
+            record = read_json(path)
+            if not isinstance(record, dict):
+                raise ValueError("Expected a JSON object")
+            if provider == "colab":
+                record = {"provider": provider, "task_id": path.parent.name, "status": record["phase"],
+                          "runtime_released": record.get("runtime_released")}
+        except (OSError, ValueError, KeyError) as error:
+            record = {"provider": provider, "path": str(path), "error": str(error)}
+            if provider == "colab":
+                record["task_id"] = path.parent.name
         items.append(record)
     return {"items": items}
 
 
 def read_workflow(project_id, source_node_id):
-    with connect() as call:
-        call("open_project", projectId=project_id)
-        graph = call("get_comfyui_workflow", source_node_id=source_node_id)
-        preflight = call("preflight_comfyui_workflow", source_node_id=source_node_id)
+    graph = READS.query("get_comfyui_workflow", project=project_id, source_node_id=source_node_id)
+    preflight = READS.query("preflight_comfyui_workflow", project=project_id, source_node_id=source_node_id)
     return {"source_node_id": source_node_id, "workflow": graph, "model_dependencies": preflight}
 
 
@@ -212,7 +295,8 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
     if video.stat().st_size != receipt["size_bytes"]:
         raise ValueError("Local video changed after checksum verification")
     if receipt["size_bytes"] > 50 * 1024 * 1024:
-        raise ValueError("Design MCP's workspace-file delivery limit is 50 MiB. The original MP4 is available locally.")
+        raise ValueError(f"Design workspace-file delivery limit is 50 MiB. Original MP4: {video.resolve()}. "
+                         "Use a smaller proxy or individual segments for canvas delivery.")
     request_key = f"{project_id}/{composition_id}"
     if segment_id is not None:
         request_key += f"/{segment_id}"

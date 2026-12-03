@@ -14,7 +14,18 @@ import tempfile
 
 ENCODERS = {
     "libx264": ["-preset", "veryfast", "-crf", "15", "-threads", "6"],
-    "h264_nvenc": ["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "18", "-b:v", "0"],
+    "h264_nvenc": [
+        "-preset",
+        "p4",
+        "-tune",
+        "hq",
+        "-rc",
+        "vbr",
+        "-cq",
+        "18",
+        "-b:v",
+        "0",
+    ],
     "h264_qsv": ["-global_quality", "18"],
     "h264_amf": ["-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"],
     "h264_videotoolbox": ["-q:v", "65", "-allow_sw", "0"],
@@ -28,7 +39,9 @@ def ffmpeg():
     try:
         import imageio_ffmpeg
     except ImportError:
-        raise ValueError("Install FFmpeg or set FFMPEG_BINARY to its executable") from None
+        raise ValueError(
+            "Install FFmpeg or set FFMPEG_BINARY to its executable"
+        ) from None
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
@@ -40,7 +53,9 @@ def call(args, cwd=None):
 
 
 def transcode(args, cwd=None):
-    return call([ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args], cwd)
+    return call(
+        [ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args], cwd
+    )
 
 
 def metadata(source):
@@ -53,7 +68,16 @@ def metadata(source):
     if probe:
         return json.loads(
             call(
-                [probe, "-v", "error", "-of", "json", "-show_format", "-show_streams", str(source)]
+                [
+                    probe,
+                    "-v",
+                    "error",
+                    "-of",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(source),
+                ]
             )
         )
     try:
@@ -87,7 +111,12 @@ def metadata(source):
         return {
             "format": {
                 "format_name": container.format.name,
-                "duration": container.duration / av.time_base if container.duration else None,
+                "start_time": container.start_time / av.time_base
+                if container.start_time is not None
+                else None,
+                "duration": container.duration / av.time_base
+                if container.duration
+                else None,
             },
             "streams": streams,
         }
@@ -105,29 +134,118 @@ def codec_args(name):
     return ["-c:v", name, *ENCODERS[name], "-pix_fmt", "yuv420p"]
 
 
-def select_encoder(requested, attempts):
-    for name in encoder_order(requested):
-        if name == "libx264":
-            return name
+def decoded_index(source, cache, stage):
+    # Presentations with B frames, edit lists or VFR cannot be indexed by packet ordinal.
+    binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
+    stat = binary.stat()
+    key = json.dumps([1, digest(source), str(binary), stat.st_size, stat.st_mtime_ns])
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / ("frames-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
+    if target.is_file():
         try:
-            transcode(
-                [
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=s=320x180:r=24",
-                    "-frames:v",
-                    "3",
-                    *codec_args(name),
-                    "-f",
-                    "null",
-                    "-",
-                ]
+            record = json.loads(target.read_bytes())
+            return Fraction(record["time_base"]), record["pts"]
+        except (ValueError, KeyError, TypeError, ZeroDivisionError):
+            pass
+    transcode(
+        [
+            "-copyts",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "demux",
+            "-c:v",
+            "wrapped_avframe",
+            "-stats_enc_pre",
+            "pts.txt",
+            "-stats_enc_pre_fmt",
+            "{pts} {tb}",
+            "-f",
+            "null",
+            "-",
+        ],
+        stage,
+    )
+    stamps = []
+    scale = None
+    with (stage / "pts.txt").open(encoding="ascii") as stream:
+        for line in stream:
+            value, unit = line.split()
+            pts = int(value)
+            if (scale is not None and unit != scale) or (stamps and pts <= stamps[-1]):
+                raise ValueError("Presentation timestamps are not uniquely seekable")
+            stamps.append(pts)
+            scale = unit
+    if scale is None:
+        raise ValueError("No decoded video timestamps")
+    with tempfile.TemporaryDirectory(dir=cache) as work:
+        tmp = Path(work) / "index.json"
+        tmp.write_text(
+            json.dumps({"time_base": scale, "pts": stamps}, separators=(",", ":")),
+            "ascii",
+        )
+        tmp.replace(target)
+    return Fraction(scale), stamps
+
+
+def write_frames(source, pattern, select, width, count, before=()):
+    transcode(
+        [
+            *before,
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"{select},scale='min(iw,{width})':-1",
+            "-an",
+            "-fps_mode",
+            "vfr",
+            "-frames:v",
+            str(count),
+            "-threads",
+            "1",
+            str(pattern),
+        ]
+    )
+
+
+def seek_frames(source, stage, wanted, width, cache):
+    unit, pts = decoded_index(source, cache, stage)
+    if wanted[-1] >= len(pts):
+        return []
+    groups = []
+    for n in wanted:
+        if not groups or (pts[n] - pts[groups[-1][-1]]) * unit > 2:
+            groups.append([])
+        groups[-1].append(n)
+    files = []
+    for i, group in enumerate(groups):
+        start = float(pts[group[0]] * unit) - 1
+        before = ["-copyts"]
+        if start > 0:
+            before.extend(
+                ["-seek_timestamp", "1", "-noaccurate_seek", "-ss", f"{start:.6f}"]
             )
-        except RuntimeError as error:
-            attempts.append({"encoder": name, "probe_error": str(error)})
-            continue
-        return name
+        expr = "+".join(f"eq(pts,{pts[n]})" for n in group)
+        write_frames(
+            source,
+            stage / f"seek-{i}-%08d.png",
+            f"settb={unit},select='{expr}'",
+            width,
+            len(group),
+            before,
+        )
+        batch = sorted(stage.glob(f"seek-{i}-*.png"))
+        if len(batch) != len(group):
+            raise ValueError("Container seek did not yield every timestamp")
+        files.extend(batch)
+    return files
 
 
 def frames(args):
@@ -139,33 +257,112 @@ def frames(args):
     targets = [parent / f"frame-{n:08}.png" for n in wanted]
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
-    expression = "+".join(f"eq(n,{n})" for n in wanted)
-    filters = f"select='{expression}',scale='min(iw,{args.width})':-1"
-    with tempfile.TemporaryDirectory(dir=parent) as stage:
+    route = "sequential"
+    with tempfile.TemporaryDirectory(dir=parent) as work:
+        stage = Path(work)
+        files = None
+        if getattr(args, "index", None):
+            try:
+                files = seek_frames(
+                    args.source.resolve(strict=True),
+                    stage,
+                    wanted,
+                    args.width,
+                    args.index,
+                )
+                route = "decoded-index"
+            except (RuntimeError, ValueError):
+                # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
+                pass
+        if files is None:
+            expr = "+".join(f"eq(n,{n})" for n in wanted)
+            write_frames(
+                args.source,
+                stage / "%08d.png",
+                f"select='{expr}'",
+                args.width,
+                len(wanted),
+            )
+            files = sorted(stage.glob("[0-9]*.png"))
+        if len(files) != len(wanted):
+            raise ValueError(
+                "At least one requested frame is past the end of the video"
+            )
+        for source, target in zip(files, targets):
+            source.replace(target)
+    return {
+        "frame_indices": wanted,
+        "files": [str(path) for path in targets],
+        "route": route,
+    }
+
+
+def overview(args):
+    if not 1 <= args.count <= 64 or not 1 <= args.width <= 1920:
+        raise ValueError("Choose 1 to 64 samples and a thumbnail width from 1 to 1920")
+    info = metadata(args.source)
+    video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+    if not video:
+        raise ValueError("No video stream")
+    duration = float(video.get("duration") or info["format"].get("duration") or 0)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Unknown picture duration")
+    # Seek relative to the input start. Medial sample points avoid probing the end boundary.
+    offset = float(video.get("start_time") or 0) - float(
+        info["format"].get("start_time") or 0
+    )
+    if args.directory.exists():
+        raise ValueError("Choose a new directory for the timeline overview")
+    args.directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.directory.parent) as work:
+        output = Path(work) / "images"
+        output.mkdir()
+        samples = []
+        for i in range(args.count):
+            seconds = duration * (i + 0.5) / args.count
+            name = f"sample-{len(samples) + 1:02d}.jpg"
+            # Pick the displayed frame near this time even for still/low-frame-rate footage.
+            transcode(
+                [
+                    "-ss",
+                    str(max(0, offset + seconds)),
+                    "-i",
+                    str(args.source),
+                    "-map",
+                    "0:v:0",
+                    "-an",
+                    "-vf",
+                    f"scale='min(iw,{args.width})':-1",
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                    str(output / name),
+                ]
+            )
+            if not (output / name).is_file():
+                continue
+            samples.append({"requested_seconds": round(seconds, 6), "file": name})
+        if not samples:
+            raise ValueError("No preview frames at the requested sample times")
+        columns = min(4, len(samples))
+        rows = math.ceil(len(samples) / columns)
         transcode(
             [
                 "-i",
-                str(args.source),
-                "-map",
-                "0:v:0",
+                str(output / "sample-%02d.jpg"),
                 "-vf",
-                filters,
-                "-an",
-                "-fps_mode",
-                "vfr",
+                f"tile={columns}x{rows}",
                 "-frames:v",
-                str(len(wanted)),
+                "1",
                 "-threads",
                 "1",
-                str(Path(stage) / "%08d.png"),
+                str(output / "overview.jpg"),
             ]
         )
-        files = sorted(Path(stage).glob("*.png"))
-        if len(files) != len(wanted):
-            raise ValueError("At least one requested frame is past the end of the video")
-        for source, target in zip(files, targets):
-            source.replace(target)
-    return {"frame_indices": wanted, "files": [str(path) for path in targets]}
+        (output / "timeline.json").write_text(json.dumps(samples, indent=2), "utf-8")
+        output.rename(args.directory)
+    return {"directory": str(args.directory), "samples": samples}
 
 
 def digest(path):
@@ -196,9 +393,7 @@ def overlays(sheet, rate):
         first = math.floor(start * fps)
         count = math.ceil(end * fps) - first + 2
         inputs += ["-threads", "1", "-framerate", str(fps), "-i", str(image)]
-        layer = (
-            f"[{idx}:v]format=rgba,loop=loop={count}:size=1:start=0,setpts=(N+{first})/(({fps})*TB)"
-        )
+        layer = f"[{idx}:v]format=rgba,loop=loop={count}:size=1:start=0,setpts=(N+{first})/(({fps})*TB)"
         if fade_in:
             layer += f",fade=t=in:st={start}:d={fade_in}:alpha=1"
         if fade_out:
@@ -217,7 +412,8 @@ def output_path(path, sources):
     if target.suffix.lower() != ".mp4":
         raise ValueError("Choose a .mp4 output")
     if any(
-        target == src.resolve() or (target.exists() and target.samefile(src)) for src in sources
+        target == src.resolve() or (target.exists() and target.samefile(src))
+        for src in sources
     ):
         raise ValueError("Output must be separate from input files")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -227,12 +423,18 @@ def output_path(path, sources):
 def segment(args):
     if not math.isfinite(args.start) or args.start < 0:
         raise ValueError("--start must be finite and nonnegative")
-    if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+    if args.duration is not None and (
+        not math.isfinite(args.duration) or args.duration <= 0
+    ):
         raise ValueError("--duration must be finite and positive")
     source = args.source.resolve(strict=True)
     if args.cues and not args.fps:
-        raise ValueError("Provide the picture frame rate with --fps when using PNG cues")
-    ins, steps, label, assets = overlays(args.cues, args.fps) if args.cues else ([], [], "base", [])
+        raise ValueError(
+            "Provide the picture frame rate with --fps when using PNG cues"
+        )
+    ins, steps, label, assets = (
+        overlays(args.cues, args.fps) if args.cues else ([], [], "base", [])
+    )
     deps = [source, *assets]
     if args.cues:
         deps.append(args.cues.resolve(strict=True))
@@ -257,7 +459,9 @@ def segment(args):
             stat.st_mtime_ns,
         ]
         for candidate in encoder_order(args.encoder):
-            key = hashlib.sha256(json.dumps([*payload, codec_args(candidate)]).encode()).hexdigest()
+            key = hashlib.sha256(
+                json.dumps([*payload, codec_args(candidate)]).encode()
+            ).hexdigest()
             cache_paths[candidate] = args.cache / (key + ".mp4")
         if any(path.resolve() == target for path in cache_paths.values()):
             raise ValueError("Output must be outside the cache entry")
@@ -268,11 +472,19 @@ def segment(args):
             if cached.is_file() and cached.stat().st_size:
                 shutil.copyfile(cached, result)
                 result.replace(target)
-                return {"output": str(target), "encoder": encoder, "cache": "hit", "attempts": []}
-        encoder = select_encoder(args.encoder, attempts)
+                return {
+                    "output": str(target),
+                    "encoder": encoder,
+                    "cache": "hit",
+                    "attempts": [],
+                }
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
-        vf = "[0:v:0]setpts=PTS-STARTPTS" + (",ass=subtitle.ass" if args.ass else "") + "[base]"
+        vf = (
+            "[0:v:0]setpts=PTS-STARTPTS"
+            + (",ass=subtitle.ass" if args.ass else "")
+            + "[base]"
+        )
         before = ["-abort_on", "empty_output", "-ss", str(args.start)]
         if args.duration is not None:
             before.extend(["-t", str(args.duration)])
@@ -294,18 +506,24 @@ def segment(args):
         )
         if args.duration is not None:
             before.extend(["-t", str(args.duration)])
-        try:
-            transcode(
-                [*before, *codec_args(encoder), "-movflags", "+faststart", str(result)], stage
-            )
-        except RuntimeError as error:
-            if encoder == "libx264":
-                raise
-            attempts.append({"encoder": encoder, "render_error": str(error)})
-            encoder = "libx264"
-            transcode(
-                [*before, *codec_args(encoder), "-movflags", "+faststart", str(result)], stage
-            )
+        # Opening the actual encoder on the actual picture is also its capability probe.
+        for encoder in encoder_order(args.encoder):
+            try:
+                transcode(
+                    [
+                        *before,
+                        *codec_args(encoder),
+                        "-movflags",
+                        "+faststart",
+                        str(result),
+                    ],
+                    stage,
+                )
+                break
+            except RuntimeError as error:
+                if encoder == "libx264":
+                    raise
+                attempts.append({"encoder": encoder, "render_error": str(error)})
         cached = cache_paths.get(encoder)
         if cached:
             with tempfile.TemporaryDirectory(dir=args.cache) as staging_cache:
@@ -321,11 +539,56 @@ def segment(args):
     }
 
 
+def proxy(args):
+    """Create an optional small SDR working copy with the source's audio tracks."""
+    source = args.source.resolve(strict=True)
+    target = output_path(args.output, [source])
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        preview = Path(work) / "preview.mp4"
+        transcode(
+            [
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-vf",
+                "scale=w='max(2,trunc(min(iw,960)/2)*2)':h=-2",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "27",
+                "-maxrate",
+                "1800k",
+                "-bufsize",
+                "3600k",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+                str(preview),
+            ]
+        )
+        preview.replace(target)
+    return {"output": str(target), "purpose": "SDR viewing proxy"}
+
+
 def remux(args):
     sources = [args.source.resolve(strict=True), args.audio.resolve(strict=True)]
     target = output_path(args.output, sources)
     videos = [
-        stream for stream in metadata(sources[0])["streams"] if stream["codec_type"] == "video"
+        stream
+        for stream in metadata(sources[0])["streams"]
+        if stream["codec_type"] == "video"
     ]
     if not videos or any(not stream.get("duration") for stream in videos):
         raise ValueError("Could not determine the picture duration for this remux")
@@ -376,7 +639,21 @@ def main():
     inspect.add_argument("directory", type=Path)
     inspect.add_argument("frame", nargs="+", type=int)
     inspect.add_argument("--width", type=int, default=640)
-    render = subs.add_parser("segment", help="render a silent H.264 SDR picture segment")
+    inspect.add_argument(
+        "--index",
+        type=Path,
+        help="reuse decoded presentation timestamps for long sources",
+    )
+    thumbnails = subs.add_parser(
+        "overview", help="sample a bounded number of times for a timeline preview"
+    )
+    thumbnails.add_argument("source", type=Path)
+    thumbnails.add_argument("directory", type=Path)
+    thumbnails.add_argument("--count", type=int, default=12)
+    thumbnails.add_argument("--width", type=int, default=320)
+    render = subs.add_parser(
+        "segment", help="render a silent H.264 SDR picture segment"
+    )
     render.add_argument("source", type=Path)
     render.add_argument("output", type=Path)
     render.add_argument("--start", type=float, default=0)
@@ -385,9 +662,16 @@ def main():
     render.add_argument("--cues", type=Path)
     render.add_argument("--fps", help="overlay frame rate, such as 24000/1001")
     render.add_argument(
-        "--cache", type=Path, help="per-project cache directory for clean picture segments"
+        "--cache",
+        type=Path,
+        help="per-project cache directory for clean picture segments",
     )
     render.add_argument("--encoder", choices=["auto", *ENCODERS], default="auto")
+    proxy_parser = subs.add_parser(
+        "proxy", help="create a small H.264 SDR viewing copy"
+    )
+    proxy_parser.add_argument("source", type=Path)
+    proxy_parser.add_argument("output", type=Path)
     mux = subs.add_parser("remux-audio")
     mux.add_argument("source", type=Path)
     mux.add_argument("audio", type=Path)
@@ -397,7 +681,13 @@ def main():
         if args.action == "metadata":
             report = metadata(args.source)
         else:
-            report = {"frames": frames, "segment": segment, "remux-audio": remux}[args.action](args)
+            report = {
+                "frames": frames,
+                "overview": overview,
+                "proxy": proxy,
+                "segment": segment,
+                "remux-audio": remux,
+            }[args.action](args)
         print(json.dumps(report, ensure_ascii=False, indent=2))
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.exit(1, f"{error}\n")

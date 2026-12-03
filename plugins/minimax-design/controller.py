@@ -62,6 +62,40 @@ COLAB_SESSION_ROW = re.compile(r"\[([^\]]+)\] .+ \| Hardware: [^|]+ \| Shape: [^
 COLAB_PRUNED_SESSIONS = re.compile(r"\[colab\] Pruned \d+ stale local session\(s\)\.")
 
 
+if os.name == "nt":
+    import _winapi
+    from ctypes import wintypes
+
+    class _RenameInfo(ctypes.Structure):
+        _fields_ = [("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
+                    ("length", wintypes.DWORD), ("name", wintypes.WCHAR * 1)]
+
+    _set_file_info = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    _set_file_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _set_file_info.restype = wintypes.BOOL
+
+
+def _publish_json(temp, path):
+    if os.name == "nt":
+        # FileRenameInfoEx atomically exchanges the directory entry, retaining any open snapshot.
+        encoded = os.path.abspath(path).encode("utf-16-le")
+        buf = ctypes.create_string_buffer(ctypes.sizeof(_RenameInfo) + len(encoded))
+        info = _RenameInfo.from_buffer(buf)
+        info.flags = 3  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        info.length = len(encoded)
+        ctypes.memmove(ctypes.addressof(info) + _RenameInfo.name.offset, encoded, len(encoded))
+        handle = _winapi.CreateFile(str(temp), 0x10000, 7, 0, _winapi.OPEN_EXISTING, 0x80, 0)
+        try:
+            if _set_file_info(handle, 22, buf, len(buf)):
+                return
+            code = ctypes.get_last_error()
+            if code not in (1, 50, 87):  # Unsupported information class/filesystem.
+                raise ctypes.WinError(code)
+        finally:
+            _winapi.CloseHandle(handle)
+    temp.replace(path)
+
+
 def save(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".new-", mode="w",
@@ -76,14 +110,19 @@ def save(path, data):
             temp.unlink(missing_ok=True)
             raise
     try:
-        for delay in (0, 0.02, 0.1, 0.25, 0.5):
-            time.sleep(delay)
+        deadline = time.monotonic() + 0.87
+        delay = 0.001
+        while True:
             try:
-                temp.replace(path)
+                _publish_json(temp, path)
                 break
-            except PermissionError:
-                if delay == 0.5:
+            except PermissionError as error:
+                remaining = deadline - time.monotonic()
+                if getattr(error, "winerror", None) not in (5, 32, 33) or remaining <= 0:
                     raise
+                # External readers can hold a short non-shareable handle at high frequency.
+                time.sleep(min(delay, remaining))
+                delay = min(0.008, delay * 2)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -162,7 +201,13 @@ def directory(job_id):
 
 def status(job_id):
     job = directory(job_id)
-    value = read_json(job / "status.json")
+    status_file = job / "status.json"
+    try:
+        value = read_json(status_file)
+    except (ValueError, OSError) as error:
+        raise ValueError(f"Cannot read status for {job_id} at {status_file}: {error}") from error
+    if not isinstance(value, dict) or not isinstance(value.get("phase"), str):
+        raise ValueError(f"Invalid status for {job_id} at {status_file}: missing phase")
     if value.get("segments"):
         progress = job / "segment-outputs.json"
         value["segment_outputs"] = read_json(progress) if progress.exists() else []
@@ -379,6 +424,19 @@ def check_cli_update(name="", cli_transport="auto"):
               "cli_transport": cli_transport, "exit_code": reply["exit_code"], "checked_at": time.time()}
     save(ROOT / "cli-update.json", result)
     return result
+
+
+def check_cli_update_on_startup():
+    """A user-requested check remains live; reuse a recent successful background check."""
+    receipt = ROOT / "cli-update.json"
+    try:
+        cached = read_json(receipt)
+        if (isinstance(cached, dict) and cached.get("exit_code") == 0 and cached.get("latest")
+                and 0 <= time.time() - float(cached["checked_at"]) < 24 * 60 * 60):
+            return
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    check_cli_update()
 
 
 def doctor(name="", live=False, cli_transport="auto"):
@@ -732,17 +790,24 @@ def named_session_idle(reply, session):
     return named_session_state(reply, session) == "IDLE"
 
 
-def detached_log_request(remote_root, offset):
+def detached_log_request(remote_root, offset, wait_seconds=0):
     """Read new, complete log lines within the CLI reply budget."""
     return f"""
 from pathlib import Path
+import time
 root = Path({remote_root!r})
 offset = {offset}
 exit_path = root / 'remote.exit'
+log = root / 'remote.log'
+until = time.monotonic() + {wait_seconds!r}
+while not exit_path.is_file() and (log.stat().st_size if log.is_file() else 0) == offset:
+    remaining = until - time.monotonic()
+    if remaining <= 0:
+        break
+    time.sleep(min(1, remaining))
 exit_code = exit_path.read_text().strip() if exit_path.is_file() else ''
 lines = []
 more = False
-log = root / 'remote.log'
 if log.is_file():
     with log.open('rb') as stream:
         if stream.seek(0, 2) < offset:
@@ -1046,6 +1111,12 @@ def cleanup(job, transport, plan, lease):
 
 
 def run_worker(job, plan):
+    with (job / "run.log").open("a", encoding="utf-8") as run_log:
+        return _run_worker(job, plan, run_log)
+
+
+def _run_worker(job, plan, run_log):
+    log_lock = threading.Lock()
     runner = HERE / "runtime_remote.py"
     if sha256(runner) != plan["runner_sha256"]:
         raise RuntimeError("The remote runner changed after planning; create a new plan")
@@ -1093,8 +1164,9 @@ def run_worker(job, plan):
             nonlocal awaiting_generation_reconnect
             clean_line = line.replace("\x00", "")
             if clean_line:
-                with (job / "run.log").open("a", encoding="utf-8") as log:
-                    log.write(clean_line)
+                with log_lock:
+                    run_log.write(clean_line)
+                    run_log.flush()
                 marker_start = clean_line.find(MARK)
                 if marker_start >= 0:
                     try:
@@ -1426,8 +1498,10 @@ def run_worker(job, plan):
                 check_cancel()
                 if time.time() >= deadline:
                     return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
-                reply = call(["exec", "-s", session, "--timeout", "20"], 30,
-                             stdin=detached_log_request(remote_root, offset))
+                # Observe quiet runs in one remote invocation. New output or exit wakes it early.
+                wait = max(0, min(24, int(deadline - time.time()) - 10))
+                reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
+                             stdin=detached_log_request(remote_root, offset, wait))
                 if reply["exit_code"] != 0:
                     poll_failures += 1
                     log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,

@@ -49,7 +49,8 @@ class FastMediaTests(unittest.TestCase):
 
     def ff(self, *args):
         return subprocess.check_output(
-            [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, args)], timeout=20
+            [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, args)],
+            timeout=20,
         )
 
     def cli(self, *args, ok=True):
@@ -69,7 +70,9 @@ class FastMediaTests(unittest.TestCase):
     def test_preview_orders_original_indices_and_rejects_partial_result(self):
         directory = self.base / "preview"
         self.assertEqual(
-            self.cli("frames", self.video, directory, 13, 3, 13, "--width", 160)["frame_indices"],
+            self.cli("frames", self.video, directory, 13, 3, 13, "--width", 160)[
+                "frame_indices"
+            ],
             [3, 13],
         )
         for frame in (3, 13):
@@ -93,6 +96,88 @@ class FastMediaTests(unittest.TestCase):
         bad = self.base / "out of range"
         self.cli("frames", self.video, bad, 5, 300, ok=False)
         self.assertEqual(list(bad.glob("*.png")), [])
+
+    def test_decoded_index_matches_presentation_order_on_vfr_b_frames(self):
+        video = self.base / "vfr nonzero start.mp4"
+        self.ff(
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=24:d=5",
+            "-vf",
+            "setpts=PTS+50+gte(N\\,21)*9",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-g",
+            "18",
+            "-bf",
+            "3",
+            "-threads",
+            "1",
+            video,
+        )
+        frames = [1, 21, 80, 119]
+        cache = self.base / "PTS"
+        reference = self.cli(
+            "frames", video, self.base / "reference", *frames, "--width", 127
+        )
+        for i in range(2):
+            indexed = self.cli(
+                "frames",
+                video,
+                self.base / f"indexed-{i}",
+                *frames,
+                "--width",
+                127,
+                "--index",
+                cache,
+            )
+            self.assertEqual(indexed["route"], "decoded-index")
+            for old, new in zip(reference["files"], indexed["files"]):
+                self.assertEqual(Path(old).read_bytes(), Path(new).read_bytes())
+        out = self.base / "past end"
+        self.cli("frames", video, out, 0, 999, "--index", cache, ok=False)
+        self.assertFalse(list(out.glob("*.png")))
+
+    @unittest.skipUnless(HAS_PROBE, "ffprobe or PyAV needed for timeline sampling")
+    def test_overview_and_proxy_are_separate_working_files(self):
+        source = self.base / "with sound.mp4"
+        self.ff(
+            "-i",
+            self.video,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            source,
+        )
+        result = self.cli(
+            "overview", source, self.base / "overview", "--count", 3, "--width", 80
+        )
+        folder = Path(result["directory"])
+        self.assertEqual(len(result["samples"]), 3)
+        self.assertEqual(
+            result["samples"], json.loads((folder / "timeline.json").read_text())
+        )
+        self.assertTrue((folder / "overview.jpg").stat().st_size > 0)
+        for sample in result["samples"]:
+            self.assertTrue((folder / sample["file"]).stat().st_size > 0)
+        proxy = self.base / "preview.mp4"
+        self.cli("proxy", source, proxy)
+        streams = self.cli("metadata", proxy)["streams"]
+        self.assertEqual([s["codec_type"] for s in streams], ["video", "audio"])
+        self.assertAlmostEqual(float(streams[0]["duration"]), 2, delta=0.05)
+        self.cli("proxy", source, source, ok=False)
 
     def test_clean_segment_reuse_and_edit_invalidation(self):
         target = self.base / "cut.mp4"
@@ -120,7 +205,16 @@ class FastMediaTests(unittest.TestCase):
         self.assertEqual(render("0.5")["cache"], "stored")
         self.assertNotEqual(target.read_bytes(), first)
         previous = target.read_bytes()
-        self.cli("segment", self.video, target, "--encoder", "libx264", "--start", "9", ok=False)
+        self.cli(
+            "segment",
+            self.video,
+            target,
+            "--encoder",
+            "libx264",
+            "--start",
+            "9",
+            ok=False,
+        )
         self.assertEqual(target.read_bytes(), previous)
         self.cli("segment", self.video, self.video, ok=False)
 
@@ -173,15 +267,36 @@ class FastMediaTests(unittest.TestCase):
             return sum(value > 235 for value in frame)
 
         self.assertGreater(
-            render_at("0:00:00.00", "0:00:00.40"), render_at("0:00:00.50", "0:00:00.90") + 300
+            render_at("0:00:00.00", "0:00:00.40"),
+            render_at("0:00:00.50", "0:00:00.90") + 300,
         )
 
     def test_png_applies_only_during_cue_and_pixels_match_looping_reference(self):
         image = self.base / "coloured overlay.png"
-        self.ff("-f", "lavfi", "-i", "color=red:s=20x20", "-frames:v", "1", "-threads", "1", image)
+        self.ff(
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=20x20",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            image,
+        )
         cues = self.base / "cues.json"
         cues.write_text(
-            json.dumps([dict(path=image.name, start=0.25, end=0.75, fade_in=0.08, fade_out=0.1)]),
+            json.dumps(
+                [
+                    dict(
+                        path=image.name,
+                        start=0.25,
+                        end=0.75,
+                        fade_in=0.08,
+                        fade_out=0.1,
+                    )
+                ]
+            ),
             encoding="utf8",
         )
         output = self.base / "composite.mp4"
@@ -237,7 +352,9 @@ class FastMediaTests(unittest.TestCase):
         self.assertEqual(pixels(output), pixels(reference))
 
     @unittest.skipUnless(HAS_PROBE, "ffprobe or PyAV needed to inspect source timing")
-    def test_audio_remux_preserves_packets_and_picture_end_for_short_and_long_audio(self):
+    def test_audio_remux_preserves_packets_and_picture_end_for_short_and_long_audio(
+        self,
+    ):
         def packets(path):
             return self.ff("-i", path, "-map", "0:v", "-c:v", "copy", "-f", "hash", "-")
 
@@ -251,7 +368,11 @@ class FastMediaTests(unittest.TestCase):
                 self.assertEqual(packets(result), before)
                 streams = self.cli("metadata", result)["streams"]
                 self.assertAlmostEqual(
-                    float(next(s for s in streams if s["codec_type"] == "audio")["duration"]),
+                    float(
+                        next(s for s in streams if s["codec_type"] == "audio")[
+                            "duration"
+                        ]
+                    ),
                     2,
                     delta=0.04,
                 )

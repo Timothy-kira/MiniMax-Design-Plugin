@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import controller
+import local_assets
 import design_bridge
 from runtime_remote import SEGMENT_ID
 
@@ -93,15 +94,32 @@ expose("ensure_design", design_bridge.ensure_design, "Start the installed local 
 expose("list_task_handoffs", design_bridge.list_handoffs,
        "Find recent Design handoffs and Colab jobs from any MCP client using the same local state directory.",
        {"limit": INT})
+expose("design_asset_search", design_bridge.design_asset_search,
+       "Search compositions and their member names in one Design project. Keep filters unchanged when following nextCursor.",
+       {"project_id": STR, "text": STR, "type": STR, "attributes": mapping(STR),
+        "lifecycle": {"type": "array", "items": {"enum": ["active", "archived", "deleted"]}},
+        "order": {"type": "object", "properties": {"by": {"enum": ["createdAt", "updatedAt", "position"]},
+                  "direction": {"enum": ["asc", "desc"]}}, "required": ["by", "direction"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR}, ["project_id"])
+expose("find_local_assets", local_assets.search,
+       "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
+       "Use refresh after filesystem changes, and follow nextCursor with the same root and prefix.",
+       {"root": STR, "prefix": STR, "refresh": BOOL, "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "cursor": STR}, ["root"])
 expose("find_design_tasks", design_bridge.project_tasks,
-       "Read existing tasks in a Design project, including tasks whose original client disconnected before registering a handoff.",
-       {"project_id": STR, "limit": INT}, ["project_id"])
+       "Read tasks in one Design project; pass nextCursor unchanged with the same filters.",
+       {"project_id": STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR,
+        "status": {"type": "array", "items": {"enum": ["accepted", "running", "waiting_user", "unknown",
+                                                     "completed", "failed", "cancelled"]}},
+        "operation": {"type": "array", "items": {"enum": ["generate_image", "generate_video",
+                                                          "generate_speech", "generate_music"]}},
+        "resource_id": STR, "composition_id": STR}, ["project_id"])
 expose("continue_design_task", design_bridge.continue_task,
        "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
        {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
 expose("read_design_workflow", design_bridge.read_workflow, "Read a real Design ComfyUI node's draft and model preflight.",
        {"project_id": STR, "source_node_id": STR}, ["project_id", "source_node_id"])
-expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 into Design. Supply segment_id when importing a specific batch segment.",
+expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",
        {"job_id": STR, "project_id": STR, "composition_id": STR, "name": STR, "segment_id": STR},
        ["job_id", "project_id", "composition_id", "name"])
 
@@ -114,7 +132,7 @@ def dispatch(packet):
         versions = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
         return {"protocolVersion": requested if requested in versions else "2025-11-25",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "minimax-design-compute", "version": "0.1.28"}}
+                "serverInfo": {"name": "minimax-design-compute", "version": design_bridge.PLUGIN_VERSION}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -142,21 +160,22 @@ def is_local_read(packet):
     if not isinstance(params, dict):
         return False
     name = params.get("name")
-    return (name in {"video_status", "list_cards", "list_loras", "list_task_handoffs"}
+    return (name in {"video_status", "list_cards", "list_loras", "list_task_handoffs", "find_local_assets"}
             or name == "configure_runtime" and not params.get("arguments"))
 
 
 def is_design_read(packet):
-    """These calls use isolated Design sessions and do not edit canvases or job receipts."""
+    """Design reads can proceed while an unrelated cloud operation is pending."""
     params = packet.get("params")
     return (packet.get("method") == "tools/call" and isinstance(params, dict)
-            and params.get("name") in ("design_projects", "ensure_design", "find_design_tasks", "read_design_workflow"))
+            and params.get("name") in ("design_projects", "ensure_design", "design_asset_search",
+                                       "find_design_tasks", "read_design_workflow"))
 
 
 def main():
     def check_update():
         try:
-            controller.check_cli_update()
+            controller.check_cli_update_on_startup()
         except Exception as error:
             controller.save(controller.ROOT / "cli-update.json", {"error": str(error)})
 
@@ -177,7 +196,8 @@ def main():
             sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=True).encode() + b"\n")
             sys.stdout.buffer.flush()
 
-    with ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as design_reads:
+    with (ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as design_reads,
+          ThreadPoolExecutor(max_workers=2) as local_reads):
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -189,8 +209,10 @@ def main():
                 continue
             if "id" not in packet:
                 continue
-            if is_local_read(packet):
+            if packet.get("method") != "tools/call":
                 respond(packet)
+            elif is_local_read(packet):
+                local_reads.submit(respond, packet)
             elif is_design_read(packet):
                 design_reads.submit(respond, packet)
             else:

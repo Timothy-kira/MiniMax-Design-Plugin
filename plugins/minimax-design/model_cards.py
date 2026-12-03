@@ -2,8 +2,10 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
+import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 
@@ -24,8 +26,33 @@ MEDIA_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm",
 IMAGE_TYPES = {".png", ".jpeg", ".jpg", ".webp"}
 
 
+if os.name == "nt":
+    import _winapi
+    import msvcrt
+
+    def _open_reader(path, flags):
+        # Windows CRT readers otherwise prevent atomic replacement of a live status file.
+        share_read_write_delete = 0x1 | 0x2 | 0x4
+        handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share_read_write_delete,
+                                    0, _winapi.OPEN_EXISTING, 0x80, 0)
+        try:
+            return msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+else:
+    _open_reader = None
+
+
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    for attempt in range(4):
+        try:
+            with open(path, encoding="utf-8-sig", opener=_open_reader) as stream:
+                return json.load(stream)
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33) or attempt == 3:
+                raise
+            time.sleep(0.005 * 2 ** attempt)
 
 
 def sha256(path):

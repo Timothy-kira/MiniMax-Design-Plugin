@@ -6,6 +6,8 @@ description: Resolve character aliases and original character sheets for storybo
 # 查找画布角色与素材
 
 1. 用户使用了尚未确认英文名的角色代称时，先用 `ensure_design` 核对连接。在 Design 工具会话中用 `list_projects` 取得项目 ID，`open_project` 打开对应项目。同一会话中继续查询该项目即可，切换项目或新建会话时重新确认。用 `composition_search(text=用户原话)` 匹配角色标注中的「外号」「别名」和名称。完整代称无结果时，再用有辨识度的共同词干搜索。
+通过插件计算服务检索时，调用 `design_asset_search(project_id=…, text=…)`，翻页沿用查询条件并传回 `nextCursor`。查找本地参考图、工作目录或任务输出可用 `find_local_assets(root=指定目录, prefix=文件名前缀)`。首次按目录建立文件清单，新增、重命名或删除素材后以 `refresh=true` 重新扫描。命中的本地路径只说明文件存在，角色归属仍核对画布记录。
+
 2. 搜索命中的属性足够确认英文名时直接采用。需要多个角色或场景的成员时，用 `composition_get(compositionIds=[…])` 每批至多读 20 个，按 ID 核对结果。对 `membersOmitted` 的条目缩小批次或单独分页；逐项保留错误，按需处理。成员快照可提供当前资源与版本，仅在需要额外版本详情时用 `resource_get(versionIds=[…])` 分批读取。多个同名结果用项目、来源和角色关系核对。画布仍无法消歧时，只询问尚未确定的对应关系。
 3. 分镜、提示词和素材职责统一使用已核实的英文名。按实际引用顺序给素材连续编号，每张图注明负责哪个角色或场景、参考哪些特征。沿用用户已明确指定的角色或素材版本。
 
