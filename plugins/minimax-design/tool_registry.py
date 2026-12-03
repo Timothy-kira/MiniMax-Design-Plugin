@@ -66,7 +66,10 @@ expose("plan_video", controller.plan_video, "Freeze a local plan with assets, Lo
                                               "prompt": STR, "seconds": NUM, "seed": INT},
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
         "gpus": {"type": "array", "items": {"type": "string", "enum": list(controller.GPU_MEMORY)}},
-        "variant": STR, "loras": mapping(NUM), "references": mapping(STR), "bindings": DICT, "steps": INT,
+        "variant": STR, "loras": mapping(NUM), "references": mapping(STR),
+        "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
+                                      "required": ["project_id", "version_id"], "additionalProperties": False}),
+        "bindings": DICT, "steps": INT,
         "preflight_only": BOOL, "hold_for_generation": BOOL, "queue_hook": QUEUE_HOOK,
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
 expose("start_video", controller.start_video, "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",

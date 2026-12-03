@@ -311,6 +311,18 @@ def read_workflow(project_id, source_node_id):
     return {"source_node_id": source_node_id, "workflow": graph, "model_dependencies": preflight}
 
 
+def version_file(project_id, version_id):
+    if not isinstance(version_id, str) or not version_id.strip():
+        raise ValueError("Provide the exact Design version ID")
+    output = READS.query("get_output", project=project_id, versionId=version_id)
+    if not isinstance(output, dict) or output.get("versionId") != version_id:
+        raise ValueError("Design did not return the requested version")
+    path = output.get("path")
+    if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+        raise ValueError("The requested Design version has no readable local file")
+    return path
+
+
 def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
     if not 1 <= len(name.strip()) <= 200:
         raise ValueError("Design resource name must be 1–200 characters")
