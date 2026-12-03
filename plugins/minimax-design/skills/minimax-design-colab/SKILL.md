@@ -11,6 +11,8 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 用 `preflight_only: true` 核对实际 GPU、内存与磁盘空间。生成任务在同一台 VM 上完成这些检查后再加载模型。模型精度、剪枝和编码器量化从卡里读取。
 
+已存进 Design 画布的参考素材可在 `plan_video` 的 `design_references` 中按槽位指定项目与确切版本，例如 `{"image_1":{"project_id":"p_…","version_id":"ver_…"}}`。插件直接读取 Design 保管的本机文件并冻结其 SHA-256。其他槽位仍可用 `references` 填本地原路径，每个槽位只填一种来源。沿用已采用的画布版本，省去另行导出一份参考文件。
+
 同一个作品因单次时长限制拆成多段，且模型卡、LoRA、参考素材和画幅相同时，用一个 `plan_video` 的 `segments` 提交。按播放顺序填写各段的 `id`、`prompt`、`seconds` 和可选 `seed`。所有段共享一台 Colab VM 和一个 ComfyUI 进程，模型缓存可跨段复用。每段生成后立即下载并校验，在 `segment_outputs` 查看路径。全批交付完成后释放 VM，已校验的分段继续可用。失败时进入审核流程。
 
 原生 H3 默认每个片段生成三个候选，同一作业复用一台 VM。需要减少候选时，在 `plan_video` 设置 `takes: 1` 或 `takes: 2`。候选使用不同 seed。连续分段按候选分别生成完整顺序，上一段的尾帧仅用于同一候选的下一段。状态里的 `segments` 以 `id` 对应下载结果，并用 `segment_id` 和 `take` 标明原分段和候选编号。

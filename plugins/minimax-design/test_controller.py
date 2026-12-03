@@ -802,6 +802,38 @@ class ControllerTests(unittest.TestCase):
         for path, checksum in saved:
             self.assertEqual(sha256(path), checksum)
 
+    def test_plan_uses_pinned_design_file_with_existing_local_references(self):
+        design_file = self.root / "design-project" / "store" / "ver_reference.png"
+        design_file.parent.mkdir(parents=True)
+        design_file.write_bytes(b"stored canvas version")
+        local = self.root / "other-reference.png"
+        local.write_bytes(b"user reference")
+        refs = {"image_1": {"project_id": "project", "version_id": "ver_reference"}}
+        self.profile["verified_email"] = "fixture@example.com"
+        args = {"card": "h3-r2v", "prompt": "Open the door", "takes": 1,
+                "gpus": ["A100"], "references": {"image_2": str(local)}, "design_references": refs}
+        with (patch.object(controller, "backend", return_value=(self.accounts, ColabFixture(), self.pool)),
+              patch.object(design_bridge.READS, "query", return_value={
+                  "versionId": "ver_reference", "path": str(design_file), "kind": "image"}) as lookup):
+            result = server.dispatch({"method": "tools/call",
+                "params": {"name": "plan_video", "arguments": args}})
+            self.assertNotIn("isError", result, result)
+            lookup.assert_called_once_with("get_output", project="project", versionId="ver_reference")
+            reply = result["structuredContent"]
+            job = controller.directory(reply["job_id"])
+            plan = controller.read_json(job / "plan.json")
+            self.assertEqual(plan["design_references"], refs)
+            uploaded = plan["candidates"][0]["uploads"]
+            self.assertEqual({item["local_path"]: item["sha256"] for item in uploaded},
+                             {str(p.resolve()): sha256(p) for p in (local, design_file)})
+            self.assertFalse(list(job.glob("*.png")))
+            with self.assertRaisesRegex(ValueError, "either a local path or a Design version"):
+                controller.plan_video(**{**args, "references": {"image_1": str(local)}})
+            lookup.assert_called_once()
+            lookup.return_value["versionId"] = "ver_other"
+            with self.assertRaisesRegex(ValueError, "did not return the requested version"):
+                controller.plan_video(**args)
+
     def test_reference_order_from_number_not_input_object(self):
         a, b = self.root / "first.jpg", self.root / "second.jpg"
         a.write_bytes(b"a")

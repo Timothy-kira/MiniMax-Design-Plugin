@@ -53,7 +53,7 @@ expose("register_lora", controller.register_lora, "Register a local or Hugging F
        {"card_id": STR, "lora_id": STR, "variants": {"type": "array", "items": STR}, "replace": BOOL,
         "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "steps": INT},
        ["card_id", "lora_id", "variants"])
-expose("plan_video", controller.plan_video, "Freeze a local plan with assets, LoRAs and GPU candidates. Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. preflight_only checks hardware and storage.",
+expose("plan_video", controller.plan_video, "Freeze a local plan with assets, LoRAs and GPU candidates. Use design_references to use existing Design versions directly as reference slots, without exporting a local copy. Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": list(controller.RUNTIME_SHAPES)},
         "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
@@ -65,7 +65,10 @@ expose("plan_video", controller.plan_video, "Freeze a local plan with assets, Lo
                                               "prompt": STR, "seconds": NUM, "seed": INT},
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
         "gpus": {"type": "array", "items": {"type": "string", "enum": list(controller.GPU_MEMORY)}},
-        "variant": STR, "loras": mapping(NUM), "references": mapping(STR), "bindings": DICT, "steps": INT,
+        "variant": STR, "loras": mapping(NUM), "references": mapping(STR),
+        "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
+                                      "required": ["project_id", "version_id"], "additionalProperties": False}),
+        "bindings": DICT, "steps": INT,
         "preflight_only": BOOL, "hold_for_generation": BOOL, "queue_hook": QUEUE_HOOK,
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
 expose("start_video", controller.start_video, "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
@@ -129,6 +132,11 @@ expose("find_design_tasks", design_bridge.project_tasks,
 expose("continue_design_task", design_bridge.continue_task,
        "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
        {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
+expose("place_design_asset", design_bridge.place_design_asset,
+       "Place a confirmed current Design asset version in an existing composition by reference, without copying its file. "
+       "Retry an unknown result with the same arguments.",
+       {"project_id": STR, "composition_id": STR, "version_id": STR, "role": STR},
+       ["project_id", "composition_id", "version_id", "role"])
 expose("read_design_workflow", design_bridge.read_workflow, "Read a real Design ComfyUI node's draft and model preflight.",
        {"project_id": STR, "source_node_id": STR}, ["project_id", "source_node_id"])
 expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",

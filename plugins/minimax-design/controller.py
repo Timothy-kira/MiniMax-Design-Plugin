@@ -525,7 +525,25 @@ def plan_video(**arguments):
     queue_hook_mode = arguments.get("queue_hook", config.get("queue_hook", "events"))
     if queue_hook_mode not in QUEUE_HOOK_MODES:
         raise ValueError("queue_hook must be events, notify, or off")
+    design_references = arguments.pop("design_references", {})
+    if not isinstance(design_references, dict) or any(
+            not isinstance(slot, str) or not slot or not isinstance(ref, dict)
+            or set(ref) != {"project_id", "version_id"}
+            or any(not isinstance(value, str) or not value.strip() for value in ref.values())
+            for slot, ref in design_references.items()):
+        raise ValueError("Design references require a project_id and version_id for each reference slot")
+    if design_references:
+        from design_bridge import version_file
+
+        local_references = arguments.get("references", {})
+        if not isinstance(local_references, dict) or local_references.keys() & design_references.keys():
+            raise ValueError("Use either a local path or a Design version for each reference slot")
+        arguments["references"] = {**local_references, **{
+            slot: version_file(ref["project_id"], ref["version_id"]) for slot, ref in design_references.items()
+        }}
     plan = make_plan(ROOT, arguments, config)
+    if design_references:
+        plan["design_references"] = design_references
     preflight_only = arguments.get("preflight_only", False)
     if type(preflight_only) is not bool:
         raise ValueError("preflight_only must be a boolean")
@@ -861,23 +879,27 @@ def resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud):
 
 
 @contextmanager
-def runtime_review_lock(job):
-    # Serialize release and resume across MCP servers and background workers.
-    with (job / "runtime-review.lock").open("a+b") as handle:
+def exclusive_file_lock(path, busy_message):
+    with path.open("a+b") as handle:
         handle.seek(0)
         if os.name == "nt":
             import msvcrt
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError as error:
-                raise ValueError("Another runtime review action is being recorded") from error
+                raise ValueError(busy_message) from error
         else:
             import fcntl
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise ValueError("Another runtime review action is being recorded") from error
+                raise ValueError(busy_message) from error
         yield
+
+
+def runtime_review_lock(job):
+    # Serialize release and resume across MCP servers and background workers.
+    return exclusive_file_lock(job / "runtime-review.lock", "Another runtime review action is being recorded")
 
 
 def reviewed_generation_checkpoint(job, state):
