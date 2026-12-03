@@ -27,7 +27,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 排队 hook 用 `configure_runtime(queue_hook="events")` 设置全局默认值，或在 `plan_video` 覆盖本次。提交前写入 `queue-hook.json`，记录开始分配、候选变化、重试、拿到实例或分配失败。最新状态从 `video_status` 的 `queue_hook` 和 `queue_hook_path` 读取，完整历史在 `events.jsonl`。`notify` 同样记录并在排队阶段结束时发本地通知，`off` 关闭排队 hook。实例分配成功后另看硬件和环境事件。
 
-排查连接时，分别核对 `Session READY`、远端 `gpu_verified` 和 `environment_ready`。已配置 WSL 的账号在 `auto` 和 `configured` 下使用已保存的 WSL 路由。`doctor(live=true)`、`check_colab_cli_update` 和 `colab_accounts(action="usage")` 支持显式 `cli_transport`。
+排查连接时，分别核对 `Session READY`、远端 `gpu_verified` 和 `environment_ready`。`doctor(live=true)` 报告实际选路。若返回 `wsl_localhost_proxy_not_mirrored`，说明 WSL 报告 localhost 代理未镜像。这个告警本身无法证明 Jupyter 连接中断的原因。`check_colab_cli_update` 和 `colab_accounts(action="usage")` 也支持显式 `cli_transport`。
 
 `events.jsonl` 中的 `preflight_started`、`gpu_verified`、`preflight_ready`、`environment_setup_started`、`environment_ready`、`assets_ready` 与 `setup_failed` 可供后台流程订阅。环境与权重各自完成时立即发事件。用 `setup_failed.stage` 区分环境安装与权重准备，再从任务运行日志定位具体报错。
 
@@ -43,7 +43,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的虚拟环境，再向该环境安装依赖。Colab 实测 `ensurepip` 曾退出 1，而此路径成功。已配 `wheelhouse` 时从匹配当前 Python、Torch 和固定 ComfyUI 提交的 wheel 仓安装。排查仍区分虚拟环境创建、pip 安装和依赖导入。
 
-`plan_video(cli_transport="configured")` 将已保存的账号传输方式固定到该任务，比如该账号的 WSL CLI。`native` 要求本机受管 CLI 验证成功，`auto` 对已配置 WSL 的账号保留 WSL 路由。原生模式优先使用 uv 工具目录中版本匹配的官方 CLI；版本不匹配或入口缺失时，通过 uv 启动绑定版本。每次分配、恢复核查和释放各自验证当前账号。一次操作内的版本选择与身份核对共用该次实时验证结果。
+`plan_video(cli_transport="configured")` 使用账号保存的传输。`auto` 沿用已配置的 WSL 或明确的网络路由。本机受管 CLI 作为显式选项时，先用 `doctor(live=true, cli_transport="native")` 核对版本与账号，通过后才用 `native` 规划新作业。Windows 下，该只读检查确认身份和 CLI 可达性，GPU 分配和生成需要另行验证。配置了明确网络路由的账号继续使用该路由。计划回执显示首选路径，启动后保存实际绑定并记录 `cli_route_bound`，恢复核查和释放走绑定路径并实时复核账号。原生模式优先使用 uv 工具目录中版本匹配的官方 CLI，入口缺失或版本不同则由 uv 启动绑定版本。
 
 MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启动本机 Design 并确认 `list_projects` 返回项目。撰写或优化各模型的分镜提示词时使用官方 `sd25-pe`。已有提示词直接按用户要求提交。Design 生成返回任务 ID 后，调用 `continue_design_task` 保存项目和任务 ID。任意使用相同本地状态目录的 MCP 客户端可用 `list_task_handoffs` 找回登记的 Design 任务和 Colab 作业。若原客户端还没登记就掉线，用 `find_design_tasks` 从原 Design 项目找回任务。用 `continue_design_task(wait=true)` 等待原任务。任务失败时读取原任务提供的恢复操作，按用户授权处理。Colab 作业用原 ID 调用 `video_status`。生成 H3 时使用内置 `minimax-h3-design` 的素材标记和模型实际支持的输入与秒数。用 `read_design_workflow` 读取现有 ComfyUI 节点和模型依赖，经用户授权用 `deliver_video_to_design` 导入本地成片。导入批次中的单段时传入 `segment_id`。
 

@@ -188,7 +188,8 @@ class ControllerTests(unittest.TestCase):
         mocked.start()
         self.job = controller.directory("h3-" + "a" * 24)
         self.job.mkdir(parents=True)
-        self.profile = {"name": "test", "id": "b" * 32, "credential_file": str(self.root / "adc.json")}
+        self.profile = {"name": "test", "id": "b" * 32, "credential_file": str(self.root / "adc.json"),
+                        "transport": "wsl", "distribution": "Ubuntu-24.04"}
         self.pool = Pool()
         self.accounts = AccountStore(self.profile)
 
@@ -424,12 +425,14 @@ class ControllerTests(unittest.TestCase):
                     self.assertNotIn("cli_version", result)
                     self.assertEqual(provider.calls, [["whoami"]])
 
-    def test_auto_transport_keeps_configured_wsl_profile_without_native_hijack(self):
+    def test_auto_and_configured_transport_keep_saved_wsl_profile(self):
         provider = ColabFixture()
         self.profile.update(verified_email=provider.email, transport="wsl")
         with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
               patch.object(controller.managed_cli, "supports", return_value=True) as native_available):
-            client, selected = controller.select_cli(self.profile, self.accounts, provider, cli_transport="auto")
+            client, selected = controller.select_cli(self.profile, self.accounts, provider, cli_transport="configured")
+            self.assertEqual(controller.select_cli(self.profile, self.accounts, provider, cli_transport="auto"),
+                             (provider, "legacy"))
             usage = controller.account(action="usage", name="test", cli_transport="configured")
             update_info = controller.check_cli_update(name="test", cli_transport="configured")
         self.assertIs(client, provider)
@@ -438,6 +441,64 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(usage["verified"])
         self.assertEqual(update_info["version"], "0.8.0")
         self.assertFalse(update_info["native"])
+
+    def test_explicit_native_binds_matching_account_on_wsl_profile(self):
+        native = ColabFixture()
+        legacy = ColabFixture()
+        self.profile.update(verified_email=native.email, transport="wsl")
+        plan = self.plan() | {"cli_transport": "native"}
+        with (patch.object(controller, "backend", return_value=(self.accounts, legacy, self.pool)),
+              patch.object(controller.managed_cli, "supports", return_value=True),
+              patch.object(controller.managed_cli, "latest", return_value=controller.managed_cli.BASELINE),
+              patch.object(controller.managed_cli, "NativeCLI", return_value=native)):
+            self.assertIs(controller.identity(plan, self.job)[1], native)
+        self.assertEqual(native.calls, [["whoami"]])
+        self.assertEqual(legacy.calls, [])
+        self.assertEqual(controller.read_json(self.job / "bound-cli.json")["version"],
+                         controller.managed_cli.BASELINE)
+
+    def test_auto_preserves_explicit_network_route_and_native_rejects_it(self):
+        self.profile.update(transport="native", network_route_spec="frozen-route.json")
+        legacy = ColabFixture()
+        with patch.object(controller.managed_cli, "supports") as probe:
+            client, version = controller.select_cli(self.profile, self.accounts, legacy, cli_transport="auto")
+            with self.assertRaisesRegex(RuntimeError, "explicitly configured network route"):
+                controller.select_cli(self.profile, self.accounts, legacy, cli_transport="native")
+        self.assertEqual((client, version), (legacy, "legacy"))
+        probe.assert_not_called()
+
+    def test_doctor_and_binding_report_observed_wsl_proxy_warning(self):
+        provider = ColabFixture()
+        self.profile.update(verified_email=provider.email, transport="wsl")
+        plan = self.plan()
+        warning = "w\x00s\x00l\x00: 检测到 localhost 代理配置，但未镜像到 WSL。"
+        def run(*args, **kwargs):
+            return provider.run_colab(*args, **kwargs) | {"stderr": warning + "\nUnrelated diagnostic"}
+        transport = SimpleNamespace(doctor=lambda _name: {"status": "ready_for_identity_check"}, run_colab=run)
+        with (patch.object(controller, "backend", return_value=(self.accounts, transport, self.pool)),
+              patch.object(controller.managed_cli, "supports", return_value=True)):
+            result = controller.doctor("test", live=True)
+            self.assertIs(controller.identity(plan, self.job)[1], transport)
+        diagnostics = ["wsl_localhost_proxy_not_mirrored"]
+        self.assertEqual(result["active_cli"], "wsl")
+        self.assertTrue(result["cli_authenticated"])
+        self.assertEqual(result["cli_diagnostics"], diagnostics)
+        self.assertTrue(result["cli_route"]["native_probe_available"])
+        event, = map(json.loads, (self.job / "events.jsonl").read_text().splitlines())
+        self.assertEqual(event["event"], "cli_route_bound")
+        self.assertEqual(event["diagnostics"], diagnostics)
+        self.assertNotIn("stderr", event)
+
+    def test_retained_job_with_missing_cli_binding_cannot_switch_route(self):
+        self.profile.update(transport="wsl")
+        provider = ColabFixture()
+        controller.save(self.job / "lease.json", {"session": self.job.name + "-1", "released": False})
+        with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
+              patch.object(controller.managed_cli, "supports") as probe):
+            with self.assertRaisesRegex(RuntimeError, "has no saved CLI binding"):
+                controller.identity(self.plan(), self.job)
+        probe.assert_not_called()
+        self.assertEqual(provider.calls, [])
 
     def test_preflight_retries_once_on_transient_kernel_drop(self):
         provider = ColabFixture(drop_preflight_once=True)

@@ -390,6 +390,25 @@ def parse_cli_version(stdout):
                  if line.strip().startswith("Version:")), "")
 
 
+def wsl_proxy_diagnostics(stderr):
+    for line in clean_cli_text(stderr).splitlines():
+        folded = line.casefold()
+        if ("wsl:" in folded and "localhost" in folded
+                and ("not mirrored" in folded or "未镜像" in folded or "不支持 localhost 代理" in folded)):
+            return ["wsl_localhost_proxy_not_mirrored"]
+    return []
+
+
+def transport_preference(profile, mode):
+    use_configured = mode == "configured" or mode == "auto" and (
+        profile["transport"] == "wsl" or profile.get("network_route_spec"))
+    return {
+        "configured": profile["transport"],
+        "preferred": profile["transport"] if use_configured else "native",
+        "explicit_network_route": bool(profile.get("network_route_spec")),
+    }
+
+
 def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
     """An unbound native selection always verifies this profile with a live whoami."""
     validate_cli_transport(cli_transport)
@@ -400,8 +419,11 @@ def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
         return legacy, "legacy"
     if bound:
         return managed_cli.NativeCLI(ROOT, profile, bound, legacy), bound
-    if cli_transport == "configured" or (cli_transport == "auto" and profile.get("transport") == "wsl"):
+    if cli_transport == "configured" or (cli_transport == "auto" and (
+            profile["transport"] == "wsl" or profile.get("network_route_spec"))):
         return legacy, "legacy"
+    if profile.get("network_route_spec"):
+        raise RuntimeError("Native Colab CLI cannot use this profile's explicitly configured network route")
     if managed_cli.supports(profile):
         version = managed_cli.latest()
         for candidate in dict.fromkeys(x for x in (version, managed_cli.BASELINE) if x):
@@ -418,11 +440,13 @@ def select_cli(profile, accounts, legacy, bound=None, *, cli_transport="auto"):
     return legacy, "legacy"
 
 
-def checked_cli(profile, accounts, legacy, bound=None, *, cli_transport, timeout):
+def checked_cli(profile, accounts, legacy, bound=None, *, cli_transport, timeout, diagnostics=None):
     client, selected = select_cli(profile, accounts, legacy, bound, cli_transport=cli_transport)
     if bound is None and selected != "legacy":
         return client, selected, True
     reply = client.run_colab(profile["name"], ["whoami"], timeout_seconds=timeout)
+    if selected == "legacy" and profile["transport"] == "wsl" and diagnostics is not None:
+        diagnostics.extend(wsl_proxy_diagnostics(reply.get("stderr", "")))
     verified = reply["exit_code"] == 0 and accounts.parse_whoami(reply["stdout"])["email"] == profile.get("verified_email")
     return client, selected, verified
 
@@ -461,11 +485,16 @@ def doctor(name="", live=False, cli_transport="auto"):
     result = {key: state[key] for key in keys if key in state}
     if live:
         profile = accounts.resolve(name)
+        diagnostics = []
         client, selected, result["cli_authenticated"] = checked_cli(
-            profile, accounts, transport, cli_transport=cli_transport, timeout=20)
+            profile, accounts, transport, cli_transport=cli_transport, timeout=20, diagnostics=diagnostics)
         result["active_cli"] = f"native {selected}" if selected != "legacy" else profile["transport"]
+        result["cli_route"] = transport_preference(profile, cli_transport)
         if result["cli_authenticated"]:
             version_reply = client.run_colab(profile["name"], ["version"], timeout_seconds=15)
+            if (selected == "legacy" and profile["transport"] == "wsl"
+                    and "wsl_localhost_proxy_not_mirrored" not in diagnostics):
+                diagnostics.extend(wsl_proxy_diagnostics(version_reply.get("stderr", "")))
             cli_version = parse_cli_version(version_reply["stdout"]) if version_reply["exit_code"] == 0 else ""
             if cli_version or selected != "legacy":
                 result["cli_version"] = cli_version or selected
@@ -473,6 +502,10 @@ def doctor(name="", live=False, cli_transport="auto"):
                 result.update(status="ready", cli_installed=True, adc_file_exists=True)
             elif result.get("status") == "ready_for_identity_check":
                 result["status"] = "ready"
+        if diagnostics:
+            result["cli_diagnostics"] = diagnostics
+            if managed_cli.supports(profile):
+                result["cli_route"]["native_probe_available"] = True
     configuration = settings()
     result.update(home=str(ROOT), cold_start=not bool(configuration.get("cache_dir") or configuration.get("drive_cache_relative")),
                   cache_dir=configuration.get("cache_dir"), offline=configuration.get("offline", False))
@@ -499,6 +532,8 @@ def plan_video(**arguments):
     profile = accounts.resolve(arguments.get("account", ""))
     if not profile.get("verified_email"):
         raise ValueError("Verify the saved Colab account before planning a run")
+    if cli_transport == "native" and profile.get("network_route_spec"):
+        raise ValueError("Native Colab CLI cannot use this profile's explicitly configured network route")
     segment_count = len(plan.get("segments", ())) or 1
     default_timeout = (COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
                        if preflight_only else min(10800, 1200 + 1500 * segment_count))
@@ -533,6 +568,7 @@ def plan_video(**arguments):
                                  "runtime_shape", "hold_for_generation", "queue_hook", "audio_mode", "continuation",
                                  "takes")} | {
         "plan_sha256": digest,
+        "cli_route": transport_preference(profile, cli_transport),
         "candidates": [{"gpu": c["gpu"], "variant": c["variant"], "precision": c["precision"],
                         "total_model_bytes": sum(a["size_bytes"] for a in c["assets"]),
                         "upload_paths": [] if preflight_only else [a["local_path"] for a in c["uploads"]]}
@@ -898,12 +934,20 @@ def identity(plan, job):
         raise RuntimeError("Saved Colab profile changed after planning")
     binding = job / "bound-cli.json"
     version = read_json(binding)["version"] if binding.exists() else None
+    mode = plan.get("cli_transport", "auto")
+    if version is None and (job / "lease.json").exists() and mode != "configured":
+        raise RuntimeError("This retained Colab job has no saved CLI binding; verify its original route before recovery")
+    diagnostics = []
     transport, selected, verified = checked_cli(
-        profile, accounts, transport, version, cli_transport=plan.get("cli_transport", "auto"), timeout=18)
+        profile, accounts, transport, version, cli_transport=mode, timeout=18, diagnostics=diagnostics)
     if not verified:
         raise RuntimeError("Colab CLI account identity could not be verified")
     if version is None:
         save(binding, {"version": selected})
+        route = transport_preference(profile, mode)
+        active = profile["transport"] if selected == "legacy" else "native"
+        log_event(job, "cli_route_bound", requested=mode, **route, active=active,
+                  diagnostics=diagnostics)
     return accounts, transport, pool
 
 
