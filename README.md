@@ -65,7 +65,9 @@ return (cards.data?.items ?? JSON.parse(cards.output)).map(card => card.id)
 3. `list_cards` 查看 `h3-t2v`、`h3-i2v` 或 `h3-r2v`。I2V 传 `first_frame` 与可选 `last_frame`。R2V 使用 `image_1` 到 `image_9` 连续编号，提示词用 `<Picture 1>` 等标记。默认 480×864、5 秒，对齐到 H3 的 24 fps 与 17k+5 帧格。卡内时长和显存只是规划值，实际 GPU 和内存由 Colab 启动后核验。
 4. `plan_video` 返回精度从高到低的候选项、模型体积和待上传素材。用获授权的 `job_id` 和 `plan_sha256` 调用 `start_video`。可用候选按精度排序。只有明确分配被拒，或显存、内存检查失败且 VM 已确认释放时，才尝试下一候选。只想检查显卡和磁盘空间时，选择 `preflight_only: true`。这种计划在启动后短暂分配 GPU，生成检查回执并释放会话，期间无需上传项目素材、下载权重或挂载 Drive。开启 Drive 缓存时，单独预检不核验缓存容量。
 5. Colab 工作进程在每个视频可下载时发出 `output_ready`。插件钩子下载 MP4 并校验 SHA-256 和大小，独立监控进程在整个任务结束后释放该 Colab 会话。用 `video_status` 查看文件路径与 `runtime_released`。失败、超时或取消也走有上限的清理。若连接中断致使释放未获确认，状态显示 `cleanup_pending` 并保留租约，可用 `retry_cleanup` 做一次额外恢复。
-6. 成片需要进入 Design 时，指定项目与现有 Composition，将本地文件通过 `deliver_video_to_design` 写入对应资源。批次指定 `segment_id` 导入单段。Design MCP 对单个工作区文件的交付上限为 50 MiB。任务视频原件保存在本机。
+6. 成片需要进入 Design 时，指定项目与现有 Composition，将本地文件通过 `deliver_video_to_design` 写入对应资源。批次指定 `segment_id` 导入单段。Design MCP 对单个工作区文件的交付上限为 50 MiB。任务视频原件保存在本机。插件确认画布已保存一份内容一致的独立成片后，会回收本次建立的中转文件。
+
+画布素材可用 `place_design_asset` 按当前版本引用。生成计划的 `design_references` 接收项目 ID 与版本 ID，用于复用画布保管的同一份素材。
 
 运行、阶段、错误和清理回执分别写到同一个任务目录的 `status.json`、`run.log`、`events.jsonl` 和 `lease.json`。桌面通知在系统通知可用时发送。后台进程独立于 Codex 对话。若电脑休眠、断网、关机或 Colab 服务长期不可用，本地监控不能保证立即释放 VM。远端进程有截止时间，VM 释放仍以 Colab 回执为准。
 

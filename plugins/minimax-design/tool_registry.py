@@ -155,6 +155,11 @@ expose("find_design_tasks", design_bridge.project_tasks,
 expose("continue_design_task", design_bridge.continue_task,
        "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
        {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
+expose("place_design_asset", design_bridge.place_design_asset,
+       "Place a confirmed current Design asset version in an existing composition by reference, without copying its file. "
+       "Retry an unknown result with the same arguments.",
+       {"project_id": STR, "composition_id": STR, "version_id": STR, "role": STR},
+       ["project_id", "composition_id", "version_id", "role"])
 expose("read_design_workflow", design_bridge.read_workflow, "Read a real Design ComfyUI node's draft and model preflight.",
        {"project_id": STR, "source_node_id": STR}, ["project_id", "source_node_id"])
 expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",

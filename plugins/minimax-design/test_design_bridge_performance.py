@@ -132,5 +132,98 @@ class DesignBridgeTests(unittest.TestCase):
             self.assertEqual(len(delivered), 1)
 
 
+class DeliveryStorageTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.base = Path(folder).resolve()
+        self.job_id = "h3-" + "1" * 24
+        self.job = self.base / "jobs" / self.job_id
+        self.job.mkdir(parents=True)
+        self.project = self.base / "canvas"
+        self.project.mkdir()
+        self.source = self.job / "video.mp4"
+        self.source.write_bytes(b"verified original")
+        controller.save(self.job / "artifact.json", {
+            "size_bytes": self.source.stat().st_size, "sha256": sha256(self.source.read_bytes()).hexdigest()})
+        self.enterContext(patch.object(controller, "ROOT", self.base))
+        self.enterContext(patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession()))
+
+    def deliver(self):
+        return design_bridge.deliver_video(self.job_id, "project", "canvas", "Final")
+
+    def completed(self, request):
+        return {"delivery": {"status": "completed", "requestId": request,
+                             "outputs": [{"versionId": "ver_demo", "availability": "available"}]}}
+
+    def test_unknown_reuses_exact_stage_and_completed_keeps_only_verified_copies(self):
+        sent = []
+        managed = self.project / "store" / "ver_demo.mp4"
+        managed.parent.mkdir()
+
+        @contextmanager
+        def connect():
+            def call(method, **kwargs):
+                if method == "open_project":
+                    return {"project": {"folderPath": str(self.project)}}
+                if method == "deliver":
+                    sent.append(kwargs)
+                    if len(sent) == 1:
+                        return {"delivery": {"status": "unknown"}}
+                    managed.write_bytes(Path(kwargs["sources"][0]["path"]).read_bytes())
+                    return self.completed(kwargs["requestId"])
+                self.assertEqual(method, "get_output")
+                saved = controller.read_json(next(self.job.glob("design-*.json")))
+                self.assertEqual(saved["receipt"], self.completed(sent[-1]["requestId"]))
+                return {"path": str(managed), "versionId": kwargs["versionId"]}
+            yield call
+
+        with patch.object(design_bridge, "connect", connect):
+            self.assertEqual(self.deliver()["delivery"]["status"], "unknown")
+            stage = Path(sent[0]["sources"][0]["path"])
+            self.assertTrue(stage.exists())
+            self.assertEqual(self.deliver(), self.deliver())
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(len(sent), 2)
+        self.assertFalse(stage.exists())
+        self.assertEqual(self.source.read_bytes(), managed.read_bytes())
+
+    def test_unverified_and_preexisting_stages_are_not_reclaimed(self):
+        def check(mode):
+            staged = []
+            def receipt(request):
+                return ({"delivery": {"status": "blocked"}} if mode == "blocked" else self.completed(request))
+
+            @contextmanager
+            def connect():
+                def call(method, **kwargs):
+                    if method == "open_project":
+                        return {"project": {"folderPath": str(self.project)}}
+                    if method == "deliver":
+                        staged.append(Path(kwargs["sources"][0]["path"]))
+                        return receipt(kwargs["requestId"])
+                    self.assertEqual(method, "get_output")
+                    self.assertNotIn(mode, {"blocked", "legacy"})
+                    if mode == "failed":
+                        raise ConnectionResetError()
+                    return {"path": str(staged[0]), "versionId": kwargs["versionId"]}
+                yield call
+
+            canvas = "canvas-" + mode
+            if mode == "legacy":
+                request_id = f"{self.job_id}-{sha256(f'project/{canvas}'.encode()).hexdigest()[:16]}"
+                controller.save(self.job / f"design-{request_id}.json",
+                                {"project_id": "project", "composition_id": canvas, "name": "Final"})
+                (self.project / f"H3-Colab-{self.job_id}.mp4").write_bytes(self.source.read_bytes())
+            with (patch.object(design_bridge, "connect", connect),
+                  patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession())):
+                result = design_bridge.deliver_video(self.job_id, "project", canvas, "Final")
+            self.assertEqual(result, receipt(result["delivery"].get("requestId")))
+            self.assertEqual(staged[0].read_bytes(), self.source.read_bytes())
+
+        for mode in ("blocked", "legacy", "same-file", "failed"):
+            with self.subTest(mode=mode):
+                check(mode)
+
+
 if __name__ == "__main__":
     unittest.main()
