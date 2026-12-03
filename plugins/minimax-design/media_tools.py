@@ -17,17 +17,25 @@ def media_python(required):
     override = os.environ.get("MINIMAX_MEDIA_PYTHON")
     if not override and not required:
         return sys.executable
-    candidates = (
-        (override,)
-        if override
-        else (sys.executable, shutil.which("python"), shutil.which("python3"))
-    )
+    candidates = [override] if override else [sys.executable]
+    if not override:
+        # uv prepends its managed Python to PATH. Inspect later entries too,
+        # where the user may already have installed the media dependencies.
+        candidates.extend(
+            shutil.which(name, path=entry)
+            for entry in os.get_exec_path()
+            if entry
+            for name in ("python", "python3")
+        )
     check = (
         "import importlib.util as u,sys; "
         "sys.exit(not all(u.find_spec(name) for name in sys.argv[1:]))"
     )
     for command in dict.fromkeys(candidate for candidate in candidates if candidate):
         try:
+            if not override and os.name == "nt" and Path(command).stat().st_size == 0:
+                # Skip unconfigured Windows Store execution aliases.
+                continue
             found = (
                 subprocess.run(
                     [command, "-c", check, *required],
