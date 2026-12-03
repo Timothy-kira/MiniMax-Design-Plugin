@@ -1,4 +1,5 @@
 """Select the local platform's uv launcher and install this local Codex plugin."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -6,26 +7,64 @@ import shutil
 import subprocess
 
 
-def main():
-    root = Path(__file__).resolve().parent
+MARKETPLACE = "minimax-design-local"
+PLUGIN_ID = f"minimax-design@{MARKETPLACE}"
+
+
+def codex_launcher():
     command = "uvw" if os.name == "nt" else "uv"
     if shutil.which(command) is None:
         raise SystemExit(f"Install uv with the '{command}' launcher available on PATH.")
-    manifest = root / "plugins/minimax-design/.mcp.json"
-    config = json.loads(manifest.read_text(encoding="utf-8"))
-    config["mcpServers"]["minimax-design-compute"]["command"] = command
-    manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return command
+
+
+def marketplace_source():
     output = subprocess.run(["codex", "plugin", "marketplace", "list"], capture_output=True,
                             encoding="utf-8", check=True).stdout
-    entry = next((line for line in output.splitlines() if line.startswith("minimax-design-local ")), "")
-    if not entry:
-        subprocess.run(["codex", "plugin", "marketplace", "add", str(root)], check=True)
-    else:
-        configured_path = Path(entry.split(maxsplit=1)[1].strip()).resolve()
-        if configured_path != root:
-            raise SystemExit(f"Marketplace minimax-design-local is already configured at {configured_path}. "
-                             "Update that source and run its install.py.")
-    subprocess.run(["codex", "plugin", "add", "minimax-design@minimax-design-local", "--json"], check=True)
+    entry = next((line for line in output.splitlines() if line.startswith(MARKETPLACE + " ")), "")
+    return Path(entry.split(maxsplit=1)[1].strip()).resolve() if entry else None
+
+
+def activate_codex(root, registered, *, quiet=False):
+    stdout = subprocess.PIPE if quiet else None
+    if registered is None:
+        subprocess.run(["codex", "plugin", "marketplace", "add", str(root)], check=True, stdout=stdout)
+    subprocess.run(["codex", "plugin", "add", PLUGIN_ID, "--json"], check=True, stdout=stdout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Install MiniMax Design locally.")
+    parser.add_argument("--all-hosts", action="store_true",
+                        help="Update Codex, Antigravity, MiniMax Code and any configured parallel host")
+    parser.add_argument("--previous", type=Path, action="append", default=[], metavar="PACKAGE_ROOT",
+                        help="Provide a previous unpacked release when its baseline is not cached")
+    parser.add_argument("--parallel-launcher", type=Path, metavar="CMD",
+                        help="Register an existing MiniMax Parallel launcher for this and future updates")
+    parser.add_argument("--dry-run", action="store_true", help="Report changes without installing them")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent
+    command = codex_launcher()
+    registered = marketplace_source()
+    if args.all_hosts:
+        from install_hosts import deploy
+
+        deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True))
+        return
+    if args.previous or args.parallel_launcher:
+        parser.error("--previous and --parallel-launcher require --all-hosts")
+    if registered is not None and registered != root:
+        raise SystemExit(f"Marketplace {MARKETPLACE} is already configured at {registered}. "
+                         "Use --all-hosts to update that source from a release.")
+    manifest = root / "plugins/minimax-design/.mcp.json"
+    config = json.loads(manifest.read_text(encoding="utf-8"))
+    server = config["mcpServers"]["minimax-design-compute"]
+    if args.dry_run:
+        print(f"Codex would install {PLUGIN_ID} from {root} using {command}.")
+        return
+    if server["command"] != command:
+        server["command"] = command
+        manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    activate_codex(root, registered)
 
 
 if __name__ == "__main__":

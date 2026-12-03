@@ -31,6 +31,10 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 配置为 WSL、指向 venv 的 `bin/colab` 且未设置显式网络路由时，插件检查子进程里的官方 CLI 版本。仅 `google-colab-cli 0.8.0` 与 `jupyter-kernel-client 0.9.0` 组合启用握手兼容。若 `doctor(live=true)` 显示 `kernel_websocket_policy=child_compat_if_jupyter_0.9.0`，表示此路径符合条件，Jupyter 依赖版本在每次启动时检查。握手等到打开、监听结束或总时限内的最多 60 秒。运行时 REST 请求沿用原有超时。WebSocket 发出 ping 后最多等待 20 秒的 pong。切换工作目录的前导断连时关闭本地 Jupyter 通道，保留原 VM 和内核供作业恢复。
 
+使用较旧的 Relax Agent 传输时，若缺少独立的受管进程入口，会沿用该宿主的原有 CLI 行为。`H3_COLAB_RELAX_MCP` 可以指向本机另一宿主已安装且已验证兼容的 Relax Agent `mcp` 目录，复用 Colab 传输和本地账号库。用当前宿主的 `doctor(live=true)` 核对实际账户和路线。
+
+同一台机器上的多个宿主可从同一发布包运行 `python install.py --all-hosts`。更新器按发布版本复用基线，保留已有宿主的 MCP 启动配置。独立 MiniMax Parallel 可在首次更新时用 `--parallel-launcher` 注册现有启动器。用 `--dry-run` 核对变化，需要旧发布基线时用 `--previous` 指向已解压的旧版。
+
 排查慢握手时，用同一已绑定路线和独立 CPU 会话跑短 `exec`，分别记录内核 REST、WebSocket 握手、实际运行回执和清理回执。`Starting the kernel client…` 在冷内核上可能早于 REST 创建，不能直接当作握手起点。若回执为 `H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable` 且退出码为 75，正式脚本尚未提交，作业可以走原会话的有界重连。提交后的断线按最后一条有效远端回执处理。
 
 `events.jsonl` 中的 `preflight_started`、`gpu_verified`、`preflight_ready`、`environment_setup_started`、`environment_ready`、`assets_ready` 与 `setup_failed` 可供后台流程订阅。环境与权重各自完成时立即发事件。用 `setup_failed.stage` 区分环境安装与权重准备，再从任务运行日志定位具体报错。

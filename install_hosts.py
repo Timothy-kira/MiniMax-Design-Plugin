@@ -1,0 +1,352 @@
+"""Apply one versioned MiniMax Design release to independent local host roots."""
+
+from dataclasses import dataclass
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+from struct import pack
+import subprocess
+import tempfile
+from time import perf_counter
+from unicodedata import normalize
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+PLUGIN = Path("plugins/minimax-design")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+PIN = re.compile(rb"(MINIMAX_DESIGN_PARALLEL_READS_DIGEST=)(sha256-tree-v1:[0-9a-f]{64})")
+MISSING = object()
+MANIFESTS = ("plugin.json", ".codex-plugin/plugin.json", ".minimax-plugin/plugin.json")
+CORE_FILES = ("controller.py", "managed_cli.py", "server.py")
+
+
+def version(files):
+    value = json.loads(files["plugin.json"])["version"]
+    if not isinstance(value, str) or not VERSION.fullmatch(value):
+        raise ValueError("Expected a versioned MiniMax Design package")
+    return value
+
+
+def is_link(path):
+    status = path.lstat()
+    return path.is_symlink() or bool(getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def read_package(root, *, include_cache=False):
+    if root.exists() and is_link(root):
+        raise ValueError(f"Linked package directory: {root}")
+    files = {}
+    for directory, dirs, names in os.walk(root):
+        if not include_cache:
+            dirs[:] = [name for name in dirs if name not in {"__pycache__", ".ruff_cache", ".pytest_cache"}]
+        for name in dirs:
+            path = Path(directory) / name
+            if is_link(path):
+                raise ValueError(f"Linked package directory: {path}")
+        for name in names:
+            path = Path(directory) / name
+            if not include_cache and name.endswith((".pyc", ".pyo")):
+                continue
+            if is_link(path) or not path.is_file():
+                raise ValueError(f"Unsupported package file: {path}")
+            files[path.relative_to(root).as_posix()] = path.read_bytes()
+    return files
+
+
+def archive(files):
+    encoded = BytesIO()
+    with ZipFile(encoded, "w", compression=ZIP_DEFLATED) as output:
+        for name, data in files.items():
+            output.writestr(name, data)
+    return encoded.getvalue()
+
+
+def unzip(archive_bytes, prefix=""):
+    with ZipFile(BytesIO(archive_bytes)) as packed:
+        files = {}
+        for item in packed.infolist():
+            if item.is_dir() or not item.filename.startswith(prefix):
+                continue
+            relative = item.filename.removeprefix(prefix)
+            path = PurePosixPath(relative)
+            if path.is_absolute() or ".." in path.parts or "\\" in relative or ":" in relative:
+                raise ValueError(f"Unsupported release path: {relative}")
+            files[relative] = packed.read(item)
+        return files
+
+
+def source_baseline(root, release):
+    if not (root / ".git").exists() or shutil.which("git") is None:
+        return None
+    selected = PLUGIN.as_posix() + "/plugin.json"
+    pattern = '"version" *: *"' + re.escape(release) + '"'
+    command = ["git", "-C", str(root)]
+    revisions = subprocess.check_output(
+        command + ["log", "-G", pattern, "--format=%H", "--", selected], text=True).splitlines()
+    for revision in revisions:
+        info = subprocess.run(command + ["show", revision + ":" + selected], capture_output=True)
+        if info.returncode == 0 and json.loads(info.stdout)["version"] == release:
+            bundle = subprocess.check_output(command + ["archive", "--format=zip", revision, PLUGIN.as_posix()])
+            return unzip(bundle, PLUGIN.as_posix() + "/")
+    return None
+
+
+def merge_json(base, release, local):
+    if base == release or release == local:
+        return local
+    if base == local:
+        return release
+    if not all(isinstance(value, dict) for value in (base, release, local)):
+        raise ValueError("the release and the host changed the same setting")
+    merged = {}
+    for key in dict.fromkeys([*local, *release]):
+        value = merge_json(base.get(key, MISSING), release.get(key, MISSING), local.get(key, MISSING))
+        if value is not MISSING:
+            merged[key] = value
+    return merged
+
+
+def merge_host_file(name, base, release, local):
+    if local == base or local == release:
+        return release
+    if name in {".mcp.json", "mcp_config.json", "servers.mcp.json"}:
+        # Keep host launch commands, environment, and other explicit overrides.
+        return local
+    if not all(isinstance(value, bytes) for value in (base, release, local)):
+        raise ValueError("the host has a different file at an added or removed path")
+    old, new, actual = (value.replace(b"\r\n", b"\n") for value in (base, release, local))
+    if actual == old:
+        result = new
+    elif name.endswith(".json"):
+        merged = merge_json(json.loads(old), json.loads(new), json.loads(actual))
+        result = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode()
+    elif name.endswith((".md", ".py")) and shutil.which("git"):
+        with tempfile.TemporaryDirectory(prefix="minimax-design-merge-") as folder:
+            paths = [Path(folder) / label for label in ("installed", "previous", "release")]
+            for path, data in zip(paths, (actual, old, new)):
+                path.write_bytes(data)
+            outcome = subprocess.run(["git", "merge-file", "--stdout", *map(str, paths)], capture_output=True)
+        if outcome.returncode:
+            raise ValueError("the release overlaps a host customization")
+        result = outcome.stdout
+    else:
+        raise ValueError("this host customization needs to be merged manually")
+    return result if actual == local else result.replace(b"\n", b"\r\n")
+
+
+@dataclass
+class Change:
+    path: Path
+    before: bytes | None
+    after: bytes | None
+
+
+def read_file(path):
+    return path.read_bytes() if path.is_file() else None
+
+
+def changes_for(target, current, release, previous, launcher=None):
+    planned = []
+    if previous is not None:
+        for name in sorted(previous.keys() | release.keys(), key=lambda name: name.endswith("plugin.json")):
+            base, data, local = previous.get(name), release.get(name), current.get(name)
+            if base == data:
+                continue
+            try:
+                merged = merge_host_file(name, base, data, local)
+            except ValueError as error:
+                raise ValueError(f"{target / name}: {error}") from error
+            if merged != local:
+                planned.append(Change(target / name, local, merged))
+    if launcher is not None:
+        relative = ".mcp.json"
+        staged = next((change for change in planned if change.path == target / relative), None)
+        manifest = staged.after if staged else current.get(relative)
+        configuration = json.loads(manifest)
+        entry = configuration["mcpServers"]["minimax-design-compute"]
+        if entry.get("command") in {"uv", "uvw"} and entry["command"] != launcher:
+            entry["command"] = launcher
+            after = (json.dumps(configuration, indent=2) + "\n").encode()
+            if staged:
+                staged.after = after
+            else:
+                planned.append(Change(target / relative, current[relative], after))
+    return planned
+
+
+def check_release_core(target, current, release, planned):
+    effective = dict(current)
+    for change in planned:
+        relative = change.path.relative_to(target).as_posix()
+        if change.after is None:
+            effective.pop(relative, None)
+        else:
+            effective[relative] = change.after
+    for name in CORE_FILES:
+        if effective.get(name, b"").replace(b"\r\n", b"\n") != release[name].replace(b"\r\n", b"\n"):
+            raise ValueError(f"Installed code differs from release {version(release)}: {target / name}")
+    for name in MANIFESTS:
+        if name not in effective or json.loads(effective[name])["version"] != version(release):
+            raise ValueError(f"Incorrect plugin version: {target / name}")
+    return effective
+
+
+def replace(path, payload):
+    if payload is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        stream.write(payload)
+    try:
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def parallel_configuration(launcher):
+    launcher = launcher.resolve()
+    data = launcher.read_bytes()
+    if os.name != "nt" or len(PIN.findall(data)) != 1 or b'MINIMAX_DATA_DIR=%~dp0profile"' not in data:
+        raise ValueError(f"Unrecognized MiniMax Parallel launcher: {launcher}")
+    plugin = launcher.parent / "profile/plugins/minimax-design"
+    if not plugin.is_dir():
+        raise ValueError(f"MiniMax Parallel plugin is missing: {plugin}")
+    return launcher, plugin, data
+
+
+def parallel_digest(files):
+    """Match the host's canonical sha256-tree-v1 content digest."""
+    entries = sorted((normalize("NFC", name).encode("utf-8"), data) for name, data in files.items())
+    value = hashlib.sha256(b"MINIMAX-PLUGIN-CONTENT-DIGEST\0" + pack(">II", 1, len(entries)))
+    for encoded, content in entries:
+        value.update(b"F" + pack(">I", len(encoded)) + encoded + pack(">Q", len(content)))
+        value.update(content)
+    return b"sha256-tree-v1:" + value.hexdigest().encode("ascii")
+
+
+def plan_parallel_pin(parallel, changes):
+    launcher, plugin, before = parallel
+    expected = read_package(plugin, include_cache=True)
+    if parallel_digest(expected) != PIN.search(before)[2]:
+        raise ValueError(f"MiniMax Parallel's current files do not match its approved digest: {plugin}")
+    for change in changes:
+        relative = change.path.relative_to(plugin).as_posix()
+        if change.after is None:
+            expected.pop(relative)
+        else:
+            expected[relative] = change.after
+    digest = parallel_digest(expected)
+    return Change(launcher, before, PIN.sub(lambda match: match[1] + digest, before)), digest
+
+
+def codex_cache_matches(registered, payload, requested_version):
+    if registered is None:
+        return False
+    from install import MARKETPLACE, PLUGIN_ID
+
+    root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    cache = root / "plugins/cache" / MARKETPLACE / "minimax-design" / requested_version
+    if not cache.is_dir() or any(read_file(cache / name) != data for name, data in payload.items()):
+        return False
+    output = subprocess.check_output(["codex", "plugin", "list", "--marketplace", MARKETPLACE, "--json"], encoding="utf-8")
+    return any(entry["pluginId"] == PLUGIN_ID and entry["enabled"] and entry["version"] == requested_version
+               for entry in json.loads(output)["installed"])
+
+
+def deploy(root, registered, launcher, args, activate_codex):
+    started = perf_counter()
+    storage = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "MiniMaxDesign/installer"
+    source = root / PLUGIN
+    release = read_package(source)
+    # The standalone Codex installer may already have selected the local uv launcher.
+    # Use the same local package baseline when the same release is read from an archive.
+    manifest_name = ".mcp.json"
+    config = json.loads(release[manifest_name])
+    server = config["mcpServers"]["minimax-design-compute"]
+    if server.get("command") in {"uv", "uvw"} and server["command"] != launcher:
+        server["command"] = launcher
+        release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
+    requested = version(release)
+    canonical = storage / "releases" / (requested + ".zip")
+    available = {version(files): files for files in (read_package(path / PLUGIN) for path in args.previous)}
+    existing = read_file(canonical)
+    if existing is not None and unzip(existing) != release:
+        raise ValueError(f"Release {requested} already has a different canonical package in {canonical}")
+    preference = storage / "parallel-launcher.txt"
+    parallel_path = args.parallel_launcher
+    if parallel_path is None and preference.is_file():
+        parallel_path = Path(preference.read_text(encoding="utf-8").strip())
+    parallel = parallel_configuration(parallel_path) if parallel_path is not None else None
+    codex_root = registered or root
+    home = Path.home()
+    targets = {"Codex source": codex_root / PLUGIN,
+               "Antigravity": home / ".gemini/config/plugins/minimax-design",
+               "MiniMax Code": home / ".minimax/plugins/minimax-design"}
+    if parallel is not None:
+        targets["MiniMax Parallel"] = parallel[1]
+    planned = {}
+    codex_expected = {}
+    for name, path in targets.items():
+        current = read_package(path)
+        previous = {}
+        if current:
+            old = version(current)
+            if old == requested:
+                previous = None
+            else:
+                if old not in available:
+                    baseline = read_file(storage / "releases" / (old + ".zip"))
+                    available[old] = unzip(baseline) if baseline is not None else source_baseline(root, old)
+                previous = available[old]
+                if previous is None:
+                    raise ValueError(f"Supply the unpacked {old} release with --previous to update {name}.")
+        planned[name] = changes_for(path, current, release, previous, launcher if name == "Codex source" else None)
+        effective = check_release_core(path, current, release, planned[name])
+        if name == "Codex source":
+            codex_expected = effective
+    parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
+                    if parallel is not None and (planned["MiniMax Parallel"] or args.parallel_launcher) else None)
+    codex_needed = not codex_cache_matches(registered, codex_expected, requested)
+    receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
+               "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
+    if args.dry_run:
+        print(json.dumps(receipt, indent=2))
+        return
+    written = []
+
+    def apply(change):
+        if change.before == change.after:
+            return
+        if read_file(change.path) != change.before:
+            raise ValueError(f"File changed during installation: {change.path}")
+        replace(change.path, change.after)
+        written.append(change)
+
+    try:
+        for changes in planned.values():
+            for change in changes:
+                apply(change)
+        if parallel_pin is not None:
+            change, digest = parallel_pin
+            if parallel_digest(read_package(parallel[1], include_cache=True)) != digest:
+                raise ValueError("MiniMax Parallel's installed files differ from its planned digest")
+            apply(change)
+        if codex_needed:
+            activate_codex(codex_root, registered)
+        if existing is None:
+            apply(Change(canonical, None, archive(release)))
+        if args.parallel_launcher is not None:
+            apply(Change(preference, read_file(preference), (str(parallel[0]) + "\n").encode()))
+    except BaseException:
+        for change in reversed(written):
+            replace(change.path, change.before)
+        raise
+    receipt["elapsed_seconds"] = round(perf_counter() - started, 3)
+    print(json.dumps(receipt, indent=2))

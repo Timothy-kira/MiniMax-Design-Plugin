@@ -1,0 +1,136 @@
+"""Regression checks for the release archive updater and installed host overlays."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import install_hosts as installers
+
+
+class HostInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.release = self.root / "unpacked-release"
+        self.previous = self.root / "previous-release"
+        self.marketplace = self.root / "marketplace"
+        self.cache = self.home / ".codex"
+        self.storage = self.root / "state"
+        self.patches = (
+            patch.object(Path, "home", return_value=self.home),
+            patch.dict(installers.os.environ, {"LOCALAPPDATA": str(self.storage), "CODEX_HOME": str(self.cache)}),
+        )
+        for context in self.patches:
+            context.start()
+            self.addCleanup(context.stop)
+        self.write_release(self.release, "0.1.46")
+        self.write_release(self.previous, "0.1.45")
+        self.targets = (
+            self.marketplace / installers.PLUGIN,
+            self.home / ".gemini/config/plugins/minimax-design",
+            self.home / ".minimax/plugins/minimax-design",
+        )
+        for target in self.targets:
+            shutil.copytree(self.previous / installers.PLUGIN, target)
+        self.args = SimpleNamespace(previous=[self.previous], parallel_launcher=None, dry_run=False)
+
+    def write_release(self, root, version):
+        plugin = root / installers.PLUGIN
+        for name in installers.MANIFESTS:
+            path = plugin / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"name": "minimax-design", "version": version}), encoding="utf-8")
+        for name in installers.CORE_FILES:
+            (plugin / name).write_text(f"RELEASE = '{version}'\n", encoding="utf-8")
+        source = {"mcpServers": {"minimax-design-compute": {"command": "uvw"}}}
+        (plugin / ".mcp.json").write_text(json.dumps(source), encoding="utf-8")
+        (plugin / "mcp_config.json").write_text("{}", encoding="utf-8")
+
+    def deploy(self, activate):
+        output = StringIO()
+        with redirect_stdout(output):
+            installers.deploy(self.release, self.marketplace, "uvw", self.args, activate)
+        return json.loads(output.getvalue())
+
+    def test_unpacked_release_updates_existing_marketplace_and_keeps_host_config(self):
+        local = b'{"command": "private launch path"}\n'
+        configuration = self.targets[1] / "mcp_config.json"
+        configuration.write_bytes(local)
+        (self.release / installers.PLUGIN / "mcp_config.json").write_text('{"new": true}', encoding="utf-8")
+        calls = []
+
+        def activate(path, existing):
+            calls.append((path, existing))
+            target = self.cache / "plugins/cache/minimax-design-local/minimax-design/0.1.46"
+            shutil.copytree(path / installers.PLUGIN, target)
+
+        self.args.dry_run = True
+        cold = self.deploy(activate)
+        self.assertGreater(cold["changed_files"]["Antigravity"], 0)
+        self.assertEqual(calls, [])
+        self.assertFalse(self.storage.exists())
+        self.args.dry_run = False
+        updated = self.deploy(activate)
+        self.assertTrue(updated["codex_registration"])
+        self.assertEqual(calls, [(self.marketplace, self.marketplace)])
+        self.assertEqual(configuration.read_bytes(), local)
+        for target in self.targets:
+            self.assertEqual(installers.version(installers.read_package(target)), "0.1.46")
+        self.assertTrue((self.storage / "MiniMaxDesign/installer/releases/0.1.46.zip").exists())
+
+        installed = {"installed": [{"pluginId": "minimax-design@minimax-design-local",
+                                   "enabled": True, "version": "0.1.46"}]}
+        self.args.previous = []
+        with patch.object(subprocess, "check_output", return_value=json.dumps(installed)):
+            warm = self.deploy(activate)
+        self.assertFalse(warm["codex_registration"])
+        self.assertEqual(set(warm["changed_files"].values()), {0})
+        self.assertEqual(len(calls), 1)
+
+    def test_failed_codex_registration_rolls_back_three_hosts(self):
+        prior = [installers.read_package(target) for target in self.targets]
+
+        def activate(path, existing):
+            raise subprocess.CalledProcessError(1, ["codex", "plugin", "add"])
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.deploy(activate)
+        self.assertEqual([installers.read_package(target) for target in self.targets], prior)
+
+    def test_same_version_detects_missing_runtime_payload(self):
+        corrupt = self.targets[1] / "managed_cli.py"
+        corrupt.unlink()
+        self.release = self.previous
+        with self.assertRaisesRegex(ValueError, "Installed code differs.*managed_cli.py"):
+            self.deploy(lambda path, existing: self.fail("installation unexpectedly started"))
+
+    def test_parallel_launcher_pin_includes_untracked_host_files_and_ignores_stale_approval(self):
+        plugin = self.targets[1]
+        cache = plugin / "__pycache__/local.pyc"
+        cache.parent.mkdir()
+        cache.write_bytes(b"local compiled file")
+        launcher = self.root / "launcher.cmd"
+        contents = installers.read_package(plugin, include_cache=True)
+        original_digest = installers.parallel_digest(contents)
+        original = b"set MINIMAX_DESIGN_PARALLEL_READS_DIGEST=" + original_digest
+        runtime = plugin / "managed_cli.py"
+        change = installers.Change(runtime, runtime.read_bytes(), b"updated runtime")
+        pin, expected = installers.plan_parallel_pin((launcher, plugin, original), [change])
+        self.assertNotEqual(expected, original_digest)
+        self.assertTrue(pin.after.endswith(expected))
+        runtime.write_bytes(change.after)
+        self.assertEqual(expected, installers.parallel_digest(installers.read_package(plugin, include_cache=True)))
+        with self.assertRaisesRegex(ValueError, "approved digest"):
+            installers.plan_parallel_pin((launcher, plugin, original), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

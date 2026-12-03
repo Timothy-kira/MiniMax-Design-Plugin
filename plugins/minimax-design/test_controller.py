@@ -352,6 +352,7 @@ class ControllerTests(unittest.TestCase):
                             executable="/opt/colab/bin/colab")
         with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
               patch.object(controller.managed_cli, "supports", return_value=True) as native_available,
+              patch.object(provider, "_run_process", create=True),
               patch.object(controller.managed_cli, "WSLExecCLI", return_value=provider) as wsl_cli,
               patch.object(controller, "notify")):
             reply = server.dispatch({"method": "tools/call", "params": {"name": "plan_video", "arguments": {
@@ -744,6 +745,7 @@ class ControllerTests(unittest.TestCase):
         controller.save(self.job / "bound-cli.json", {"version": "legacy"})
         with (patch.object(controller, "backend", return_value=(self.accounts, provider, self.pool)),
               patch.object(controller.managed_cli, "supports", return_value=True) as native_available,
+              patch.object(provider, "_run_process", create=True),
               patch.object(controller.managed_cli, "WSLExecCLI", return_value=provider) as wsl_cli):
             self.assertIs(controller.identity(plan, self.job)[1], provider)
             self.profile["executable"] = "/different/bin/colab"

@@ -79,6 +79,15 @@ class ConfiguredWSLExecTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertIs(managed_cli.configured(self.legacy, {**self.profile, **changes}), self.legacy)
 
+    def test_older_transport_can_still_execute_read_only_commands(self):
+        def run_colab(account, argv, timeout_seconds=60, stdin=None, on_output=None):
+            return {"stdout": account + " " + " ".join(argv)}
+
+        self.legacy.run_colab = run_colab
+        self.assertEqual(self.client.run_colab("owned", ["whoami"]), {"stdout": "owned whoami"})
+        without_process_adapter = SimpleNamespace(run_colab=run_colab)
+        self.assertIs(managed_cli.configured(without_process_adapter, self.profile), without_process_adapter)
+
     def test_system_bootstrap_preserves_an_official_cli_launcher_outside_a_venv(self):
         with tempfile.TemporaryDirectory() as folder:
             cli = str(Path(folder) / "bin" / "colab")

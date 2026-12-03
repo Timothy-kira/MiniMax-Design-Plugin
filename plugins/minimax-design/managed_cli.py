@@ -131,7 +131,9 @@ def wsl_exec_supported(profile):
 
 
 def configured(legacy, profile):
-    return WSLExecCLI(legacy) if wsl_exec_supported(profile) else legacy
+    if wsl_exec_supported(profile) and callable(getattr(legacy, "_run_process", None)):
+        return WSLExecCLI(legacy)
+    return legacy
 
 
 class WSLExecCLI:
@@ -140,8 +142,10 @@ class WSLExecCLI:
 
     def run_colab(self, account, argv, timeout_seconds=60, stdin=None, on_output=None, allocation_id=None):
         if not argv or argv[0] != "exec" or allocation_id is not None:
-            return self.legacy.run_colab(account, argv, timeout_seconds=timeout_seconds,
-                                         stdin=stdin, on_output=on_output, allocation_id=allocation_id)
+            options = {"timeout_seconds": timeout_seconds, "stdin": stdin, "on_output": on_output}
+            if allocation_id is not None:
+                options["allocation_id"] = allocation_id
+            return self.legacy.run_colab(account, argv, **options)
         profile = self.legacy.colab_accounts.resolve(account)
         if not wsl_exec_supported(profile):
             return self.legacy.run_colab(account, argv, timeout_seconds=timeout_seconds,
