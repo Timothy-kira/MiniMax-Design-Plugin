@@ -66,6 +66,12 @@
       }
     ]
   },
+  "cleanup": {
+    "exports": [],
+    "intermediates": [],
+    "keep": [],
+    "snapshots": []
+  },
   "output": {
     "path": "exports/edit-A.mp4"
   }
