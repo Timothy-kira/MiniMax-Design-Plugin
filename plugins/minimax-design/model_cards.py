@@ -24,6 +24,10 @@ ASSET_DIRS = {"diffusion_models", "checkpoints", "text_encoders", "vae", "loras"
 MEDIA_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm",
                ".mp3", ".wav", ".flac", ".m4a"}
 IMAGE_TYPES = {".png", ".jpeg", ".jpg", ".webp"}
+AUDIO_TYPES = {".mp3", ".wav", ".flac", ".m4a"}
+H3_REFERENCE_MODES = {"r2v-images", "r2v-1080"}
+H3_1080_OUTPUT = (1920, 1080)
+H3_1080_CANVAS = (1920, 1088)
 
 
 if os.name == "nt":
@@ -95,7 +99,7 @@ def validate_card(card):
     if not card.get("native_h3"):
         graph = card.get("graph")
         validate_graph(graph, str(card.get("output_node", "")))
-    if card.get("native_h3") and card.get("mode") not in {"t2v", "i2v", "r2v-images"}:
+    if card.get("native_h3") and card.get("mode") not in {"t2v", "i2v", *H3_REFERENCE_MODES}:
         raise ValueError("Unknown native H3 card mode")
     ids = set()
     for variant in card["variants"]:
@@ -134,6 +138,19 @@ def validate_graph(graph, output_node):
 
 def load_model_cards(root):
     cards = {c["id"]: validate_card(c) for c in read_json(HERE / "default_cards.json")}
+    base = cards["h3-r2v"]
+    h3_1080 = {
+        **base,
+        "id": "h3-r2v-1080",
+        "mode": "r2v-1080",
+        "limits": {**base["limits"], "max_pixels": H3_1080_CANVAS[0] * H3_1080_CANVAS[1]},
+        "variants": [
+            {**variant, "min_vram_gib": 72, "gpus": ["H100", "G4"]}
+            for variant in base["variants"] if variant["id"] in {"full-bf16", "pruned-bf16"}
+        ],
+        "loras": {},
+    }
+    cards[h3_1080["id"]] = validate_card(h3_1080)
     for manifest in sorted((root / "cards").glob("*.json")):
         card = validate_card(read_json(manifest))
         cards[card["id"]] = card
@@ -309,7 +326,8 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
     unet = add("UNETLoader", unet_name=names["unet"], weight_dtype="default")
     clip = add("CLIPLoader", clip_name=names["clip"], type="minimax", device="default")
     video_vae = add("VAELoader", vae_name=names["video_vae"])
-    audio_vae = add("VAELoader", vae_name=names["audio_vae"]) if not mute else None
+    audio_refs = sorted(key for key in refs if key.startswith("audio_"))
+    audio_vae = add("VAELoader", vae_name=names["audio_vae"]) if not mute or audio_refs else None
     for name, strength in loras:
         unet = add("LoraLoaderModelOnly", model=unet, lora_name=name, strength_model=strength)
     inputs = {}
@@ -317,9 +335,14 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
         inputs["first_frame"] = add("LoadImage", image=refs["first_frame"])
         if "last_frame" in refs:
             inputs["last_frame"] = add("LoadImage", image=refs["last_frame"])
-    if mode == "r2v-images":
-        for i in range(len(refs)):
-            inputs[f"ref_images.ref_image_{i}"] = add("LoadImage", image=refs[f"image_{i+1}"])
+    if mode in H3_REFERENCE_MODES:
+        image_refs = sorted(key for key in refs if key.startswith("image_"))
+        for index, key in enumerate(image_refs):
+            inputs[f"ref_images.ref_image_{index}"] = add("LoadImage", image=refs[key])
+        for index, key in enumerate(audio_refs):
+            inputs[f"ref_audios.ref_audio_{index}"] = add("LoadAudio", audio=refs[key])
+        if audio_refs:
+            inputs["audio_vae"] = audio_vae
         if tail_file:
             previous = add("LoadVideo", file=tail_file)
             inputs["ref_videos.ref_video_0"] = add("GetVideoComponents", video=previous)
@@ -343,6 +366,10 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
     latent = add("SamplerCustomAdvanced", guider=guider, sampler=sampler, sigmas=sigmas,
                  noise=noise, latent_image=[condition[0], 1])
     images = add("VAEDecode", samples=latent, vae=video_vae)
+    if mode == "r2v-1080":
+        output_width, output_height = H3_1080_OUTPUT
+        images = add("ImageCrop", image=images, width=output_width, height=output_height,
+                     x=0, y=(height - output_height) // 2)
     video_inputs = {"images": images, "fps": 24}
     if not mute:
         video_inputs["audio"] = add("VAEDecodeAudio", samples=latent, vae=audio_vae)
@@ -374,10 +401,18 @@ def bind(value, values):
 def make_plan(root, args, settings):
     card = load_cards(root)[args.get("card", "h3-t2v")]
     ranges = card.get("limits", {"max_seconds": 15, "max_pixels": 768 * 1360})
-    width, height = args.get("width", 480), args.get("height", 864)
-    if any(type(x) is not int or x < 32 or x % 32 for x in (width, height)):
-        raise ValueError("Width and height must be positive multiples of 32")
-    if width * height > ranges["max_pixels"]:
+    is_h3_1080 = card.get("native_h3") and card["mode"] == "r2v-1080"
+    default_width, default_height = H3_1080_OUTPUT if is_h3_1080 else (480, 864)
+    width, height = args.get("width", default_width), args.get("height", default_height)
+    if is_h3_1080:
+        if any(type(x) is not int for x in (width, height)) or (width, height) != H3_1080_OUTPUT:
+            raise ValueError("The native 1080p card delivers fixed 1920x1080 landscape video")
+        canvas_width, canvas_height = H3_1080_CANVAS
+    else:
+        if any(type(x) is not int or x < 32 or x % 32 for x in (width, height)):
+            raise ValueError("Width and height must be positive multiples of 32")
+        canvas_width, canvas_height = width, height
+    if canvas_width * canvas_height > ranges["max_pixels"]:
         raise ValueError("Duration or resolution exceeds the selected card's limits")
     audio_mode = args.get("audio_mode", "generated")
     if audio_mode not in ("generated", "mute"):
@@ -392,7 +427,8 @@ def make_plan(root, args, settings):
     continuation = args.get("continuation", "independent")
     if continuation not in ("independent", "previous_tail"):
         raise ValueError("continuation must be independent or previous_tail")
-    if continuation == "previous_tail" and not (is_batch and card.get("native_h3") and card["mode"] == "r2v-images"):
+    if continuation == "previous_tail" and not (
+            is_batch and card.get("native_h3") and card["mode"] in H3_REFERENCE_MODES):
         raise ValueError("previous_tail requires a batch on the native H3 reference-to-video card")
     if is_batch:
         if {"prompt", "seconds"}.intersection(args):
@@ -459,6 +495,15 @@ def make_plan(root, args, settings):
                 or set(refs) != {f"image_{i+1}" for i in range(len(refs))}
                 or any(PurePosixPath(name).suffix not in IMAGE_TYPES for name in refs.values())):
             raise ValueError("Reference video requires one to nine images numbered image_1, image_2, …")
+        if is_h3_1080:
+            images = {key for key in refs if key.startswith("image_")}
+            audio = refs.keys() - images
+            if (not 1 <= len(images) <= 9 or images != {f"image_{i+1}" for i in range(len(images))}
+                    or any(PurePosixPath(refs[key]).suffix not in IMAGE_TYPES for key in images)):
+                raise ValueError("Native 1080p needs one to nine images numbered image_1, image_2, …")
+            if (len(audio) > 3 or audio != {f"audio_{i+1}" for i in range(len(audio))}
+                    or any(PurePosixPath(refs[key]).suffix not in AUDIO_TYPES for key in audio)):
+                raise ValueError("Native 1080p accepts up to three audio files numbered audio_1, audio_2, …")
     gpus = args.get("gpus", settings.get("gpus", ["H100", "G4", "A100", "L4"]))
     if not gpus or len(gpus) != len(set(gpus)) or any(g not in GPU_MEMORY for g in gpus):
         raise ValueError("Provide ordered, unique supported Colab GPU names")
@@ -515,7 +560,7 @@ def make_plan(root, args, settings):
                 if args.get("bindings"):
                     raise ValueError("Custom graph bindings require a custom card")
                 graph, output_node = native_graph(
-                    card["mode"], width, height, shot["frames"], shot["seed"], shot["prompt"], names,
+                    card["mode"], canvas_width, canvas_height, shot["frames"], shot["seed"], shot["prompt"], names,
                     [(names[f"lora.{k}"], s) for k, s in requested_loras.items()], steps, refs,
                     mute=audio_mode == "mute", tail_file=tail_file)
             else:

@@ -96,7 +96,12 @@ expose("register_lora", controller.register_lora, "Register a local or Hugging F
        {"card_id": STR, "lora_id": STR, "variants": {"type": "array", "items": STR}, "replace": BOOL,
         "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "steps": INT},
        ["card_id", "lora_id", "variants"])
-expose("plan_video", controller.plan_video, "Freeze a local plan with assets, LoRAs and GPU candidates. Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. preflight_only checks hardware and storage.",
+expose("plan_video", controller.plan_video,
+       "Freeze a local plan with assets, LoRAs and GPU candidates. Choose h3-r2v-1080 for experimental native "
+       "1920x1080 landscape delivery with image_1 through image_9 and optional audio_1 through audio_3 references. "
+       "Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. "
+       "Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. "
+       "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": list(controller.RUNTIME_SHAPES)},
         "audio_mode": {"type": "string", "enum": ["generated", "mute"]},

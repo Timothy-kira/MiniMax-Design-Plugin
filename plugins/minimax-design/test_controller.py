@@ -264,6 +264,82 @@ class ControllerTests(unittest.TestCase):
         for segment in (first, second):
             self.assertFalse(any(node["class_type"] == "VAEDecodeAudio" for node in segment["graph"].values()))
 
+    def test_h3_1080_crops_output_and_binds_voice_references_in_continuous_takes(self):
+        references = {}
+        for name, extension in (("audio_2", "wav"), ("image_1", "png"), ("audio_1", "wav")):
+            source = self.root / f"{name}.{extension}"
+            source.write_bytes(name.encode())
+            references[name] = str(source)
+        plan = self.plan(card="h3-r2v-1080", references=references, takes=2,
+                         continuation="previous_tail", gpus=["H100", "G4", "A100", "L4"],
+                         segments=[{"id": "first", "prompt": "Open the door with <Audio 1>", "seconds": 15},
+                                   {"id": "second", "prompt": "Answer with <Audio 2>", "seconds": 15}])
+        self.assertEqual((plan["width"], plan["height"]), (1920, 1080))
+        self.assertEqual({(item["variant"], item["gpu"], item["min_vram_gib"]) for item in plan["candidates"]},
+                         {(variant, gpu, 72) for variant in ("full-bf16", "pruned-bf16") for gpu in ("H100", "G4")})
+        self.assertEqual([(item["edit_frames"], item["frames"]) for item in plan["segments"]], [(360, 362)] * 4)
+        for candidate in plan["candidates"]:
+            by_path = {upload["local_path"]: upload["name"] for upload in candidate["uploads"]}
+            for first, second in zip(candidate["segments"][::2], candidate["segments"][1::2]):
+                self.assertNotIn("previous_tail", first)
+                self.assertEqual(second["previous_tail"]["end_frame"], 360)
+                for segment in (first, second):
+                    graph = segment["graph"]
+                    condition = next(node["inputs"] for node in graph.values()
+                                     if node["class_type"] == "MiniMaxH3ReferenceToVideo")
+                    self.assertEqual((condition["width"], condition["height"], condition["length"]), (1920, 1088, 362))
+                    for index, key in enumerate(("audio_1", "audio_2")):
+                        loader = graph[condition[f"ref_audios.ref_audio_{index}"][0]]
+                        self.assertEqual(loader["class_type"], "LoadAudio")
+                        self.assertEqual(loader["inputs"]["audio"], by_path[references[key]])
+                    output = graph[segment["output_node"]]
+                    create = graph[output["inputs"]["video"][0]]["inputs"]
+                    self.assertEqual(graph[create["audio"][0]]["class_type"], "VAEDecodeAudio")
+                    self.assertEqual(graph[create["audio"][0]]["inputs"]["vae"], condition["audio_vae"])
+                    crop = graph[create["images"][0]]
+                    self.assertEqual(crop["class_type"], "ImageCrop")
+                    self.assertEqual({k: crop["inputs"][k] for k in ("width", "height", "x", "y")},
+                                     {"width": 1920, "height": 1080, "x": 0, "y": 4})
+                self.assertTrue(any(node["class_type"] == "MiniMaxH3AddGuide"
+                                    for node in second["graph"].values()))
+
+    def test_h3_1080_can_mute_output_while_conditioning_on_one_voice(self):
+        picture, voice = self.root / "ref.png", self.root / "voice.wav"
+        picture.write_bytes(b"image")
+        voice.write_bytes(b"audio")
+        for has_audio in (False, True):
+            with self.subTest(has_audio=has_audio):
+                references = {"image_1": str(picture)}
+                if has_audio:
+                    references["audio_1"] = str(voice)
+                plan = self.plan(card="h3-r2v-1080", references=references, audio_mode="mute", gpus=["G4"])
+                graph = plan["candidates"][0]["graph"]
+                condition = next(node["inputs"] for node in graph.values()
+                                 if node["class_type"] == "MiniMaxH3ReferenceToVideo")
+                self.assertEqual("audio_vae" in condition, has_audio)
+                self.assertEqual("ref_audios.ref_audio_0" in condition, has_audio)
+                self.assertFalse(any(node["class_type"] == "VAEDecodeAudio" for node in graph.values()))
+                create = next(node["inputs"] for node in graph.values() if node["class_type"] == "CreateVideo")
+                self.assertNotIn("audio", create)
+
+    def test_h3_1080_does_not_change_older_card_limits_or_reference_contract(self):
+        picture, voice = self.root / "ref.png", self.root / "voice.wav"
+        picture.write_bytes(b"image")
+        voice.write_bytes(b"audio")
+        refs = {"image_1": str(picture)}
+        with self.assertRaisesRegex(ValueError, "selected card's limits"):
+            self.plan(card="h3-r2v", references=refs, width=1920, height=1088)
+        with self.assertRaisesRegex(ValueError, "Reference video requires"):
+            self.plan(card="h3-r2v", references={**refs, "audio_1": str(voice)})
+        with self.assertRaisesRegex(ValueError, "fixed 1920x1080"):
+            self.plan(card="h3-r2v-1080", references=refs, width=1920, height=1088)
+        with self.assertRaisesRegex(ValueError, "No selected GPU"):
+            self.plan(card="h3-r2v-1080", references=refs, gpus=["A100"])
+        with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
+            self.plan(card="h3-r2v-1080", references={**refs, "audio_2": str(voice)})
+        with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
+            self.plan(card="h3-r2v-1080", references={**refs, "audio_1": str(picture)})
+
     def test_h3_single_clip_defaults_to_three_seeded_outputs(self):
         plan = make_plan(self.root, {"prompt": "Open the door", "seed": 42}, {})
         self.assertEqual(plan["takes"], 3)
