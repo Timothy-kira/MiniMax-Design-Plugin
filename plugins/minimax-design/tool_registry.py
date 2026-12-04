@@ -22,6 +22,23 @@ BOOL = {"type": "boolean"}
 INT = {"type": "integer"}
 NUM = {"type": "number"}
 DICT = {"type": "object"}
+MUSIC_ICON = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": "Absolute path to a transparent PNG. Defaults to the bundled outlined note."},
+        "intervals": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0}},
+            "description": "Display windows in playback-relative seconds, start included and end excluded.",
+        },
+        "x": {"type": "integer", "minimum": 0},
+        "y": {"type": "integer", "minimum": 0},
+        "width": {"type": "integer", "minimum": 1},
+    },
+    "required": ["intervals", "x", "y", "width"],
+    "additionalProperties": False,
+}
 CLI_TRANSPORT = {"type": "string", "enum": list(controller.CLI_TRANSPORTS)}
 QUEUE_HOOK = {"type": "string", "enum": list(controller.QUEUE_HOOK_MODES)}
 TEXT_LIST = {"type": "array", "items": STR}
@@ -234,17 +251,20 @@ expose("approve_dialogue_draft", editorial_tools.approve_dialogue_draft,
        {"draft": STR, "review_sha256": STR, "decisions": OBJECT_LIST, "user_request": STR, "output": STR},
        ["draft", "review_sha256", "decisions", "user_request", "output"])
 expose("approve_subtitle_export", editorial_tools.approve_subtitle_export,
-       "Record human approval of this exact ASS file and source video after preview review.",
-       {"source": STR, "ass": STR, "user_request": STR, "output": STR, "dialogue_approval": STR},
+       "Record human approval of this exact ASS file, source video, and optional music icon after preview review.",
+       {"source": STR, "ass": STR, "user_request": STR, "output": STR, "dialogue_approval": STR,
+        "music_icon": MUSIC_ICON},
        ["source", "ass", "user_request", "output"])
 expose("burn_approved_subtitles", editorial_tools.burn_approved_subtitles,
-       "Verify the approved ASS and source fingerprint, then burn subtitles once into a new MP4.",
+       "Verify the approved ASS, source and optional music icon, then burn the approved overlays into a new MP4.",
        {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT},
        ["source", "ass", "approval", "output"])
 expose("export_edit_subtitles", media_tools.export_subtitles,
        "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles. "
-       "Keep the original audio stream and record the request separately from exact-text approval.",
-       {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT},
+       "Keep the original audio stream and record the request separately from exact-text approval. "
+       "An optional standalone music note can appear during multiple windows without a song title.",
+       {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT,
+        "music_icon": MUSIC_ICON},
        ["source", "ass", "output", "user_request"])
 
 expose("find_local_assets", local_assets.search,

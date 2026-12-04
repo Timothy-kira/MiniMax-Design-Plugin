@@ -176,7 +176,7 @@ def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
 
 
-def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None):
+def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None, music_icon=None):
     """Burn captions for a direct local edit request, without a review receipt."""
     if not isinstance(user_request, str) or not user_request.strip():
         raise ValueError("Provide the user's request to add subtitles")
@@ -186,6 +186,8 @@ def export_subtitles(source, ass, output, user_request, encoder="auto", video_st
     args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
+    if music_icon is not None:
+        args.extend(["--music-icon", json.dumps(music_icon, allow_nan=False)])
     return run_media_tool("burn_subtitles.py", args)
 
 

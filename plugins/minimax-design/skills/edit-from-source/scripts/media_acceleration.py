@@ -27,10 +27,27 @@ PROXY_OPTIONS = {
     "h264_videotoolbox": ["-q:v", "52", "-allow_sw", "0"],
     "h264_vaapi": ["-rc_mode", "VBR", "-b:v", "1400k"],
 }
+SUBTITLE_WORKLOADS = {"subtitle", "subtitle+overlay", "subtitle-export", "subtitle-export+overlay"}
+OVERLAY_WORKLOADS = {"overlay", "subtitle+overlay", "subtitle-export+overlay"}
 SUBTITLE_EXPORT_OPTIONS = {
-    "libx264": ["-preset", "fast", "-crf", "16"],
-    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
+    "libx264": ["-preset", "fast", "-crf", "14"],
+    "h264_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "15", "-b:v", "0"],
+    "h264_qsv": ["-global_quality", "15"],
+    "h264_amf": ["-quality", "balanced", "-rc", "cqp", "-qp_i", "14", "-qp_p", "16"],
+    "h264_videotoolbox": ["-q:v", "75", "-allow_sw", "0"],
+    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "15"],
 }
+
+
+def subtitle_filter(filename):
+    # Exact 2x nearest-neighbor expansion and area reduction preserve unpainted
+    # pixels at the original size. libass paints every layer on the 2x grid.
+    return (
+        f"scale=2*iw:2*ih:flags=neighbor,ass=filename={filename},"
+        "scale=iw/2:ih/2:flags=area"
+    )
+
+
 SAMPLE_ASS = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1920
@@ -235,7 +252,7 @@ def build_routes(requested, workload, codec_options, threads):
         options = codec_options[name]
         if workload == "proxy":
             options = PROXY_OPTIONS[name]
-        elif workload == "subtitle-export":
+        elif workload in SUBTITLE_WORKLOADS:
             options = SUBTITLE_EXPORT_OPTIONS.get(name, options)
         pixel_format = "vaapi" if name == "h264_vaapi" else "yuv420p"
         out = ["-c:v", name, *options]
@@ -380,10 +397,10 @@ def _measure(
         filters = ["setpts=PTS-STARTPTS"]
         if workload == "proxy":
             filters.append(PROXY_SCALE)
-        if workload in ("subtitle", "subtitle+overlay", "subtitle-export"):
+        if workload in SUBTITLE_WORKLOADS:
             (stage / "sample.ass").write_text(SAMPLE_ASS, encoding="utf-8")
-            filters.append("ass=sample.ass")
-        if workload in ("overlay", "subtitle+overlay"):
+            filters.append(subtitle_filter("sample.ass"))
+        if workload in OVERLAY_WORKLOADS:
             # Use the actual overlay filter with a small synthetic still.
             inputs = [
                 "-f",
@@ -521,6 +538,8 @@ def calibrated_routes(
             length,
             [vars(route) for route in routes],
         ]
+        if workload in SUBTITLE_WORKLOADS:
+            key.append(subtitle_filter("sample.ass"))
         profile_id = hashlib.sha256(
             json.dumps(key, sort_keys=True).encode()
         ).hexdigest()

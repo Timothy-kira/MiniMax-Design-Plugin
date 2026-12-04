@@ -323,8 +323,8 @@ def _file_sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def approve_subtitle_export(source, ass, user_request, output, dialogue_approval=None):
-    """Capture approval for the exact source media and reviewed final ASS bytes."""
+def approve_subtitle_export(source, ass, user_request, output, dialogue_approval=None, music_icon=None):
+    """Capture approval for the exact source media, final ASS and optional music icon."""
     user_request = _user_grant(user_request)
     source_path = _absolute(source).resolve(strict=True)
     captions_path = _absolute(ass).resolve(strict=True)
@@ -341,6 +341,16 @@ def approve_subtitle_export(source, ass, user_request, output, dialogue_approval
                 or dialogue.get("status") != "approved" or not dialogue.get("draft_sha256")):
             raise ValueError("Choose the approved dialogue file, not the draft or its review list")
         receipt["dialogue_approval"] = {"path": str(dialogue_path), "sha256": _sha(data)}
+    if music_icon is not None:
+        if not isinstance(music_icon, dict):
+            raise ValueError("Provide the reviewed music icon settings")
+        icon = music_icon.copy()
+        if "path" in icon:
+            icon_path = _absolute(icon["path"]).resolve(strict=True)
+            icon["path"] = str(icon_path)
+        else:
+            icon_path = media_tools.SCRIPTS.parent / "assets/outlined-music-note.png"
+        receipt["music_icon"] = {**icon, "sha256": _file_sha(icon_path)}
     return {**receipt, "output": _new_json(output, receipt)}
 
 

@@ -37,7 +37,7 @@ python scripts/fast_media.py remux-audio "picture-lock.mp4" "final-mix.wav" "exp
 - `extract_edit_dialogue` 需要本地 faster-whisper 模型目录和机器转写缓存目录。传 `script` 读取分镜或剧本 Markdown 里的已写对白。分镜的秒点给匹配限定优先范围，对不上时查看差异，成片时间使用实际录音中的词时间。已识别的原声草稿与稿件比对分别保存，改稿不触发同一份音频重新识别。
 - `align_edit_timeline` 可直接读取本工程已有字幕。传 `reference_project` 可从核准的旧版时间回到原片时间，再对齐新版的入点、出点和落点。只有一条独立导出的原速片段时，用 `match_edit_clip` 定位一段唯一、可验证的原声；它的 `receipt` 可作为 `matched_receipt` 使用，同时传原片的 `matched_source` ID。若声音重混或原片对不上，改用可靠的工程剪点。
 - 对齐 BGM 时，`tracks` 选择 `bgm` 或 `both`。用 `follow-picture` 将各音乐位置随留用画面平移，用 `continuous` 让同一音乐铺轨贯穿拼接。相同歌曲、音轨和增益的连续区间可合并，删除只属于两个预览片段边缘的淡变。手工标注的实际淡变及跨曲重叠继续保留。输出中的 `fades_before_trim` 用音乐原文件的秒数，先在音乐源应用这些淡变，再按该条目的 `in`、`out` 裁剪，避免在半截淡变处重新从静音起步。结果另存为 JSON，审阅后作为新版工程的剪辑决定。
-- `burn_subtitles.py` 一次完成整段 ASS 烧录和原音轨流复制，使用当前媒体的色彩标签。用 `subtitle_review.py` 批量抽边界帧和核对输出画面及音频包。需要 PyAV 和 Pillow。取片段原声定位时需要 NumPy。宿主自己的 Python 缺少可选媒体库时，插件会检查 PATH 里的 Python，也可用 `MINIMAX_MEDIA_PYTHON` 指定。纯时间轴重排使用现有项目与字幕，不调用识别模型。
+- `burn_subtitles.py` 一次完成整段 ASS 烧录和原音轨流复制，使用当前媒体的色彩标签。整段及分段 ASS 烧录都会在两倍像素网格排字，按面积缩回原尺寸，再直接编码。高质量编码参数随实际选用的 CPU 或 GPU 路线应用。双语行各自居中时，使用居中对齐和相同的中心横坐标。用 `subtitle_review.py` 批量抽边界帧和核对输出画面及音频包。需要 PyAV 和 Pillow。取片段原声定位时需要 NumPy。宿主自己的 Python 缺少可选媒体库时，插件会检查 PATH 里的 Python，也可用 `MINIMAX_MEDIA_PYTHON` 指定。纯时间轴重排使用现有项目与字幕，不调用识别模型。
 
 ```text
 python scripts/transcribe_dialogue.py "original.mp4" --model "local-model" --cache "cache/dialogue" --script "storyboard.md"
@@ -47,3 +47,13 @@ python scripts/music_timeline.py "edit-project.json" --from-project "approved/ed
 python scripts/burn_subtitles.py "original.mp4" "dialogue.ass" "exports/subtitled.mp4"
 python scripts/subtitle_review.py "original.mp4" "review.png" --export "exports/subtitled.mp4" --ass "dialogue.ass"
 ```
+
+### 独立音乐音符
+
+给 `export_edit_subtitles` 或 `approve_subtitle_export` 传入 `music_icon`。例如，下面的音符显示两次，不添加曲名。默认使用插件内置的白色圆描边音符。可通过 `path` 改用项目确定的透明 PNG（绝对路径）。同一张图只解码一次。
+
+```json
+{"intervals":[[1.5,3.2],[4.0,6.1]],"x":28,"y":18,"width":24}
+```
+
+时间相对成片的播放起点，每个时段包含开始时刻，在结束时刻消失。坐标从成片左上角起算，以最终画面像素计，图片等比缩放。将配乐、音符各自的源和时间登记在工程内。审批回执会记录音符图和时段，烧录前复核图片哈希。命令行可用 `--music-icon` 传上面的 JSON。

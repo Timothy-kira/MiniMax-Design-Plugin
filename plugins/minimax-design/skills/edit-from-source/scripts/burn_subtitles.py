@@ -4,10 +4,13 @@ import argparse
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import tempfile
+
+from media_acceleration import subtitle_filter
 
 from fast_media import (
     ENCODERS,
@@ -98,6 +101,62 @@ def _approved_export(receipt, source, subtitles):
     return approval, captions
 
 
+def _music_icon(spec, approved=False):
+    fields = {"intervals", "x", "y", "width"}
+    if approved:
+        fields.add("sha256")
+    if not isinstance(spec, dict) or set(spec) - {"path"} != fields:
+        raise ValueError("Provide music icon intervals, x, y and width with an optional PNG path")
+    if "path" in spec:
+        if not isinstance(spec["path"], str):
+            raise ValueError("Provide an absolute music icon path")
+        path = Path(spec["path"])
+    else:
+        path = Path(__file__).resolve().parents[1] / "assets/outlined-music-note.png"
+    if not path.is_absolute() or path.suffix.lower() != ".png":
+        raise ValueError("Choose an absolute path to the music icon PNG")
+    path = path.resolve(strict=True)
+    if any(type(spec[key]) is not int for key in ("x", "y", "width")) or min(
+        spec["x"], spec["y"], spec["width"] - 1
+    ) < 0:
+        raise ValueError("Music icon x and y must be nonnegative and width must be positive")
+    intervals = spec["intervals"]
+    if not isinstance(intervals, list) or not intervals or any(
+        not isinstance(pair, list)
+        or len(pair) != 2
+        or any(type(second) not in (int, float) or not math.isfinite(second) for second in pair)
+        or not 0 <= pair[0] < pair[1]
+        for pair in intervals
+    ):
+        raise ValueError("Music icon intervals must contain finite, increasing start and end seconds")
+    data = path.read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("The music icon is not a PNG")
+    digest = hashlib.sha256(data).hexdigest()
+    if approved and spec["sha256"] != digest:
+        raise ValueError("The music icon changed after export approval")
+    return path, data, {**spec, "path": str(path), "sha256": digest}
+
+
+def _video_filter(index, route, music_icon):
+    captions = subtitle_filter("subtitle.ass")
+    if music_icon is None:
+        return ["-filter_threads", "4", "-vf", captions + route.video_filter], f"0:{index}"
+    windows = "+".join(
+        f"gte(t,{start})*lt(t,{end})" for start, end in music_icon["intervals"]
+    )
+    graph = (
+        f"[0:{index}]{captions}[captioned];"
+        f"[1:v]trim=end_frame=1,scale={music_icon['width']}:-1:flags=lanczos[icon];"
+        f"[captioned][icon]overlay={music_icon['x']}:{music_icon['y']}:"
+        f"enable='{windows}'{route.video_filter}[composed]"
+    )
+    return [
+        "-threads", "1", "-i", "music-icon.png",
+        "-filter_complex_threads", "4", "-filter_complex", graph,
+    ], "[composed]"
+
+
 def burn(args):
     source = args.source.resolve(strict=True)
     subtitles = args.ass.resolve(strict=True)
@@ -107,6 +166,9 @@ def burn(args):
     user_request = getattr(args, "user_request", None)
     if user_request is not None and (receipt or not user_request.strip()):
         raise ValueError("Provide a nonempty subtitle request without an approval receipt")
+    icon_spec = getattr(args, "music_icon", None)
+    if receipt and icon_spec is not None:
+        raise ValueError("Approved exports use the music icon recorded in the approval receipt")
     inputs = [source, subtitles]
     provenance = {}
     if receipt:
@@ -114,6 +176,7 @@ def burn(args):
         approved, exact_captions = _approved_export(receipt, source, subtitles)
         inputs.append(receipt)
         source_sha256 = approved["source_sha256"]
+        icon_spec = approved.get("music_icon")
         provenance = {"approval": str(receipt), "ass_sha256": approved["ass_sha256"]}
     elif user_request is not None:
         exact_captions = subtitles.read_bytes()
@@ -124,6 +187,10 @@ def burn(args):
             "source_sha256": source_sha256,
             "ass_sha256": hashlib.sha256(exact_captions).hexdigest(),
         }
+    icon = None
+    if icon_spec is not None:
+        icon_path, icon_data, icon = _music_icon(icon_spec, approved=bool(receipt))
+        inputs.append(icon_path)
     target = output_path(args.output, inputs)
     if receipt and target.exists():
         raise FileExistsError(f"Approved export requires a new output path: {target}")
@@ -151,10 +218,16 @@ def burn(args):
     }:
         raise ValueError("This H.264 subtitle export requires 8-bit yuv420p SDR")
 
+    if icon is not None and (
+        icon["x"] + icon["width"] > video["width"] or icon["y"] >= video["height"]
+    ):
+        raise ValueError("Place the music icon within the output picture")
+
     time_base = Fraction(video["time_base"])
     offset = _start_offset(probe)
+    workload = "subtitle-export+overlay" if icon is not None else "subtitle-export"
     routes, calibration = encoder_routes(
-        args.encoder, source, "subtitle-export", video_index=video["index"], media=probe
+        args.encoder, source, workload, video_index=video["index"], media=probe
     )
 
     timing = [
@@ -167,8 +240,6 @@ def burn(args):
     if offset:
         timing.extend(["-itsoffset", f"{-float(offset):.6f}"])
     mapping = [
-        "-map",
-        f"0:{video['index']}",
         "-map",
         "0:a?",
         "-map",
@@ -204,8 +275,11 @@ def burn(args):
             staged_subtitles.write_bytes(exact_captions)
         else:
             shutil.copyfile(subtitles, staged_subtitles)
+        if icon is not None:
+            (stage / "music-icon.png").write_bytes(icon_data)
         ready = stage / "delivery.mp4"
         for route in routes:
+            picture_filter, video_map = _video_filter(video["index"], route, icon)
             try:
                 transcode(
                     [
@@ -213,8 +287,9 @@ def burn(args):
                         *route.input_args,
                         "-i",
                         str(source),
-                        "-vf",
-                        "ass=subtitle.ass" + route.video_filter,
+                        *picture_filter,
+                        "-map",
+                        video_map,
                         *mapping,
                         *route.output_args,
                         *color,
@@ -239,6 +314,7 @@ def burn(args):
                     "audio": "stream copy",
                     "attempts": attempts,
                     "calibration": calibration,
+                    **({"music_icon": icon} if icon is not None else {}),
                     **provenance,
                 }
     failures = "\n".join(f"{a['route']}: {a['render_error']}" for a in attempts)
@@ -251,6 +327,11 @@ def main():
     parser.add_argument("ass", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--video-stream", type=int, help="absolute source stream index")
+    parser.add_argument(
+        "--music-icon",
+        type=json.loads,
+        help="JSON object with display intervals, x, y, width and an optional PNG path",
+    )
     authorization = parser.add_mutually_exclusive_group()
     authorization.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
     authorization.add_argument("--user-request", help="User's direct request to export local subtitles")

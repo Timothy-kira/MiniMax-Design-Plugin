@@ -19,6 +19,7 @@ from media_acceleration import (
     build_routes,
     calibrated_routes,
     mark_route_failed,
+    subtitle_filter,
 )
 from media_index import digest, packet_index, read_index, write_index
 
@@ -598,7 +599,7 @@ def segment(args):
             shutil.copyfile(args.ass, stage / "subtitle.ass")
         vf = (
             "[0:v:0]setpts=PTS-STARTPTS"
-            + (",ass=subtitle.ass" if args.ass else "")
+            + ("," + subtitle_filter("subtitle.ass") if args.ass else "")
             + "[base]"
         )
         before = ["-abort_on", "empty_output", "-ss", str(args.start)]

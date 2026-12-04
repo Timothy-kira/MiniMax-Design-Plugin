@@ -13,7 +13,9 @@ from editorial_tools import approve_subtitle_export
 from media_tools import export_subtitles
 from test_fast_media import FFMPEG, av
 
+
 SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/burn_subtitles.py"
+BUNDLED_MUSIC_ICON = SCRIPT.parents[1] / "assets/outlined-music-note.png"
 ASS = r"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 160
@@ -41,6 +43,7 @@ class SubtitleExportTests(unittest.TestCase):
     def ff(self, *args):
         subprocess.run(
             [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, args)],
+            cwd=self.folder,
             capture_output=True,
             check=True,
             timeout=20,
@@ -201,6 +204,99 @@ class SubtitleExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires a new output path"):
             export_subtitles(*inputs, "添加字幕", encoder="libx264")
         self.assertEqual(self.output.read_bytes(), result)
+
+    def test_different_length_subtitle_lines_center_independently_at_output_size(self):
+        self.create_input("0", "0")
+        # Use tangible glyphs at two positions. Alignment is authored in ASS;
+        # sampling the output verifies it survives supersampling and encoding.
+        ass = ASS.replace("Arial,16", "Arial,12").replace(
+            r"{\p1}m 0 0 l 96 0 96 24 0 24",
+            r"{\an2\pos(80,94)}汉字居中\NEnglish with more words",
+        )
+        ass += r"Dialogue: 1,0:00:00.60,0:00:01.00,Default,,0,0,0,,{\an8\pos(80,4)}Lyrics test"
+        self.ass.write_text(ass + "\n", encoding="utf8")
+        self.cli()
+        with av.open(str(self.output)) as box:
+            frame = next(
+                frame for frame in box.decode(video=0)
+                if 0.70 <= float(frame.pts * frame.time_base) < 0.75
+            )
+        image = frame.to_image().convert("L")
+        self.assertEqual(image.size, (160, 96))
+        widths = []
+        for top, bottom in ((0, 26), (63, 83), (83, 96)):
+            row = image.crop((0, top, 160, bottom))
+            box = row.point(lambda value: 255 if value > 115 else 0).getbbox()
+            self.assertIsNotNone(box)
+            left, _, right, _ = box
+            self.assertAlmostEqual((left + right) / 2, 80, delta=2)
+            widths.append(right - left)
+            self.assertGreater(sum(32 < value < 224 for value in row.tobytes()), 6)
+        self.assertGreater(widths[2], widths[1] * 1.6)
+
+        direct = "ass=filename='caption file.ass'"
+        rendered = []
+        for scaling in (direct, f"scale=4*iw:4*ih:flags=neighbor,{direct},scale=iw/4:ih/4:flags=area"):
+            sample = self.folder / "caption-sample.mp4"
+            self.ff(
+                "-copyts", "-ss", "0.7", "-i", self.source, "-vf", scaling, "-frames:v", "1",
+                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "14", sample,
+            )
+            with av.open(str(sample)) as box:
+                rendered.append(next(box.decode(video=0)).to_image().convert("L").tobytes())
+        native, reference = rendered
+        active = [index for index, value in enumerate(reference) if value > 20]
+        native_error = sum(abs(native[index] - reference[index]) for index in active)
+        high_quality = image.tobytes()
+        high_quality_error = sum(abs(high_quality[index] - reference[index]) for index in active)
+        self.assertLess(high_quality_error, native_error)
+
+    def test_music_note_covers_only_its_windows_on_delayed_vfr_video(self):
+        self.create_input("0.5", "0.5", r"setpts=PTS+gte(N\,15)*3")
+        music_icon = {"intervals": [[0.25, 0.5], [0.75, 1.0]], "x": 6, "y": 4, "width": 24}
+        report = export_subtitles(
+            str(self.source), str(self.ass), str(self.output), "Add subtitles and the music note.",
+            encoder="libx264", music_icon=music_icon,
+        )
+        self.assertEqual(report["music_icon"]["sha256"], hashlib.sha256(BUNDLED_MUSIC_ICON.read_bytes()).hexdigest())
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+        source_pts = list(self.video(self.source)[3])
+        with av.open(str(self.output)) as box:
+            origin = box.start_time / av.time_base
+            result_pts = []
+            for frame in box.decode(video=0):
+                pts = frame.pts * frame.time_base
+                result_pts.append(pts)
+                seconds = float(pts) - origin
+                pixels = frame.to_image().convert("L").crop((6, 4, 30, 28))
+                visible = any(value > 150 for value in pixels.tobytes())
+                expected = any(start <= seconds < end for start, end in music_icon["intervals"])
+                with self.subTest(pts=pts):
+                    self.assertEqual(visible, expected)
+                    # The asset's transparent top-left pixel must keep its background.
+                    self.assertLess(pixels.getpixel((0, 0)), 20)
+            self.assertEqual(source_pts, result_pts)
+
+    def test_approved_music_note_pins_custom_png(self):
+        self.create_input("0", "0")
+        approval = self.folder / "music-approval.json"
+        icon = self.folder / "my note.png"
+        data = BUNDLED_MUSIC_ICON.read_bytes()
+        icon.write_bytes(data)
+        music_icon = {
+            "path": str(icon), "intervals": [[0.25, 0.5]], "x": 6, "y": 4, "width": 24,
+        }
+        approve_subtitle_export(
+            str(self.source), str(self.ass), "Approved subtitles and the music note.", str(approval),
+            music_icon=music_icon,
+        )
+        icon.write_bytes(data + b"changed after review")
+        error = self.cli(ok=False, extra=("--approval", str(approval)))
+        self.assertIn("music icon changed after export approval", error)
+        self.assertFalse(self.output.exists())
+        icon.write_bytes(data)
+        result = self.cli(extra=("--approval", str(approval)))
+        self.assertEqual(result["music_icon"], {**music_icon, "sha256": hashlib.sha256(data).hexdigest()})
 
     def test_caption_times_are_relative_to_nonzero_source_origin(self):
         self.create_input("0.5", "0.5")
