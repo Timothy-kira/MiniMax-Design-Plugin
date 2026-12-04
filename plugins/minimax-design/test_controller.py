@@ -276,7 +276,8 @@ class ControllerTests(unittest.TestCase):
                                    {"id": "second", "prompt": "Answer with <Audio 2>", "seconds": 15}])
         self.assertEqual((plan["width"], plan["height"]), (1920, 1080))
         self.assertEqual({(item["variant"], item["gpu"], item["min_vram_gib"]) for item in plan["candidates"]},
-                         {(variant, gpu, 72) for variant in ("full-bf16", "pruned-bf16") for gpu in ("H100", "G4")})
+                         {(variant, gpu, 72) for variant in ("full-bf16", "pruned-bf16")
+                          for gpu in ("H100", "G4", "A100")})
         self.assertEqual([(item["edit_frames"], item["frames"]) for item in plan["segments"]], [(360, 362)] * 4)
         for candidate in plan["candidates"]:
             by_path = {upload["local_path"]: upload["name"] for upload in candidate["uploads"]}
@@ -334,7 +335,9 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixed 1920x1080"):
             self.plan(card="h3-r2v-1080", references=refs, width=1920, height=1088)
         with self.assertRaisesRegex(ValueError, "No selected GPU"):
-            self.plan(card="h3-r2v-1080", references=refs, gpus=["A100"])
+            self.plan(card="h3-r2v-1080", references=refs, gpus=["L4"])
+        with self.assertRaisesRegex(ValueError, "No selected GPU"):
+            self.plan(card="h3-r2v", references=refs, gpus=["A100"], variant="full-bf16")
         with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
             self.plan(card="h3-r2v-1080", references={**refs, "audio_2": str(voice)})
         with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):

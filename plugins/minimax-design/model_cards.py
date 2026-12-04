@@ -145,7 +145,7 @@ def load_model_cards(root):
         "mode": "r2v-1080",
         "limits": {**base["limits"], "max_pixels": H3_1080_CANVAS[0] * H3_1080_CANVAS[1]},
         "variants": [
-            {**variant, "min_vram_gib": 72, "gpus": ["H100", "G4"]}
+            {**variant, "min_vram_gib": 72, "gpus": ["H100", "G4", "A100"]}
             for variant in base["variants"] if variant["id"] in {"full-bf16", "pruned-bf16"}
         ],
         "loras": {},
@@ -521,13 +521,16 @@ def make_plan(root, args, settings):
     if chosen and chosen not in {v["id"] for v in card["variants"]}:
         raise ValueError("Unknown model variant")
     candidates = []
+    # Colab can allocate an 80 GiB A100 under the same name as the 40 GiB model.
+    # Only this experimental card plans for that upper bound; the worker checks free VRAM.
+    planning_vram = {**GPU_MEMORY, "A100": 80} if is_h3_1080 else GPU_MEMORY
     variants = sorted(card["variants"], key=lambda v: (PRECISION[v["precision"]], v.get("quality_rank", 0)), reverse=True)
     for variant in variants:
         if chosen and chosen != variant["id"]:
             continue
         if any(variant["id"] not in card["loras"][name].get("variants", [variant["id"]]) for name in requested_loras):
             continue
-        eligible = [gpu for gpu in gpus if GPU_MEMORY[gpu] >= variant["min_vram_gib"]
+        eligible = [gpu for gpu in gpus if planning_vram[gpu] >= variant["min_vram_gib"]
                     and gpu in variant.get("gpus", gpus)]
         if not eligible:
             continue

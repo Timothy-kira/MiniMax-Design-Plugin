@@ -66,6 +66,26 @@ class PathAndGraphTests(unittest.TestCase):
         self.assertEqual(signal_group.call_count, 2)
         self.assertTrue(child.stdout.closed)
 
+    def test_high_resolution_a100_candidate_requires_real_free_vram_before_setup(self):
+        config = {"job_id": "h3-deadbeef", "gpu": "A100", "min_vram_gib": 72, "min_ram_gib": 65,
+                  "timeout_seconds": 60, "setup_timeout_seconds": 30, "preflight_only": True}
+        with (patch.object(worker, "command") as smi,
+              patch.object(worker.Path, "read_text", return_value="MemAvailable: 104857600 kB\n"),
+              patch.object(worker.Path, "is_file", return_value=False),
+              patch.object(worker, "verify_torch") as verify_torch,
+              patch.object(worker, "emit") as emit):
+            smi.return_value = "GPU-deadbeef, NVIDIA A100-SXM4-40GB, 40960, 40000"
+            with self.assertRaisesRegex(worker.RuntimeFailure, "低于模型卡要求") as failure:
+                worker.run(config)
+            self.assertEqual(failure.exception.kind, "capacity_mismatch")
+            verify_torch.assert_not_called()
+            emit.assert_not_called()
+
+            smi.return_value = "GPU-deadbeef, NVIDIA A100-SXM4-80GB, 81920, 78000"
+            self.assertEqual(worker.verify_gpu(config, time.monotonic() + 5), "GPU-deadbeef")
+            emit.assert_called_once_with(config, "gpu_verified", gpu="NVIDIA A100-SXM4-80GB",
+                                         vram_gib=80.0, free_vram_gib=76.17, ram_gib=100.0)
+
     def test_relative_paths_confined(self):
         for value in (".", "../output", "a/../output", "a//output", "a\\output", "/etc/passwd", "C:foo"):
             with self.subTest(value=value), self.assertRaises(worker.RuntimeFailure):
