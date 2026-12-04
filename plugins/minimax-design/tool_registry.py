@@ -33,10 +33,18 @@ MUSIC_ICON = {
             "description": "Display windows in playback-relative seconds, start included and end excluded.",
         },
         "x": {"type": "integer", "minimum": 0},
-        "y": {"type": "integer", "minimum": 0},
-        "width": {"type": "integer", "minimum": 1},
+        "y": {"type": "integer", "minimum": 0, "description": "Absolute top edge in output pixels."},
+        "lyric_center_y": {
+            "type": "integer", "minimum": 0,
+            "description": "Lyric center in output pixels. Center the note here and raise it by 4 px per 1080 px of picture height.",
+        },
+        "width": {
+            "type": "integer", "minimum": 1,
+            "description": "Optional width in output pixels. By default the image height is 32 px per 1080 px of picture height.",
+        },
     },
-    "required": ["intervals", "x", "y", "width"],
+    "required": ["intervals", "x"],
+    "oneOf": [{"required": ["y"]}, {"required": ["lyric_center_y"]}],
     "additionalProperties": False,
 }
 CLI_TRANSPORT = {"type": "string", "enum": list(controller.CLI_TRANSPORTS)}

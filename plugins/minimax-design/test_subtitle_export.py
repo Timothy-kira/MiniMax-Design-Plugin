@@ -74,7 +74,7 @@ class SubtitleExportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def create_input(self, audio_offset, video_offset, filtergraph="null"):
+    def create_input(self, audio_offset, video_offset, filtergraph="null", size="160x96"):
         self.ff(
             "-itsoffset",
             audio_offset,
@@ -87,7 +87,7 @@ class SubtitleExportTests(unittest.TestCase):
             "-f",
             "lavfi",
             "-i",
-            "color=black:s=160x96:r=24:d=1.5",
+            f"color=black:s={size}:r=24:d=1.5",
             "-map",
             "0:a",
             "-map",
@@ -287,6 +287,40 @@ class SubtitleExportTests(unittest.TestCase):
                     # The asset's transparent top-left pixel must keep its background.
                     self.assertLess(pixels.getpixel((0, 0)), 20)
             self.assertEqual(source_pts, result_pts)
+
+    def test_small_music_note_renders_above_lyric_center_with_or_without_approval(self):
+        self.create_input("0", "0", size="1920x1080")
+        approval = self.folder / "music-approval.json"
+        music_icon = {"intervals": [[0.25, 0.5]], "x": 28, "lyric_center_y": 80}
+        inputs = str(self.source), str(self.ass)
+        direct = export_subtitles(
+            *inputs, str(self.output), "Add the small music note.", encoder="libx264", music_icon=music_icon,
+        )
+        receipt = approve_subtitle_export(
+            *inputs, "Approved the small music note.", str(approval), music_icon=music_icon,
+        )
+        self.assertEqual(receipt["music_icon"], {
+            **music_icon, "sha256": hashlib.sha256(BUNDLED_MUSIC_ICON.read_bytes()).hexdigest(),
+        })
+        approved_output = self.folder / "approved.mp4"
+        approved = self.cli(approved_output, extra=("--approval", str(approval)))
+        expected = {**receipt["music_icon"], "path": str(BUNDLED_MUSIC_ICON.resolve()),
+                    "width": 27, "height": 32, "y": 60}
+        self.assertEqual(direct["music_icon"], expected)
+        self.assertEqual(approved["music_icon"], expected)
+        for output in (self.output, approved_output):
+            self.assertEqual(self.audio(self.source), self.audio(output))
+            with av.open(str(output)) as box:
+                frame = next(frame for frame in box.decode(video=0) if float(frame.time) >= 0.35)
+            pixels = frame.to_image().convert("L").crop((0, 0, 80, 120))
+            left, top, right, bottom = pixels.point(lambda value: 255 if value > 128 else 0).getbbox()
+            self.assertGreaterEqual(left, 28)
+            self.assertLessEqual(right, 55)
+            self.assertGreaterEqual(top, 60)
+            self.assertLess(top, 64)
+            self.assertGreater(bottom, 86)
+            self.assertLessEqual(bottom, 92)
+            self.assertAlmostEqual((top + bottom) / 2, 76, delta=1)
 
     def test_approved_music_note_pins_custom_png(self):
         self.create_input("0", "0")

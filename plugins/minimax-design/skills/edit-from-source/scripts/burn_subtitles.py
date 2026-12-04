@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import tempfile
 
 from media_acceleration import subtitle_filter
@@ -102,11 +103,19 @@ def _approved_export(receipt, source, subtitles):
 
 
 def _music_icon(spec, approved=False):
-    fields = {"intervals", "x", "y", "width"}
+    required = {"intervals", "x"}
     if approved:
-        fields.add("sha256")
-    if not isinstance(spec, dict) or set(spec) - {"path"} != fields:
-        raise ValueError("Provide music icon intervals, x, y and width with an optional PNG path")
+        required.add("sha256")
+    if (not isinstance(spec, dict) or not required <= spec.keys()
+            or spec.keys() - required - {"path", "y", "lyric_center_y", "width"}):
+        raise ValueError("Provide music icon intervals and x with optional width and PNG path")
+    if ("y" in spec) == ("lyric_center_y" in spec):
+        raise ValueError("Provide exactly one of music icon y or lyric_center_y")
+    vertical = "y" if "y" in spec else "lyric_center_y"
+    if any(type(spec[key]) is not int or spec[key] < 0 for key in ("x", vertical)):
+        raise ValueError("Music icon coordinates must be nonnegative integers")
+    if "width" in spec and (type(spec["width"]) is not int or spec["width"] < 1):
+        raise ValueError("Music icon width must be a positive integer")
     if "path" in spec:
         if not isinstance(spec["path"], str):
             raise ValueError("Provide an absolute music icon path")
@@ -116,10 +125,6 @@ def _music_icon(spec, approved=False):
     if not path.is_absolute() or path.suffix.lower() != ".png":
         raise ValueError("Choose an absolute path to the music icon PNG")
     path = path.resolve(strict=True)
-    if any(type(spec[key]) is not int for key in ("x", "y", "width")) or min(
-        spec["x"], spec["y"], spec["width"] - 1
-    ) < 0:
-        raise ValueError("Music icon x and y must be nonnegative and width must be positive")
     intervals = spec["intervals"]
     if not isinstance(intervals, list) or not intervals or any(
         not isinstance(pair, list)
@@ -138,6 +143,30 @@ def _music_icon(spec, approved=False):
     return path, data, {**spec, "path": str(path), "sha256": digest}
 
 
+def _place_music_icon(icon, png, video_height):
+    if "y" in icon and "width" in icon:
+        return icon
+
+    # PNG's mandatory IHDR starts with the native width and height.
+    if len(png) < 24 or png[8:16] != b"\x00\x00\x00\x0dIHDR":
+        raise ValueError("Music icon PNG is missing its image dimensions")
+    native_width, native_height = struct.unpack_from(">II", png, 16)
+    if not native_width or not native_height:
+        raise ValueError("Music icon PNG must have positive dimensions")
+
+    if "width" in icon:
+        width = icon["width"]
+        height = max(1, round(width * native_height / native_width))
+    else:
+        height = max(1, round(32 * video_height / 1080))
+        width = max(1, round(height * native_width / native_height))
+
+    y = icon["y"] if "y" in icon else round(
+        icon["lyric_center_y"] - height / 2 - 4 * video_height / 1080
+    )
+    return {**icon, "width": width, "height": height, "y": y}
+
+
 def _video_filter(index, route, music_icon):
     captions = subtitle_filter("subtitle.ass")
     if music_icon is None:
@@ -147,7 +176,7 @@ def _video_filter(index, route, music_icon):
     )
     graph = (
         f"[0:{index}]{captions}[captioned];"
-        f"[1:v]trim=end_frame=1,scale={music_icon['width']}:-1:flags=lanczos[icon];"
+        f"[1:v]trim=end_frame=1,scale={music_icon['width']}:{music_icon.get('height', -1)}:flags=lanczos[icon];"
         f"[captioned][icon]overlay={music_icon['x']}:{music_icon['y']}:"
         f"enable='{windows}'{route.video_filter}[composed]"
     )
@@ -218,10 +247,10 @@ def burn(args):
     }:
         raise ValueError("This H.264 subtitle export requires 8-bit yuv420p SDR")
 
-    if icon is not None and (
-        icon["x"] + icon["width"] > video["width"] or icon["y"] >= video["height"]
-    ):
-        raise ValueError("Place the music icon within the output picture")
+    if icon is not None:
+        icon = _place_music_icon(icon, icon_data, video["height"])
+        if icon["x"] + icon["width"] > video["width"] or not 0 <= icon["y"] < video["height"]:
+            raise ValueError("Place the music icon within the output picture")
 
     time_base = Fraction(video["time_base"])
     offset = _start_offset(probe)
@@ -330,7 +359,7 @@ def main():
     parser.add_argument(
         "--music-icon",
         type=json.loads,
-        help="JSON object with display intervals, x, y, width and an optional PNG path",
+        help="JSON object with display intervals, x, either y or lyric_center_y, and optional width and PNG path",
     )
     authorization = parser.add_mutually_exclusive_group()
     authorization.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
