@@ -179,6 +179,10 @@ expose("design_asset_search", design_bridge.design_asset_search,
 expose("design_asset_members", design_bridge.design_asset_members,
        "Read composition members in one project, batching native reads, following member cursors and preserving per-item results in input order.",
        {"project_id": STR, "composition_ids": TEXT_LIST}, ["project_id", "composition_ids"])
+expose("probe_edit_media", media_tools.probe_edit_media,
+       "Read a local media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
+       "without modifying it. Accepts an absolute path. Uses PyAV when ffprobe is unavailable.",
+       {"source": STR}, ["source"])
 expose("align_edit_timeline", media_tools.align_timeline,
        "Reuse approved local dialogue and BGM timings on another cut of the same source. "
        "Uses original media, edit cuts, and optionally an existing clip match. "

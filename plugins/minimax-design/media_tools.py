@@ -111,6 +111,12 @@ def run_media_tool(script, args, timeout=55):
     return json.loads(process.stdout)
 
 
+def probe_edit_media(source):
+    if not Path(source).is_absolute():
+        raise ValueError("source must be an absolute local file path")
+    return run_media_tool("fast_media.py", ["metadata", source])
+
+
 def align_timeline(
     project,
     reference_project=None,

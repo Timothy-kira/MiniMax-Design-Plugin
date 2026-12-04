@@ -1,9 +1,11 @@
 # 本地媒体工具
 
-在技能目录运行，源文件和时间从本版 `edit-project.json` 读取。示例中的时间为秒，画面从第 0 帧起算。
+读取原片或成片的规格时，优先用 `probe_edit_media` 并传入源文件的绝对路径。宿主没有该 MCP 工具时，在技能目录用下方 `metadata` 命令。两种入口返回容器和各流的 JSON；ffprobe 不可用时由 PyAV 读取。缺失的流字段可能省略，容器时长和起点可能为 null。
+
+其他命令在技能目录运行，源文件和时间从本版 `edit-project.json` 读取。示例中的时间为秒，画面从第 0 帧起算。
 
 ```text
-python scripts/fast_media.py metadata "source.mp4"
+python -X utf8 -B scripts/fast_media.py metadata "<素材绝对路径>"
 python scripts/fast_media.py frames "source.mp4" "previews/cut-03" 306 314 319 320 321 --width 1280
 python scripts/fast_media.py frames "source.mp4" "previews/late" 7200 14399 --index "cache/timestamps"
 python scripts/fast_media.py overview "source.mp4" "previews/timeline" --count 12

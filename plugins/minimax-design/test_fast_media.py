@@ -27,6 +27,57 @@ except ImportError:
 HAS_PROBE = bool(os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe") or av)
 
 
+@unittest.skipUnless(av, "PyAV needed for the metadata fallback")
+class MediaProbeToolTests(unittest.TestCase):
+    def test_reads_unicode_video_without_ffprobe_on_path(self):
+        import media_tools
+        import server
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "琴房_全量.mp4"
+            with av.open(str(source), "w") as output:
+                video = output.add_stream("mpeg4", rate=24)
+                video.width = 64
+                video.height = 48
+                video.pix_fmt = "yuv420p"
+                for _ in range(6):
+                    frame = av.VideoFrame(video.width, video.height, video.pix_fmt)
+                    for plane in frame.planes:
+                        plane.update(bytes(plane.buffer_size))
+                    output.mux(video.encode(frame))
+                output.mux(video.encode())
+
+            packet = {
+                "method": "tools/call",
+                "params": {"name": "probe_edit_media", "arguments": {"source": str(source)}},
+            }
+            self.assertTrue(server.is_local_read(packet))
+            media_tools.media_python.cache_clear()
+            self.addCleanup(media_tools.media_python.cache_clear)
+            with patch.dict(os.environ, {
+                "PATH": folder,
+                "FFMPEG_BINARY": str(Path(folder) / "absent-ffmpeg"),
+                "MINIMAX_MEDIA_PYTHON": sys.executable,
+            }):
+                os.environ.pop("FFPROBE_BINARY", None)
+                result = server.dispatch(packet)
+
+        self.assertFalse(result.get("isError"), result)
+        info = result["structuredContent"]
+        self.assertEqual(info["format"]["duration"], 0.25)
+        self.assertEqual(info["format"]["start_time"], 0)
+        self.assertEqual(len(info["streams"]), 1)
+        stream = info["streams"][0]
+        self.assertEqual(stream["start_time"], 0)
+        self.assertEqual(
+            (stream["index"], stream["codec_name"], stream["width"], stream["height"]),
+            (0, "mpeg4", 64, 48),
+        )
+        self.assertEqual(stream["avg_frame_rate"], "24/1")
+        self.assertEqual(stream["r_frame_rate"], "24/1")
+        self.assertNotIn("sample_rate", stream)
+
+
 @unittest.skipUnless(FFMPEG, "FFmpeg required for packet and pixel comparisons")
 class FastMediaTests(unittest.TestCase):
     def setUp(self):

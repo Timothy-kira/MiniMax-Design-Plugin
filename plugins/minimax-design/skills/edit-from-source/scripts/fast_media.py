@@ -121,6 +121,9 @@ def metadata(source):
                     avg_frame_rate=str(stream.average_rate or "0/0"),
                     pix_fmt=cc.format.name if cc.format else None,
                 )
+                base_rate = getattr(stream, "base_rate", None)
+                if base_rate:
+                    info["r_frame_rate"] = str(base_rate)
                 disposition = getattr(stream, "disposition", None)
                 attached = getattr(type(disposition), "attached_pic", None)
                 if attached is not None:
