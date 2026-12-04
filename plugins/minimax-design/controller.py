@@ -1110,6 +1110,44 @@ elif exit_code:
 """
 
 
+def detached_poll_page(reply, ticket):
+    # Both ends must survive the transport's bounded stdout buffer. Neither the
+    # exit code alone nor a partial offset/exit marker commits this read.
+    output = clean_cli_text(reply.get("stdout")).replace("\r\n", "\n")
+    begin = f"__H3_POLL_BEGIN__:{ticket}\n"
+    end = f"\n__H3_POLL_END__:{ticket}\n"
+    start_found = begin in output
+    page, finished, _ = output.partition(begin)[2].partition(end)
+    valid = bool(finished and re.match(r"__H3_OFF__:\d+\n", page))
+    return (page if valid else None), start_found
+
+
+def poll_failure_details(reply, began, wall_seconds):
+    stderr = clean_cli_text(reply.get("stderr"))
+    milestones = {stage: float(seconds) for stage, seconds in re.findall(
+        r"(?m)^H3_COLAB_POLL_STAGE (cli_start|kernel_startup|websocket_handshake|awaiting_remote_observer) "
+        r"(\d+\.\d+)\s*$", stderr)}
+    stage = "remote_log_read" if began else next(reversed(milestones), "before_observer_receipt")
+    if reply["exit_code"] == 124:
+        reason = "wall_timeout"
+    elif websocket_unavailable_before_script(reply) or "Connection was lost." in stderr:
+        reason = "websocket_unavailable"
+    elif "Timeout waiting for " in stderr:
+        reason = "kernel_idle_timeout"
+    elif re.search(r"(?m)^(?:[\w.]*\.)?(?:ReadTimeout|ConnectTimeout):", stderr):
+        reason = "network_timeout"
+    elif re.search(r"(?m)^(?:[\w.]*\.)?(?:ConnectionError|RemoteDisconnected):", stderr):
+        reason = "network_connection_error"
+    elif "appears to be lost (404/401)" in (reply.get("stdout") or ""):
+        reason = "session_lost"
+    elif reply["exit_code"] == 0:
+        reason = "incomplete_receipt"
+    else:
+        reason = "cli_error"
+    return {"reason": reason, "stage": stage, "wall_seconds": round(wall_seconds, 3),
+            "cli_stage_elapsed_seconds": milestones}
+
+
 def probe_remote_preparation_or_outputs(call, session, job_id, batch_ids):
     targets = [f"video-{segment_id}.mp4" for segment_id in batch_ids] if batch_ids else ["video.mp4"]
     probe = f"""
@@ -2024,22 +2062,45 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
             # Observe quiet runs in one remote invocation. New output or exit wakes it early.
             wait = max(0, min(48 if quiet else 24, int(deadline - time.time()) - 10))
             poll_started = time.monotonic()
+            ticket = uuid.uuid4().hex
+            received_at = {}
+            begin = f"__H3_POLL_BEGIN__:{ticket}"
+            end = f"__H3_POLL_END__:{ticket}"
+            def observe_page(output):
+                for line in output.splitlines():
+                    if line == begin or line == end:
+                        event = "remote_started_seconds" if line == begin else "page_received_seconds"
+                        received_at.setdefault(event, round(time.monotonic() - poll_started, 3))
+
+            source = (managed_cli.POLL_SCRIPT + f"print('{begin}', flush=True)\n"
+                      + detached_log_request(remote_root, offset, wait)
+                      + f"\nprint('\\n{end}', flush=True)\n")
             reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
-                         stdin=detached_log_request(remote_root, offset, wait))
-            if reply["exit_code"] != 0:
+                         stdin=source, on_output=observe_page)
+            elapsed = time.monotonic() - poll_started
+            page, began = detached_poll_page(reply, ticket)
+            if page is None:
                 poll_failures += 1
                 log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,
-                          exit_code=reply["exit_code"])
+                          exit_code=reply["exit_code"], offset=offset, remote_wait_seconds=wait,
+                          **poll_failure_details(reply, began, elapsed), **received_at)
                 if poll_failures >= 8:
+                    if reply["exit_code"] == 0:
+                        raise RuntimeError("Incomplete detached log receipt after eight consecutive failed reads. "
+                                           "See generation_poll_retry in events.jsonl.")
                     return reply
                 time.sleep(5)
                 continue
+            if reply["exit_code"] != 0:
+                log_event(job, "generation_poll_receipt_recovered", session=session, offset=offset,
+                          exit_code=reply["exit_code"], stage="after_remote_receipt",
+                          wall_seconds=round(elapsed, 3), **received_at)
             poll_failures = 0
             exit_rc = None
             more = False
             previous_offset = offset
             pending = {}
-            for line in clean_cli_text(reply.get("stdout", "")).splitlines(keepends=True):
+            for line in page.splitlines(keepends=True):
                 stripped = line.strip()
                 if stripped.startswith("__H3_OFF__:"):
                     try:

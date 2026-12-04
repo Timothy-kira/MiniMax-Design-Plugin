@@ -1633,6 +1633,7 @@ class ControllerTests(unittest.TestCase):
         provider = ColabFixture()
         original = provider.run_colab
         waits = []
+        offsets = []
         binding = {}
         progress = []
         real_update = controller.update
@@ -1651,13 +1652,22 @@ class ControllerTests(unittest.TestCase):
                     return {"exit_code": 0, "stdout": "", "stderr": ""}
             if argv[0] == "exec" and "__H3_OFF__" in stdin:
                 waits.append(int(argv[-1]))
+                offsets.append(int(next(line for line in stdin.splitlines() if line.startswith("offset = ")).split()[-1]))
+                ticket = stdin.partition("__H3_POLL_BEGIN__:")[2][:32]
+                begin = f"__H3_POLL_BEGIN__:{ticket}\n"
+                end = f"\n__H3_POLL_END__:{ticket}\n"
                 if len(waits) == 1:
-                    return {"exit_code": 0, "stdout": "__H3_OFF__:0\n", "stderr": ""}
+                    return {"exit_code": 124, "stdout": begin + "__H3_OFF__:555\n__H3_EXIT__:0\n",
+                            "stderr": "H3_COLAB_POLL_STAGE websocket_handshake 0.125\n"}
+                if len(waits) == 2:
+                    return {"exit_code": 0, "stdout": begin + "__H3_OFF__:0\n" + end, "stderr": ""}
                 messages = [{"phase": "sampling_heartbeat", "step": n, "max_steps": 20} for n in range(20)]
                 messages.append({"phase": "output_ready", "size_bytes": len(provider.video),
                                  "sha256": hash_bytes(provider.video).hexdigest()})
                 body = "".join(controller.MARK + json.dumps({**binding, **msg}) + "\n" for msg in messages)
-                return {"exit_code": 0, "stdout": f"__H3_OFF__:{len(body)}\n{body}__H3_EXIT__:0\n",
+                page = f"{begin}__H3_OFF__:{len(body)}\n{body}__H3_EXIT__:0\n{end}"
+                on_output(page)
+                return {"exit_code": 124, "stdout": page,
                         "stderr": ""}
             return original(account, argv, timeout_seconds, stdin, on_output)
 
@@ -1667,9 +1677,45 @@ class ControllerTests(unittest.TestCase):
               patch.object(controller.time, "sleep", side_effect=lambda delay: real_sleep(min(delay, 0.01))),
               patch.object(controller, "update", side_effect=record)):
             self.exercise(plan, provider, "completed")
-        self.assertEqual(waits, [44, 68])
+        self.assertEqual(waits, [44, 44, 68])
+        self.assertEqual(offsets, [0, 0, 0])
         self.assertEqual(progress, [19])
         self.assertEqual((self.job / "run.log").read_text().count("sampling_heartbeat"), 20)
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        retry, = [e for e in events if e["event"] == "generation_poll_retry"]
+        self.assertEqual((retry["reason"], retry["stage"]), ("wall_timeout", "remote_log_read"))
+        self.assertEqual(retry["cli_stage_elapsed_seconds"], {"websocket_handshake": 0.125})
+        recovered, = [e for e in events if e["event"] == "generation_poll_receipt_recovered"]
+        self.assertGreaterEqual(recovered["page_received_seconds"], recovered["remote_started_seconds"])
+
+    def test_detached_observer_exhausts_eight_unconfirmed_pages_on_same_session(self):
+        provider = ColabFixture()
+        original = provider.run_colab
+        dispatched = []
+        calls = []
+
+        def remote(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "exec" and stdin.startswith("CONFIG"):
+                config = ast.literal_eval(stdin.splitlines()[0].partition("=")[2].strip())
+                if config.get("detached"):
+                    dispatched.append(argv[2])
+                    marker = {"job_id": config["job_id"], "nonce": config["nonce"], "phase": "detached_started"}
+                    on_output(controller.MARK + json.dumps(marker) + "\n")
+                    return {"exit_code": 0, "stdout": "", "stderr": ""}
+            if argv[0] == "exec" and stdin.startswith(controller.managed_cli.POLL_SCRIPT):
+                calls.append(argv[2])
+                return {"exit_code": 0, "stdout": "__H3_OFF__:999\n__H3_EXIT__:0\n", "stderr": ""}
+            return original(account, argv, timeout_seconds, stdin, on_output)
+
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 1200}
+        with patch.object(provider, "run_colab", side_effect=remote), patch.object(controller.time, "sleep"):
+            self.exercise(plan, provider, "failed", raises="Incomplete detached log receipt")
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(calls, dispatched * 8)
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        retries = [e for e in events if e["event"] == "generation_poll_retry"]
+        self.assertEqual([e["attempt"] for e in retries], list(range(1, 9)))
+        self.assertEqual({(e["reason"], e["offset"]) for e in retries}, {("incomplete_receipt", 0)})
 
     def test_batch_downloads_each_segment_and_releases_one_session_after_the_batch(self):
         provider = ColabFixture()

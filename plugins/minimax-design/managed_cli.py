@@ -18,13 +18,15 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 EXEC_PRELUDE = "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')"
 PRE_SCRIPT_EXIT_CODE = 75
 PRE_SCRIPT_MARKER = "H3_COLAB_EXEC_BEFORE_SCRIPT: websocket_unavailable"
+POLL_SCRIPT = "# MiniMax detached log observer\n"
+POLL_STAGE = "H3_COLAB_POLL_STAGE "
 
 
 class PreludeWebsocketUnavailable(RuntimeError):
     """The official exec command has yet to submit the caller's script."""
 
 
-def install_exec_compat(timeout_seconds):
+def install_exec_compat(timeout_seconds, *, poll_stage=None):
     """Harden the known Jupyter client pair in this disposable CLI child."""
     from importlib.metadata import version
 
@@ -48,6 +50,8 @@ def install_exec_compat(timeout_seconds):
         # The manager has already completed REST startup. Only extend the
         # readiness wait, ending early if the websocket listener has exited.
         deadline = min(connect_deadline, time.monotonic() + 60)
+        if poll_stage:
+            poll_stage("websocket_handshake")
         ready = client.connection_ready
         original_wait = ready.wait
 
@@ -72,13 +76,21 @@ def install_exec_compat(timeout_seconds):
 
     def execute_with_prelude_cleanup(runtime, code, *args, **kwargs):
         if runtime._kernel_client is not None or code != EXEC_PRELUDE:
+            if poll_stage and code.startswith(POLL_SCRIPT):
+                poll_stage("awaiting_remote_observer")
             return execute_code(runtime, code, *args, **kwargs)
         try:
             # Let the official CLI persist any newly allocated kernel ID first.
             # After this check, this invocation can submit only the CLI prelude.
+            if poll_stage:
+                poll_stage("kernel_startup")
             client = runtime.kernel_client._manager.client
             if not client.connection_ready.is_set():
                 raise PreludeWebsocketUnavailable()
+            if poll_stage:
+                # This observer reads only absolute paths. Reuse the connected kernel;
+                # the official CLI's /content chdir would be a redundant remote round trip.
+                return []
             return execute_code(runtime, code, *args, **kwargs)
         except Exception as error:
             disconnected = (isinstance(error, (PreludeWebsocketUnavailable, websocket.WebSocketConnectionClosedException))
@@ -178,12 +190,16 @@ def latest():
         return None
 
 
-def prefix(version):
+def prefix(version, poll_timeout=None):
     if not VERSION.fullmatch(version):
         raise ValueError("Invalid official CLI version")
     launcher = "uvw" if os.name == "nt" and shutil.which("uvw") else "uv"
+    command = ["colab"] if poll_timeout is None else [
+        "python", "-I", "-B", "-u", "-X", "utf8", str(Path(__file__).resolve()),
+        "--pinned-poll", str(poll_timeout), version,
+    ]
     return [launcher, "run", "--isolated", "--no-project", "--no-python-downloads",
-            "--with", "google-colab-cli==" + version, "colab"]
+            "--with", "google-colab-cli==" + version, *command]
 
 
 def installed_python():
@@ -203,11 +219,17 @@ def installed_python():
     return None
 
 
-def run_installed(version, args):
+def run_installed(version, args, poll_timeout=None, *, pinned=False):
     # Resolve the entry point inside the interpreter that will run it, even if uv replaced
     # the tool environment after the plan was bound. Fall back only before invoking a command.
     from importlib.metadata import distribution
 
+    started = time.monotonic()
+    def stage(name):
+        print(f"{POLL_STAGE}{name} {time.monotonic() - started:.3f}", file=sys.stderr, flush=True)
+
+    if poll_timeout is not None:
+        stage("cli_start")
     entry = None
     try:
         package = distribution("google-colab-cli")
@@ -218,9 +240,19 @@ def run_installed(version, args):
     except (ImportError, AttributeError, ValueError, OSError):
         pass
     if entry is None:
-        return subprocess.call(prefix(version) + args,
+        # A pinned observer already runs inside the requested uv environment.
+        # If its entry metadata is broken, surface the setup failure without replay.
+        if pinned:
+            raise RuntimeError("Could not load the pinned official Colab CLI entry point")
+        return subprocess.call(prefix(version, poll_timeout) + args,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     sys.argv[:] = ["colab", *args]
+    if poll_timeout is not None and install_exec_compat(poll_timeout, poll_stage=stage):
+        try:
+            return entry()
+        except PreludeWebsocketUnavailable:
+            print(PRE_SCRIPT_MARKER, file=sys.stderr, flush=True)
+            return PRE_SCRIPT_EXIT_CODE
     return entry()
 
 
@@ -247,7 +279,8 @@ class NativeCLI:
             args = argv
         else:
             args = self.legacy._validate_argv({**self.profile, "transport": "native"}, argv, stdin)
-        fallback = prefix(self.version)
+        observer = argv[0] == "exec" and stdin and stdin.startswith(POLL_SCRIPT)
+        fallback = prefix(self.version, timeout_seconds if observer else None)
         command_args = ["--auth", "adc", "--config", str(self.root / "sessions.json"), *args]
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("GOOGLE_", "GCLOUD_", "CLOUDSDK_"))}
@@ -261,8 +294,9 @@ class NativeCLI:
 
         if self.tool_python:
             try:
+                mode = ["--native-poll", str(timeout_seconds)] if observer else []
                 process = launch([self.tool_python, "-I", "-B", "-u", "-X", "utf8", str(Path(__file__).resolve()),
-                                  self.version])
+                                  *mode, self.version])
             except OSError:
                 self.tool_python = None
                 process = launch(fallback)
@@ -325,4 +359,6 @@ class NativeCLI:
 if __name__ == "__main__":
     if sys.argv[1] == "--wsl-exec":
         sys.exit(wsl_exec(int(sys.argv[2]), sys.argv[3], sys.argv[4:]))
+    if sys.argv[1] in {"--native-poll", "--pinned-poll"}:
+        sys.exit(run_installed(sys.argv[3], sys.argv[4:], int(sys.argv[2]), pinned=sys.argv[1] == "--pinned-poll"))
     sys.exit(run_installed(sys.argv[1], sys.argv[2:]))

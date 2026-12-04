@@ -40,6 +40,18 @@ class NativeLauncherTests(unittest.TestCase):
                 self.assertEqual(fallback.call_count, 1)
                 fallback.reset_mock()
 
+    def test_readonly_observer_keeps_its_timeout_in_the_pinned_environment(self):
+        args = ["--config", "sessions.json", "exec", "-s", "test", "--timeout", "44"]
+        with (patch("importlib.metadata.distribution", side_effect=PackageNotFoundError),
+              patch("subprocess.call", return_value=75) as fallback):
+            self.assertEqual(managed_cli.run_installed("0.8.0", args, 54), 75)
+            command = fallback.call_args.args[0]
+            self.assertIn("google-colab-cli==0.8.0", command)
+            self.assertEqual(command[command.index("--pinned-poll"):], ["--pinned-poll", "54", "0.8.0", *args])
+            with self.assertRaisesRegex(RuntimeError, "pinned official"):
+                managed_cli.run_installed("0.8.0", args, 54, pinned=True)
+            self.assertEqual(fallback.call_count, 1)
+
 
 class ConfiguredWSLExecTests(unittest.TestCase):
     def setUp(self):
