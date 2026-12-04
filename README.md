@@ -14,6 +14,7 @@
 - 首次执行一类本地媒体任务时，对当前 FFmpeg 能实际运行的 CPU 与显卡路线做短测。复用最快可用结果，设备、驱动或 FFmpeg 构建变化后重新测。可在分段、代理和字幕烧录时指定编码器。
 - 插件可从剧本或分镜读取对白和预估时间窗，再以原声确定字幕落点。原片的识别与已核准的字幕时间独立保存，换字幕文案、摘取片段或重剪时直接复用。
 - 用 `align_edit_timeline` 将已确认的对白与 BGM 时间对齐到新版剪点。同一首歌连续拼接时移除接缝处的分段淡化。字幕可一次烧录并直拷原音轨，再批量抽取字幕边界供验收。[本地媒体工具用法](plugins/minimax-design/skills/edit-from-source/references/fast-media.md)
+- 用 `upsert_audio_assets` 和 `find_audio_assets` 管理共用的本地 BGM 与音效。按类别、作品名、作者或用途标签找到素材，核对源文件后放入本集工程。素材库只保存引用和来源记录。
 - 本地加字幕时，`export_edit_subtitles` 读取已编校的 ASS，生成带字幕的新文件。需要记录用户对确切字幕字节的审核时，使用 `approve_subtitle_export` 和 `burn_approved_subtitles`。
 - 分镜修改可用 `sync_markdown_storyboard` 核对母稿和现行分段的对应镜头，预览指定镜头的修改并同步写回。各段沿用自己的时间码和素材编号。
 

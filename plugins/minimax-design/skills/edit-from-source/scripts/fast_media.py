@@ -137,11 +137,12 @@ def metadata(source):
                     if value is not None:
                         info[output_key] = int(value)
             elif stream.type == "audio":
-                info.update(sample_rate=cc.sample_rate, channels=cc.channels)
+                info.update(sample_rate=cc.sample_rate, channels=cc.channels, tags=stream.metadata)
             streams.append(info)
         return {
             "format": {
                 "format_name": container.format.name,
+                "tags": container.metadata,
                 "start_time": container.start_time / av.time_base
                 if container.start_time is not None
                 else None,

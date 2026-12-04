@@ -30,6 +30,12 @@ description: 用本地工程剪辑已有视频，支持源素材修订、音轨�
 - BGM 也可从已确认的旧工程对齐。按音乐与画面的关系选择跟随画面或连续铺轨。同一音乐源在新时间轴与音乐源时间都连续时再合并，去掉分段接缝多余的淡出与淡入。明确的跨曲交叉淡化按原决定保留。
 - 用户直接要求给本地原片添加字幕时，核对原声、完成 ASS 后，用 `export_edit_subtitles` 保存为新成片，带上用户的原始剪辑指示。这条路径登记为直接剪辑请求。用户逐项审阅了对白与 ASS 的情况下，调用 `approve_subtitle_export` 绑定原片、ASS 和已核准的对白文件，再用 `burn_approved_subtitles` 交付新成片。两种导出都流复制原声音轨。用 `subtitle_review.py` 同批抽取字幕边界并验收音画。[本地媒体工具用法](references/fast-media.md)
 
+## 共用 BGM 与音效
+
+- 用 `upsert_audio_assets` 把现有本地文件登记到指定共用目录的 `edit-audio-library.json`。每项写绝对路径和 `kind`（配乐为 `bgm`，音效为 `sfx`）。有已知歌名、作者、来源或用途时，可补 `title`、`artist`、`origin` 和 `tags`。例如用“悬疑”“心跳”“环境声”做用途标签。登记只写索引，媒体留在原路径。
+- 用 `find_audio_assets` 按类别、标题或作者搜索，也可同时匹配多个标签。选好后按 `asset_id` 查询并核对源指纹。把返回的 `project_source` 以该资产 ID 加入本集 `sources`，在 `timeline.audio` 引用该 ID，`role` 填返回的 `kind`，`stream` 填返回的音轨索引。进出点、落点、增益和淡变仍按本集剪辑决定填写。
+- 总库跨集复用。文件移动后可按新位置重新登记，同一内容和音轨复用原 ID。普通搜索依据文件状态提示缺失或变化，按 ID 读取时另查 SHA-256。只把项目独享的试听和中间分轨列入清理。
+
 ## 开始剪下一集
 
 - 在剧集共用目录维护 `edit-series.json`。用 `upsert_series_episode` 登记稳定集 ID、标题、已确认的季集号、剧本和工作工程。`files` 可按 `script`、`storyboard`、`trial` 或 `project` 等分类登记多个文件。路径可相对索引。顺序待确认时用 `position_confirmed=false`，仍可搜索该集。特别篇用 `kind="special"`。

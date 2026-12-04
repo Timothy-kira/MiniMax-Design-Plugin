@@ -58,18 +58,21 @@ def media_python(required):
 
 def python_for(script):
     modules = ()
-    if script == "transcribe_dialogue.py":
-        modules = ("faster_whisper", "numpy")
-    elif script == "burn_subtitles.py":
+    if script in {"burn_subtitles.py", "fast_media.py"}:
         ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
         ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
-        if not ffmpeg:
-            modules = ("imageio_ffmpeg",)
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
+        if script == "fast_media.py":
+            # The MCP caller uses only the metadata subcommand, which can use PyAV alone.
+            return media_python(()) if ffprobe else media_python(("av",))
+        if not ffmpeg:
+            modules = ("imageio_ffmpeg",)
         if not ffprobe:
             modules += ("av",)
+    elif script == "transcribe_dialogue.py":
+        modules = ("faster_whisper", "numpy")
     elif script == "h3_edit_cli.py":
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
             modules = ("av",)

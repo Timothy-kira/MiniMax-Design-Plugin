@@ -102,7 +102,7 @@ def main():
             if packet.get("method") != "tools/call":
                 respond(packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
-                "find_local_assets", "clear_local_asset_index"
+                "find_local_assets", "clear_local_asset_index", "upsert_audio_assets"
             }:
                 asset_reads.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":

@@ -2,6 +2,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import audio_library
 import cleanup_tools
 import colab_workflow
 import controller
@@ -169,6 +170,21 @@ expose("match_edit_clip", media_tools.match_clip,
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
        {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
+expose("upsert_audio_assets", audio_library.upsert_audio_assets,
+       "Register existing local BGM and sound effects in an edit-audio-library.json file. "
+       "Each asset needs an absolute path and kind (bgm or sfx), with optional title, artist, origin, tags and absolute stream index. "
+       "Record where the file came from as origin when known. No media files are copied or moved.",
+       {"index": STR, "assets": {"type": "array", "minItems": 1, "items": {
+           "type": "object", "properties": {"path": STR, "kind": {"enum": list(audio_library.KINDS)},
+               "title": {"type": ["string", "null"]}, "artist": {"type": ["string", "null"]},
+               "origin": {"type": ["string", "null"]}, "tags": TEXT_LIST, "stream": INT},
+           "required": ["path", "kind"], "additionalProperties": False}}}, ["index", "assets"])
+expose("find_audio_assets", audio_library.find_audio_assets,
+       "Search a local audio library by kind, text or exact tags. Use the asset ID to verify its file hash "
+       "and obtain a source record for edit-project.json. Reports missing or changed files.",
+       {"index": STR, "kind": {"enum": list(audio_library.KINDS)}, "query": STR, "tags": TEXT_LIST,
+        "asset_id": STR, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        "offset": {"type": "integer", "minimum": 0}}, ["index"])
 expose("episode_cleanup", cleanup_tools.episode_cleanup,
        "List or preview registered episode intermediate cleanup. Apply only for the user's chosen final, its preview ID and explicit confirmation.",
        {"project": STR, "action": {"enum": ["list", "preview", "apply"]}, "final": STR,
