@@ -144,29 +144,38 @@ def read_json(path):
         return None
 
 
+def reap(process, timeout):
+    # Cleanup waits stay bounded: a process that cannot be reaped must not decide the run's outcome.
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def kill_group(process):
     # Reap the group even when its leader exited before its children did.
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        pass
+    reap(process, 2)
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait(timeout=5)
+    return reap(process, 5)
 
 
 def command(args, deadline, *, cwd=None, log=None, env=None, stage=None):
-    with subprocess.Popen(
+    # The process is not a context manager: leaving the block must not wait on a
+    # process that kill_group could not reap after a deadline or a failure.
+    process = subprocess.Popen(
         [str(arg) for arg in args], cwd=cwd, stdin=subprocess.DEVNULL,
         stdout=log if log is not None else subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", start_new_session=True, env=env,
-    ) as process:
+    )
+    try:
         try:
             while True:
                 try:
@@ -192,6 +201,9 @@ def command(args, deadline, *, cwd=None, log=None, env=None, stage=None):
             label = f"{stage}（{program}）" if stage else program
             raise RuntimeFailure("subprocess", f"{label} 退出码 {process.returncode}。{detail}".strip())
         return (output or "").strip()
+    finally:
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
 
 
 @contextmanager
@@ -988,11 +1000,13 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
     (run_root / "models").mkdir(exist_ok=True)
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": device, "PYTHONUNBUFFERED": "1"}
     args = [executable, checkout / "main.py", "--base-directory", run_root, "--listen", "127.0.0.1", "--port", str(port), "--disable-all-custom-nodes", "--offline", "--disable-metadata", "--disable-assets"]
-    with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
-        [str(arg) for arg in args], cwd=checkout, stdin=subprocess.DEVNULL, stdout=log,
-        stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    ) as process:
+    with log_path.open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            [str(arg) for arg in args], cwd=checkout, stdin=subprocess.DEVNULL, stdout=log,
+            stderr=subprocess.STDOUT, env=env, start_new_session=True,
+        )
         guard = None
+        reaped = True
         try:
             guard = subprocess.Popen([sys.executable, "-c", COMFY_GUARD, str(process.pid), str(deadline)],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1034,12 +1048,16 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                 emit(config, "output_ready", sha256=sha, size_bytes=size, **segment_fields)
         finally:
             try:
-                kill_group(process)
+                reaped = kill_group(process)
             finally:
                 if guard is not None:
                     if guard.poll() is None:
                         guard.terminate()
-                    guard.wait(timeout=3)
+                        if not reap(guard, 3):
+                            guard.kill()
+                            reap(guard, 3)
+            if not reaped:
+                print("cleanup: the ComfyUI process group was not reaped after SIGKILL", flush=True)
 
 
 def run(config):

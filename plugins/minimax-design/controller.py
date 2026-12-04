@@ -46,6 +46,7 @@ COLAB_ALLOCATION_SETTLE = 15
 COLAB_PREFLIGHT_RESERVE = 45
 COLAB_BACKEND_RETRY_ATTEMPTS = 30
 COLAB_BACKEND_RETRY_BACKOFF_MAX = 30
+COLAB_THROTTLE_BACKOFF = 60
 COLAB_SETUP_RESERVE = 900
 COLAB_RENDER_RESERVE_PER_SECOND = 72
 GENERATION_PRELUDE_BACKOFF = (5, 15, 30, 60, 120)
@@ -58,10 +59,11 @@ CAPACITY = re.compile(r"RESOURCE_EXHAUSTED|no available (?:runtime|accelerator|g
                       r"(?:not enough|insufficient) (?:resources|capacity)|no compatible runtime spec|"
                       r"^\[colab\] (?:Backend rejected accelerator '[A-Za-z0-9]+'\.|"
                       r"Allocation refused \(precondition failed\)\.)", re.I | re.M)
-COLAB_BACKEND_HTTP_STATUS = {"Bad Gateway": 502, "Service Unavailable": 503, "Gateway Timeout": 504}
+COLAB_BACKEND_HTTP_STATUS = {"Bad Gateway": 502, "Service Unavailable": 503, "Gateway Timeout": 504,
+                             "Too Many Requests": 429}
 COLAB_ASSIGN_BACKEND_ERROR = re.compile(
     r"^ColabRequestError: Failed to issue request (?:GET|POST)\b[^\r\n]*"
-    r"(?:\r?\n[^\r\n]+){0,3}?:[ \t]*(Bad Gateway|Service Unavailable|Gateway Timeout)[ \t\r]*$", re.M)
+    r"(?:\r?\n[^\r\n]+){0,3}?:[ \t]*(Bad Gateway|Service Unavailable|Gateway Timeout|Too Many Requests)[ \t\r]*$", re.M)
 COLAB_ASSIGN_DISCONNECT = re.compile(
     r"^(?:requests\.exceptions\.)?ConnectionError:[ \t]+\('Connection aborted\.',\s*"
     r"RemoteDisconnected\('Remote end closed\s+connection without response'\)\)", re.M)
@@ -962,9 +964,11 @@ def submit_review_resume(job, plan_job_id, plan_sha256):
                 "session": checkpoint["session"], "monitor_pid": process.pid}
 
 
-def update(job, phase, **fields):
+def update(job, phase, *, clear=(), **fields):
     path = job / "status.json"
     old = read_json(path) if path.exists() else {"job_id": job.name}
+    for key in clear:
+        old.pop(key, None)
     save(path, {**old, **fields, "phase": phase, "updated_at": time.time()})
 
 
@@ -1622,7 +1626,8 @@ def _run_worker(job, plan, run_log):
             save(job / "lease.json", lease)
             if index == 0 and alloc_attempt == 0:
                 pool.update(claim["id"], "submitting", job.name)
-            update(job, "allocating", gpu=item["gpu"], variant=item["variant"],
+            update(job, "allocating", clear=("allocation_failure",),
+                   gpu=item["gpu"], variant=item["variant"],
                    precision=item["precision"], session=session, runtime_released=False)
             emit_queue_hook(job, plan, "allocating", session=session, gpu=item["gpu"], attempt=session_counter)
             reply = call(["new", "-s", session, "--gpu", item["gpu"], *memory_flag], alloc_timeout, on_output=stream)
@@ -1642,13 +1647,17 @@ def _run_worker(job, plan, run_log):
             if not uncertain and (backend_error := COLAB_ASSIGN_BACKEND_ERROR.search(reason)):
                 http_reason = backend_error[1]
                 http_status = COLAB_BACKEND_HTTP_STATUS[http_reason]
-                detail = f"Colab allocation backend is temporarily unavailable (HTTP {http_status} {http_reason})."
-                failure = {"kind": "backend_unavailable", "http_status": http_status, "message": detail,
+                throttled = http_status == 429
+                kind = "backend_throttled" if throttled else "backend_unavailable"
+                message = "Colab rate-limited the allocation request" if throttled else "Colab allocation backend is temporarily unavailable"
+                detail = f"{message} (HTTP {http_status} {http_reason})."
+                failure = {"kind": kind, "http_status": http_status, "message": detail,
                            "cli_exit_code": reply["exit_code"]}
                 update(job, "allocation_failed", allocation_failure=failure)
                 log_event(job, "allocation_failed", session=session, **failure)
                 retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
-                backoff = min(COLAB_BACKEND_RETRY_BACKOFF_MAX, 15 * (2 ** alloc_attempt))
+                backoff = (COLAB_THROTTLE_BACKOFF if throttled
+                           else min(COLAB_BACKEND_RETRY_BACKOFF_MAX, 15 * (2 ** alloc_attempt)))
                 remaining = deadline - time.time()
                 # A 503 from the assignment backend is the normal answer while a contended GPU shape has
                 # no capacity, and the streak can last for hours. Keep probing for as long as a late

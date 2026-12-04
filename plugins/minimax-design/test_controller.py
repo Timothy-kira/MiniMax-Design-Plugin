@@ -753,6 +753,69 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(any(event["patient"] for event in retries[:3]))
         self.assertNotIn("notebook-fragment-secret", json.dumps(state))
 
+    def test_allocation_503_then_success_keeps_only_the_historical_failure(self):
+        provider = ColabFixture()
+        allocate = provider.run_colab
+        now = [1000.0]
+        failed = self.unavailable_backend(provider, now)
+
+        def flaky(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "sessions" or (argv[0] == "new" and argv[2].endswith("-1")):
+                return failed(account, argv, timeout_seconds, stdin, on_output)
+            if argv[0] == "new":
+                self.assertNotIn("allocation_failure", controller.status(self.job.name))
+            return allocate(account, argv, timeout_seconds, stdin, on_output)
+
+        def advance(seconds):
+            now[0] += max(0, seconds)
+
+        provider.run_colab = flaky
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 3000}
+        with (patch.object(controller.time, "time", side_effect=lambda: now[0]),
+              patch.object(controller.time, "sleep", side_effect=advance)):
+            self.exercise(plan, provider, "completed")
+
+        state = controller.status(self.job.name)
+        self.assertTrue(state["runtime_released"])
+        self.assertNotIn("allocation_failure", state)
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        rejected = [event["http_status"] for event in events if event["event"] == "allocation_failed"]
+        self.assertEqual(rejected, [503])
+
+    def test_allocation_429_requires_absence_and_uses_throttle_backoff(self):
+        provider = ColabFixture()
+        allocate = provider.run_colab
+        now = [1000.0]
+        attempts = []
+
+        def throttled(account, argv, timeout_seconds, stdin=None, on_output=None):
+            if argv[0] == "new":
+                attempts.append(now[0])
+            if argv[0] == "new" and len(attempts) == 1:
+                provider.calls.append(argv)
+                return {"exit_code": 1, "stdout": "", "stderr": (
+                    "ColabRequestError: Failed to issue request POST\n"
+                    "[REDACTED_URL]: Too Many Requests\n"
+                )}
+            if argv[0] == "sessions":
+                provider.calls.append(argv)
+                return {"exit_code": 0, "stderr": "", "stdout": "[colab] No active sessions found on server.\n"}
+            return allocate(account, argv, timeout_seconds, stdin, on_output)
+
+        def advance(seconds):
+            now[0] += seconds
+
+        provider.run_colab = throttled
+        plan = self.plan(gpus=["A100"]) | {"timeout_seconds": 3000}
+        with (patch.object(controller.time, "time", side_effect=lambda: now[0]),
+              patch.object(controller.time, "sleep", side_effect=advance)):
+            self.exercise(plan, provider, "completed")
+        self.assertEqual([argv[0] for argv in provider.calls[:3]], ["new", "sessions", "new"])
+        self.assertEqual(attempts[1] - attempts[0], 60)
+        records = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        failure = next(record for record in records if record["event"] == "allocation_failed")
+        self.assertEqual((failure["kind"], failure["http_status"]), ("backend_throttled", 429))
+
     def test_allocation_backend_503_stops_before_generation_time_is_lost(self):
         provider = ColabFixture()
         now = [1000.0]

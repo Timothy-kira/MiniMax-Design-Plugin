@@ -13,7 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import runtime_remote as worker
 
@@ -49,6 +49,22 @@ class PathAndGraphTests(unittest.TestCase):
         self.assertEqual(installer, [executable, "-m", "pip"])
         self.assertEqual(run.call_count, 1)
         self.assertNotIn("--without-pip", run.call_args.args[0])
+
+    def test_command_timeout_is_not_replaced_by_cleanup_timeout(self):
+        timeout = worker.subprocess.TimeoutExpired(["fixture"], 2)
+        child = Mock(pid=1234, stdout=io.StringIO())
+        child.__enter__ = Mock(return_value=child)
+        child.__exit__ = Mock(return_value=False)
+        child.wait.side_effect = [timeout, timeout]
+        with (patch.object(worker.subprocess, "Popen", return_value=child),
+              patch.object(worker.signal, "SIGKILL", 9, create=True),
+              patch.object(worker.os, "killpg", create=True) as signal_group):
+            with self.assertRaisesRegex(worker.RuntimeFailure, "运行阶段超时") as failure:
+                worker.command(["fixture"], time.monotonic() - 1)
+        self.assertEqual(failure.exception.kind, "timeout")
+        self.assertEqual([call.kwargs["timeout"] for call in child.wait.call_args_list], [2, 5])
+        self.assertEqual(signal_group.call_count, 2)
+        self.assertTrue(child.stdout.closed)
 
     def test_relative_paths_confined(self):
         for value in (".", "../output", "a/../output", "a//output", "a\\output", "/etc/passwd", "C:foo"):
@@ -355,6 +371,56 @@ class LinuxIntegrationTests(unittest.TestCase):
         self.assertTrue((self.root / "video.mp4").is_file())
         self.assertEqual([marker["phase"] for marker in self.markers()], ["sampling", "output_ready"])
         self.assertNotIn("segment_id", self.markers()[1])
+        self.assert_server_stopped()
+
+    def test_render_keeps_verified_output_if_process_reap_times_out(self):
+        start_process = worker.subprocess.Popen
+        comfy = self.root / "main.py"
+
+        def spawn(args, **kwargs):
+            child = start_process(args, **kwargs)
+            if len(args) > 1 and args[1] == str(comfy):
+                wait = child.wait
+
+                def wait_then_timeout(timeout=None):
+                    result = wait(timeout=timeout)
+                    if timeout == 5:
+                        # Reap the real child so the simulated timeout cannot leak it.
+                        raise worker.subprocess.TimeoutExpired(args, timeout)
+                    return result
+
+                child.wait = wait_then_timeout
+            return child
+
+        with patch.object(worker.subprocess, "Popen", side_effect=spawn):
+            self.render_fixture({"job_id": "h3-deadbeef", "nonce": "fixture", **self.workflow()})
+        lines = self.records.getvalue().splitlines()
+        markers = [json.loads(line[len("H3COLAB "):]) for line in lines if line.startswith("H3COLAB ")]
+        self.assertEqual([entry["phase"] for entry in markers], ["sampling", "output_ready"])
+        content = (self.root / "video.mp4").read_bytes()
+        self.assertEqual(markers[-1]["sha256"], hashlib.sha256(content).hexdigest())
+        self.assertTrue(any("not reaped after SIGKILL" in line for line in lines
+                            if not line.startswith("H3COLAB ")))
+        self.assert_server_stopped()
+
+    def test_render_keeps_verified_output_if_guard_reap_times_out(self):
+        start_process = worker.subprocess.Popen
+        guard = Mock()
+        guard.poll.return_value = None
+        guard.wait.side_effect = worker.subprocess.TimeoutExpired(["guard"], 3)
+
+        def spawn(args, **kwargs):
+            if len(args) > 2 and args[1:3] == ["-c", worker.COMFY_GUARD]:
+                return guard
+            return start_process(args, **kwargs)
+
+        with patch.object(worker.subprocess, "Popen", side_effect=spawn):
+            self.render_fixture({"job_id": "h3-deadbeef", "nonce": "fixture", **self.workflow()})
+        self.assertEqual([entry["phase"] for entry in self.markers()], ["sampling", "output_ready"])
+        self.assertTrue((self.root / "video.mp4").is_file())
+        self.assertEqual([entry.kwargs["timeout"] for entry in guard.wait.call_args_list], [3, 3])
+        guard.terminate.assert_called_once()
+        guard.kill.assert_called_once()
         self.assert_server_stopped()
 
     def test_render_batch_reuses_process_and_publishes_each_verified_video(self):
