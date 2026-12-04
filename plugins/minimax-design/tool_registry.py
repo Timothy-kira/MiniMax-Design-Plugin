@@ -2,7 +2,11 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import cleanup_tools
+import colab_workflow
 import controller
+import editorial_tools
+import h3_posts
 import local_assets
 import media_tools
 import design_bridge
@@ -17,6 +21,10 @@ NUM = {"type": "number"}
 DICT = {"type": "object"}
 CLI_TRANSPORT = {"type": "string", "enum": list(controller.CLI_TRANSPORTS)}
 QUEUE_HOOK = {"type": "string", "enum": list(controller.QUEUE_HOOK_MODES)}
+TEXT_LIST = {"type": "array", "items": STR}
+OBJECT_LIST = {"type": "array", "items": DICT}
+WATCH_PHASES = {"type": "array", "minItems": 1, "uniqueItems": True,
+                "items": {"type": "string", "enum": list(controller.WATCH_PHASES)}}
 
 
 def mapping(value):
@@ -82,14 +90,31 @@ expose("start_video", controller.start_video, "Run a frozen plan in its own Cola
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
 expose("video_status", controller.status, "Read the local persisted status, release receipt and verified paths, including already downloaded segments of an unfinished batch.",
        {"job_id": STR}, ["job_id"])
+expose("colab_overview", colab_workflow.colab_overview,
+       "Read local Relax readiness, account verification, model cards, LoRAs, cache settings and recent handoffs together. Does not contact Colab.",
+       {"limit": INT})
+expose("job_report", colab_workflow.job_report,
+       "Report download receipts and verified provider release evidence separately. Rehash originals only when verify_outputs is requested.",
+       {"job_id": STR, "verify_outputs": BOOL}, ["job_id"])
 expose("prepare_video_watch", controller.prepare_video_watch,
        "Prepare native current-chat notifications for selected video job phases using Relax Agent. "
        "Pass the returned watch_id and config SHA to the host's kaggle_stage_watch start action.",
        {"job_id": STR, "watch_id": STR, "thread_id": STR, "authorization_receipt": STR,
-        "phases": {"type": "array", "minItems": 1, "uniqueItems": True,
-                   "items": {"type": "string", "enum": list(controller.WATCH_PHASES)}},
+        "phases": WATCH_PHASES,
         "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
        ["job_id", "watch_id", "thread_id", "authorization_receipt", "phases"])
+expose("authorize_video_watch", colab_workflow.authorize_video_watch,
+       "Record an explicit human grant for this exact host thread and freeze the watch. Use the user's actual words. Does not start or deliver the watch.",
+       {"job_id": STR, "watch_id": STR, "thread_id": STR, "phases": WATCH_PHASES, "user_request": STR,
+        "authorization_source": {"enum": ["user_message", "questionnaire"]},
+        "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
+       ["job_id", "watch_id", "thread_id", "phases", "user_request", "authorization_source"])
+expose("trim_segment_to_edit_frames", h3_posts.trim_segment_to_edit_frames,
+       "Render one exact H3 segment from its verified original and frozen edit_frames into a new MP4 with a local edit receipt.",
+       {"job_id": STR, "segment_id": STR, "take": INT, "output": STR}, ["job_id", "segment_id", "output"])
+expose("concat_segments", h3_posts.concat_segments,
+       "Join verified originals from one H3 take in frozen or explicitly supplied order. Returns exact edits, audio checks and seam measurements.",
+       {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
 expose("cancel_video", controller.cancel_video, "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])
 expose("audit_video_claims", controller.audit_video_claims,
@@ -118,6 +143,9 @@ expose("design_asset_search", design_bridge.design_asset_search,
         "order": {"type": "object", "properties": {"by": {"enum": ["createdAt", "updatedAt", "position"]},
                   "direction": {"enum": ["asc", "desc"]}}, "required": ["by", "direction"]},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR}, ["project_id"])
+expose("design_asset_members", design_bridge.design_asset_members,
+       "Read composition members in one project, batching native reads, following member cursors and preserving per-item results in input order.",
+       {"project_id": STR, "composition_ids": TEXT_LIST}, ["project_id", "composition_ids"])
 expose("align_edit_timeline", media_tools.align_timeline,
        "Reuse approved local dialogue and BGM timings on another cut of the same source. "
        "Uses original media, edit cuts, and optionally an existing clip match. "
@@ -139,6 +167,45 @@ expose("match_edit_clip", media_tools.match_clip,
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
        {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
+expose("episode_cleanup", cleanup_tools.episode_cleanup,
+       "List or preview registered episode intermediate cleanup. Apply only for the user's chosen final, its preview ID and explicit confirmation.",
+       {"project": STR, "action": {"enum": ["list", "preview", "apply"]}, "final": STR,
+        "preview_id": STR, "confirm": BOOL}, ["project"])
+expose("split_storyboard", editorial_tools.split_storyboard,
+       "Split a structured storyboard at absolute millisecond cuts. Preserve original text and IDs; convert shot and event intervals into the segment's clock.",
+       {"mother": DICT, "cuts": {"type": "array", "items": INT}}, ["mother", "cuts"])
+expose("verify_split", editorial_tools.verify_split,
+       "Compare independent storyboard segments with the canonical split of the current mother storyboard and report changed or missing segments.",
+       {"mother": DICT, "cuts": {"type": "array", "items": INT}, "segments": OBJECT_LIST},
+       ["mother", "cuts", "segments"])
+expose("sync_storyboard_splits", editorial_tools.sync_storyboard_splits,
+       "Rebuild all named timeline layouts from the same reviewed mother storyboard, keeping a common fingerprint.",
+       {"mother": DICT, "layouts": mapping({"type": "array", "items": INT})}, ["mother", "layouts"])
+expose("propose_prompt_patches", editorial_tools.propose_prompt_patches,
+       "Save identified minimal prompt replacements against the exact current source. Does not edit it.",
+       {"source": STR, "proposals": OBJECT_LIST}, ["source", "proposals"])
+expose("approve_prompt_patches", editorial_tools.approve_prompt_patches,
+       "Record the exact human approval and selected proposal item IDs.",
+       {"proposal_id": STR, "approved_ids": TEXT_LIST, "user_request": STR},
+       ["proposal_id", "approved_ids", "user_request"])
+expose("apply_prompt_patches", editorial_tools.apply_prompt_patches,
+       "Apply recorded approved changes only to a new file, after rechecking the source fingerprint.",
+       {"proposal_id": STR, "output": STR}, ["proposal_id", "output"])
+expose("review_dialogue_draft", editorial_tools.review_dialogue_draft,
+       "Identify draft dialogue discrepancies and return a fingerprint for explicit review decisions.",
+       {"draft": STR}, ["draft"])
+expose("approve_dialogue_draft", editorial_tools.approve_dialogue_draft,
+       "Write approved dialogue cue data after the user resolves the reported discrepancy IDs.",
+       {"draft": STR, "review_sha256": STR, "decisions": OBJECT_LIST, "user_request": STR, "output": STR},
+       ["draft", "review_sha256", "decisions", "user_request", "output"])
+expose("approve_subtitle_export", editorial_tools.approve_subtitle_export,
+       "Record human approval of this exact ASS file and source video after preview review.",
+       {"source": STR, "ass": STR, "user_request": STR, "output": STR, "dialogue_approval": STR},
+       ["source", "ass", "user_request", "output"])
+expose("burn_approved_subtitles", editorial_tools.burn_approved_subtitles,
+       "Verify the approved ASS and source fingerprint, then burn subtitles once into a new MP4.",
+       {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT},
+       ["source", "ass", "approval", "output"])
 
 expose("find_local_assets", local_assets.search,
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
@@ -161,6 +228,10 @@ expose("find_design_tasks", design_bridge.project_tasks,
 expose("continue_design_task", design_bridge.continue_task,
        "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
        {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
+expose("recover_design_task", design_bridge.recover_design_task,
+       "Verify and record one exact Design task by ID or by the original session plus tool call or user message. Return ambiguous candidates without recording them.",
+       {"project_id": STR, "task_id": STR, "session_id": STR, "tool_use_id": STR, "user_message_id": STR},
+       ["project_id"])
 expose("place_design_asset", design_bridge.place_design_asset,
        "Place a confirmed current Design asset version in an existing composition by reference, without copying its file. "
        "Retry an unknown result with the same arguments.",

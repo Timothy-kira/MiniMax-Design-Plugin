@@ -5,11 +5,11 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 首次配置 Colab 或使用新版 Design 时先调用 `setup_relax_dependency`，由脚本检查本机并按需升级。仅当结果要求首次安装授权时，用当前宿主的问卷工具给出「同意安装」和「暂不安装」。MiniMax Code 有 `AskUserQuestion` 时使用它。当前宿主缺少问卷时，在聊天中等待明确答复。收到同意后再调用 `setup_relax_dependency(authorized=true)`，看安装回执后继续 Colab 任务。
 
-先用 `doctor` 或 `list_cards` 查看账号、缓存设置和模型卡。用 `colab_accounts` 管理账号，用 `configure_runtime` 核对或修改本地设置。用 `plan_video` 查看模型精度顺序、候选显卡、时长及需要传输的素材。生成任务的素材清单须排除导演白模及其截帧。模型卡可以通过 `register_card` 导入。
+开工先用 `colab_overview` 一次读取本地账号验证状态、模型卡、LoRA、缓存设置和近期交接。要实测提供商连接时用 `doctor(live=true)`。账号由 `colab_accounts` 管理。用 `plan_video` 冻结候选显卡、时长和素材，生成任务排除导演白模及其截帧。
 
 同时查询模型卡、LoRA 或近期交接记录时，用 `read_batch` 把独立读取合成一次宿主调用，按输入顺序取回结果。下一项依赖前一项返回值时，分开调用。
 
-原生 H3 的 LoRA 用 `register_lora` 独立登记，明确选择底模卡和兼容变体。用 `list_loras` 核对可用绑定。用 `plan_video` 分别选择模型卡 `card` 和 `loras` 名称与强度，使用纯底模时传空的 `loras`。卡中的底模权重变化后，旧绑定会从对应变体停用。登记回执仅表示检查了文件来源和底模绑定，只有实际加载验证后才能报告 GPU 兼容。
+原生 H3 的 LoRA 用 `register_lora` 独立登记，明确选择底模卡和兼容变体。用 `list_loras` 核对可用绑定。用 `plan_video` 分别选择模型卡 `card` 和 `loras` 名称与强度，使用纯底模时传空的 `loras`。卡中的底模权重变化后，旧绑定会从对应变体停用。`list_loras` 会返回 `gpu_load_verified` 和相关作业、变体及输出哈希。证据绑定实际生成所用 LoRA 和底模的 SHA-256；预检或登记完成时仍显示未验证。
 
 用 `preflight_only: true` 核对实际 GPU、内存与磁盘空间。生成任务在同一台 VM 上完成这些检查后再加载模型。模型精度、剪枝和编码器量化从卡里读取。
 
@@ -25,9 +25,9 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 同一 Colab 账号可并行启动两个独立作业，各自持有任务 ID、实例名称、进度、产物和释放回执，实际分配取决于 Colab。一个作业内的分段和候选仍共享该作业的同一台 VM。用各自的 `job_id` 查看进度或取消。
 
-拼多段时，以实际画面和原片剪点核对接缝。如果两段接点确实重复一帧，可删去重复帧并让同期声音跟随。需要做音频淡化时，按实际可用的源音频余量选择范围，并复核拼接后的声画同步。
+分段下载后，用 `trim_segment_to_edit_frames` 精确导出单段；整条则直接调用 `concat_segments`，从同一 take 的已校验原片出发。工具输出新的 MP4 和 `.edit.json` 回执，保留原片。只移除图像相同且前后运动足以确认的重复接点帧；硬切与不确定接点保留，回执记录画面差异、音轨位置及跳变。默认保持原声；确需淡化时可指定 `crossfade_ms`，仅处理工具确认有足量、低电平源音频的接点。发现误裁时从原片生成新版本。
 
-提交后给用户任务 ID 和状态查看方法。独立监控进程检查关键日志、超时和算力释放，完成钩子把成片保存到本机。用户询问时用 `video_status` 读一次。只有状态确认算力已释放时才这样报告。需要终止时使用 `cancel_video`，它只停止该作业的运行时。Colab 分配超时后，本地名称查不到仅表示映射缺失。核对提供商对该会话的终止回执，或在分配窗口结束后用服务端会话列表确认该名称已不存在。即使另一台已命名实例还在运行，也可以确认本作业的实例不存在。有未命名分配时继续保留待核查状态。
+提交后给用户任务 ID 和状态查看方法。独立监控负责日志、超时、下载和释放。用 `job_report` 汇报实际下载和提供商释放回执；只有 `release.verified` 为真才报告已释放。验收原件时可传入 `verify_outputs=true` 复算 SHA-256。需要终止时使用 `cancel_video`，它只停止该作业的运行时。
 
 本地容量已满时，先用 `audit_video_claims(job_id)` 查看占用作业、状态、年龄和相互矛盾的终态凭据。本地满额的工具错误与竞态中的 `admission_failed` 事件都表示该次尝试未发出云端分配请求。若账本仍保留已结束作业的内部占用，核对作业和占用 ID 后用 `reconcile_video_claim(job_id, claim_id, confirm=true)`。该操作仅查询原绑定账号的命名会话和服务端列表，验证作业运行时确已不存在后才更正本地租约、记录证据并释放本地位置。无法查实、活跃或未命名的分配继续占位。
 
@@ -63,7 +63,7 @@ ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的�
 
 `plan_video(cli_transport="configured")` 使用账号保存的传输。`auto` 沿用已配置的 WSL 或明确的网络路由。本机受管 CLI 作为显式选项时，先用 `doctor(live=true, cli_transport="native")` 核对版本与账号，通过后才用 `native` 规划新作业。Windows 下，该只读检查确认身份和 CLI 可达性，GPU 分配和生成需要另行验证。配置了明确网络路由的账号继续使用该路由。计划回执显示首选路径，启动后保存实际绑定并记录 `cli_route_bound`，恢复核查和释放走绑定路径并实时复核账号。原生模式优先使用 uv 工具目录中版本匹配的官方 CLI，入口缺失或版本不同则由 uv 启动绑定版本。
 
-MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启动本机 Design 并确认 `list_projects` 返回项目。撰写或优化各模型的分镜提示词时使用官方 `sd25-pe`。已有提示词直接按用户要求提交。Design 生成返回任务 ID 后，调用 `continue_design_task` 保存项目和任务 ID。任意使用相同本地状态目录的 MCP 客户端可用 `list_task_handoffs` 找回登记的 Design 任务和 Colab 作业。若原客户端还没登记就掉线，用 `find_design_tasks` 从原 Design 项目找回任务。用 `continue_design_task(wait=true)` 等待原任务。任务失败时读取原任务提供的恢复操作，按用户授权处理。Colab 作业用原 ID 调用 `video_status`。生成 H3 时使用内置 `minimax-h3-design` 的素材标记和模型实际支持的输入与秒数。用 `read_design_workflow` 读取现有 ComfyUI 节点和模型依赖，经用户授权用 `deliver_video_to_design` 导入本地成片。导入批次中的单段时传入 `segment_id`。
+首次 Design 查询会自动唤醒客户端并验证项目连接，`ensure_design` 用于诊断连接。获得项目和任务 ID 后用 `continue_design_task` 登记，支持等待原任务。掉线时用 `recover_design_task` 按明确任务 ID 或会话与工具调用凭据恢复；结果不唯一时由用户选定任务。用 `design_asset_members` 批量读取构图成员；用 `list_task_handoffs` 找回已有登记。生成提示词按官方 `sd25-pe` 或用户已给定的原文。需要读取现有 ComfyUI 节点时用 `read_design_workflow`，经授权可用 `deliver_video_to_design` 导入已核验的单段或成片。
 
 下载传输失败时插件自动重试一次。作业遇错且租约仍待处理时进入 `review_pending`，事件日志记录 `diagnostic_required`。先用 `review_runtime(action="inspect", probe_exec=True)`（或 `probe_session`）核对实际实例与内核 `exec` 可达性，再查出错阶段、插件调用链和可复用资产。若 `status` 显示 `IDLE` 但 `exec` 探测超时（exit 124 / `exec_reachable: false`），按该作业的命名会话核对是否能继续使用，释放时检查该会话的回执。`wsl.exe` 产生的 UTF-16LE 空字节警告会由 `clean_cli_text` 剥离，避免干扰日志与错误判读。可修复且 `exec_reachable: true` 时用 `keep` 记录继续使用的依据。确认无需保留时用 `release` 记录原因并清理。修复已复现的插件缺陷后验证并更新相关 skill。
 
@@ -77,7 +77,7 @@ MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启�
 
 需要立即复查 CLI 版本时调用 `check_colab_cli_update`，自动启动检查会复用最近 24 小时的成功回执。连接中断后，恢复检查先核对计划中的分段是否出齐，出齐后再读取视频计算 SHA-256。
 
-用户要求任务触发当前会话时，先写一份 Relax Agent 授权回执 JSON，再从当前宿主调用 `prepare_video_watch`。回执必须含 `authorized: true`、`thread_id` 与 `allowed_thread_id`（都等于目标会话 ID）、`user_request`（记录用户的原话）、`authorization_source`（记录授权来源）和 `allowed_progress_files`（非空数组，填入 `video_status(job_id)` 返回的 `status_path` 绝对路径）；`workspace` 与 `delivery_host` 可选，填了就必须与 `prepare_video_watch` 的参数一致。`status.json` 本身不是回执，把它的路径直接传给 `authorization_receipt` 会得到 `Explicit human authorization must bind this exact current thread`。回执写好后把回执路径作为 `authorization_receipt` 传入，并传入原 `job_id`、新 `watch_id`、目标 `thread_id` 和用户选定的 `phases`。MiniMax Code 还需提供该会话原工作区，可填在 `workspace` 或回执中。prepare 之后不要再改这份回执，watch 每次读取都会校验它的哈希。可订阅等待提交生成、等待人工复核、清理待处理、失败、完成或取消。该监控读取作业状态快照；逐段成片记录在作业的事件日志与输出清单。
+用户明确授权当前会话接收视频作业事件后，调用 `authorize_video_watch`，传入原话、授权来源（`user_message` 或 `questionnaire`）、同一宿主的确切会话 ID、作业 ID、监控 ID 和所选阶段。MiniMax Code 还需要原工作区。工具生成并冻结授权回执；已有正式回执仍可用 `prepare_video_watch`。工具仅准备配置，启用监控继续用宿主的 Relax Agent。
 
 核对返回的 `delivery_host`、`watch_id` 和冻结配置哈希，通过同一宿主的 Relax Agent `kaggle_stage_watch` 执行 `start`、`status` 或 `stop`。Codex 使用 App 当前对话，Antigravity 使用该会话授权的 Sidecar，MiniMax Code 使用绑定的原生会话。按 Relax Agent 的 `log-monitor` 用独立 canary 核对该会话的实际投递回执。失败或结果不明时保留事件和回执供排查。
 

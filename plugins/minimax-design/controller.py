@@ -20,6 +20,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
+import lora_evidence
 import managed_cli
 import relax_dependency
 from job_log import RunLog, LogCursor
@@ -282,7 +283,7 @@ def register_card(path, replace=False):
 
 
 def list_loras():
-    return list_lora_registrations(ROOT)
+    return [lora_evidence.with_gpu_evidence(ROOT, item) for item in list_lora_registrations(ROOT)]
 
 
 def register_lora(*, replace=False, **arguments):
@@ -2144,6 +2145,11 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
             update(job, "downloading")
             stem = "video"
         receipt = download_output(job, session, call, stream, check_cancel, artifact, stem)
+        try:
+            lora_evidence.record_gpu_evidence(ROOT, job.name, active_plan, remote_config, checkpoint,
+                                              segment_id, receipt, save)
+        except (OSError, ValueError, KeyError) as error:
+            log_event(job, "lora_evidence_write_failed", error_type=type(error).__name__)
         if not batch_ids:
             save(job / "artifact.json", receipt)
             return

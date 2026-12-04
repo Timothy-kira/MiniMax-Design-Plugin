@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+from editorial_tools import approve_subtitle_export
 from test_fast_media import FFMPEG, av
 
 SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/burn_subtitles.py"
@@ -43,7 +44,7 @@ class SubtitleExportTests(unittest.TestCase):
             timeout=20,
         )
 
-    def cli(self, output=None, ok=True):
+    def cli(self, output=None, ok=True, extra=()):
         result = subprocess.run(
             [
                 sys.executable,
@@ -55,6 +56,7 @@ class SubtitleExportTests(unittest.TestCase):
                 str(output or self.output),
                 "--encoder",
                 "libx264",
+                *extra,
             ],
             env={**os.environ, "FFMPEG_BINARY": FFMPEG},
             capture_output=True,
@@ -167,6 +169,20 @@ class SubtitleExportTests(unittest.TestCase):
         for pts, luma in result[3].items():
             with self.subTest(pts=pts):
                 self.assertEqual(luma > 200, 0.60 <= float(pts) < 1.00)
+
+    def test_managed_export_pins_approved_subtitle_bytes_and_preserves_aac(self):
+        self.create_input("0", "0.25")
+        approval = self.folder / "approval.json"
+        approve_subtitle_export(str(self.source), str(self.ass), "Approved this ASS export.", str(approval))
+        original = self.ass.read_bytes()
+        self.ass.write_bytes(original + b"\n; changed after review\n")
+        self.assertIn("changed after export approval", self.cli(ok=False, extra=("--approval", str(approval))))
+        self.assertFalse(self.output.exists())
+        self.ass.write_bytes(original)
+        result = self.cli(extra=("--approval", str(approval)))
+        self.assertEqual(result["approval"], str(approval))
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+        self.assertIn("requires a new output path", self.cli(ok=False, extra=("--approval", str(approval))))
 
     def test_caption_times_are_relative_to_nonzero_source_origin(self):
         self.create_input("0.5", "0.5")

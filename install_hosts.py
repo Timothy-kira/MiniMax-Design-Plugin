@@ -157,6 +157,9 @@ def changes_for(target, current, release, previous, launcher=None):
             base, data, local = previous.get(name), release.get(name), current.get(name)
             if base == data:
                 continue
+            if local is None and base is not None and name.startswith("test_") and name.endswith(".py"):
+                # A runtime-only host can intentionally omit previously shipped repository tests.
+                continue
             try:
                 merged = merge_host_file(name, base, data, local)
             except ValueError as error:

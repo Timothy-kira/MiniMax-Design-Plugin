@@ -84,7 +84,7 @@ def validate_cues(cues):
     return checked
 
 
-def load_captions(path):
+def load_captions(path, source_media=None):
     suffix = path.suffix.lower()
     if suffix in {".ass", ".srt"}:
         text = path.read_text(encoding="utf-8-sig")
@@ -96,26 +96,37 @@ def load_captions(path):
         values = read_json(path)
         if isinstance(values, dict) and values.get("status") == "draft":
             return validate_cues(values["full"]["segments"]), "draft"
+        if isinstance(values, dict) and values.get("schema") == "minimax-dialogue-approval-v1":
+            if (values.get("status") != "approved" or not values.get("draft_sha256")
+                    or not str(values.get("user_request", "")).strip()):
+                raise ValueError("Caption approval is incomplete")
+            if source_media is not None and values.get("source_sha256"):
+                if digest(source_media.resolve(strict=True)) != values["source_sha256"]:
+                    raise ValueError("Approved captions belong to another source revision")
+            settings = {"audio_stream": values["audio_stream"]} if "audio_stream" in values else {}
+            return [{**settings, **row} for row in validate_cues(values["subtitles"])], "approved"
         return validate_cues(values), "approved"
     raise ValueError("Choose a source-time ASS, SRT or dialogue JSON file")
 
 
 def project_subtitles(project, path):
-    captions = project["timeline"].get("subtitles", [])
+    timeline = project["timeline"]
+    captions = timeline.get("subtitles", [])
+    draft = timeline.get("subtitle_status") == "draft"
     if isinstance(captions, list):
-        return validate_cues(captions)
+        return validate_cues(captions), "draft" if draft else "project"
     if isinstance(captions, dict):
         if "file" in captions:
             file = captions["file"]
         else:
             file = project["sources"][captions["source"]]["path"]
-        values, _ = load_captions(path.parent / file)
+        values, status = load_captions(path.parent / file)
         settings = {
             key: captions[key]
             for key in ("language", "languages", "placement", "mode")
             if key in captions
         }
-        return [{**settings, **cue} for cue in values]
+        return [{**settings, **cue} for cue in values], "draft" if draft else status
     raise ValueError("Project subtitles must be an array or a caption file reference")
 
 
@@ -194,7 +205,7 @@ def map_source_cues(project, project_path, source_cues):
     mapped = {}
     for source_id, stream, start, stop, base in spans:
         for cue in source_cues.get(source_id, []):
-            if cue.get("audio_stream") is not None and cue["audio_stream"] != stream:
+            if cue.get("audio_stream") is not None and cue["audio_stream"] != (0 if stream is None else stream):
                 continue
             if result := cue_on_span(cue, start, stop, base):
                 result["audio_source"] = source_id
@@ -226,12 +237,13 @@ def source_path(project, project_path, source_id):
 def invert_approved_cues(project, project_path):
     spans = segments_for(project)
     results = {}
-    for cue in project_subtitles(project, project_path):
+    captions, status = project_subtitles(project, project_path)
+    for cue in captions:
         covered = []
         for source_id, stream, start, stop, base in spans:
             if cue.get("audio_source") is not None and cue["audio_source"] != source_id:
                 continue
-            if cue.get("audio_stream") is not None and cue["audio_stream"] != stream:
+            if cue.get("audio_stream") is not None and cue["audio_stream"] != (0 if stream is None else stream):
                 continue
             end = base + stop - start
             overlap = (max(base, cue["start"]), min(end, cue["end"]))
@@ -249,15 +261,15 @@ def invert_approved_cues(project, project_path):
                 continue
             restored.pop("source", None)
             restored.pop("audio_source", None)
-            restored["audio_stream"] = stream
+            restored["audio_stream"] = cue.get("audio_stream") if stream is None else stream
             results.setdefault(source_id, []).append(restored)
-    return results
+    return results, status
 
 
 def restore_for_cut(project, path, reference, reference_path):
-    cues = invert_approved_cues(reference, reference_path)
+    cues, status = invert_approved_cues(reference, reference_path)
     if not cues:
-        raise ValueError("The approved subtitle project has no source-aligned cues")
+        raise ValueError("The reference subtitle project has no source-aligned cues")
     checked = {}
     reference_files = {
         source_id: source_path(reference, reference_path, source_id)
@@ -288,7 +300,7 @@ def restore_for_cut(project, path, reference, reference_path):
                             f"Source no longer matches the approved fingerprint: {source_id}"
                         )
                 checked.setdefault(source_id, []).extend(cues[ref_id])
-    return checked
+    return checked, status
 
 
 def matched_cut(project, path, source_id, receipt):
@@ -358,24 +370,29 @@ def main():
         if args.captions or args.from_project:
             if args.matched_clip:
                 project = matched_cut(project, path, *args.matched_clip)
+            status = "approved"
             if args.from_project:
                 reference = args.from_project.resolve(strict=True)
-                cues = restore_for_cut(project, path, read_json(reference), reference)
+                cues, confidence = restore_for_cut(project, path, read_json(reference), reference)
+                if confidence == "draft":
+                    status = confidence
             else:
                 cues = {}
-            status = "approved"
             for source_id, file in args.captions:
-                cues[source_id], confidence = load_captions(file)
+                source = project["sources"].get(source_id)
+                media = path.parent / source["path"] if source is not None else None
+                cues[source_id], confidence = load_captions(file, media)
                 if confidence == "draft":
                     status = confidence
             result = map_source_cues(project, path, cues)
             result["status"] = status
             result["mode"] = "mapped"
         else:
+            captions, confidence = project_subtitles(project, path)
             result = {
                 "mode": "existing",
-                "status": "project",
-                "subtitles": project_subtitles(project, path),
+                "status": "draft" if confidence == "draft" else "project",
+                "subtitles": captions,
             }
         encoded = json.dumps(result, indent=2)
         if args.output:

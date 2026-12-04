@@ -36,6 +36,8 @@ Start with the current shot, its trigger, and its duration. For a revision, reus
 
 有具体建议时，在提示词正文之外逐处列出镜头时间、当前措辞、建议替换的最短文本和理由。随后用宿主的提问工具询问是否应用，可让用户选全部、指定条目或保留当前稿；没有提问工具时直接询问。等待用户明确选择。确认前交付的提示词及文件使用复核前的文本，不能先套用建议再问。收到同意后只替换获准的表演措辞，沿用原有对白、机位、时长、走位与素材编号；如用户要求调整建议，先给修订建议再确认。此复核只处理文本。
 
+有本地底稿文件时，用 `propose_prompt_patches` 提供原文件和各条 `{before, after, reason}`。用返回的补丁编号展示建议，收到用户明确选择后，以原话和获准编号调用 `approve_prompt_patches`。再用 `apply_prompt_patches` 交付新版本。工具会核对底稿指纹并保留未批准的文本字节；底稿已经修改时重新提出建议并复核。
+
 ## Workflow
 
 1. Read the user input and preserve existing character, scene, dialogue, and camera intent.

@@ -52,11 +52,17 @@
 
 Windows、macOS 和 Linux 使用同一包。插件优先在宿主系统运行经过账号验证的官方 Colab CLI，兼容当前 Windows 上的 WSL 账户配置。首次打开插件和每次新任务启动都会检查 PyPI 官方版本，按版本隔离安装，用当前账户的官方 `whoami` 验证。升级失败时尝试已验证的 0.8.0 或已有传输。正运行的任务固定其 CLI 与账户。若 Relax Agent 安装在非标准目录，通过 `H3_COLAB_RELAX_MCP` 指定其 `mcp` 目录。
 
-`ensure_design` 会探测 18810，按需启动客户端，然后调用 `list_projects`。Windows 与 macOS 使用标准安装位置。Linux 在有可运行的 Design 客户端时从 PATH 启动，也可通过 `configure_runtime(design_executable=…)` 指定绝对路径。已有运行中的本地 Design MCP 可以直接连接。无需运行 Design 即可用 Colab 生成。
+首次 Design 查询会探测 18810 并在需要时启动客户端。`ensure_design` 可用于诊断连接。Windows 与 macOS 使用标准安装位置。Linux 在有可运行的 Design 客户端时从 PATH 启动，也可通过 `configure_runtime(design_executable=…)` 指定绝对路径。已有运行中的本地 Design MCP 可以直接连接。无需运行 Design 即可用 Colab 生成。
+
+## 可核对的短剧工作流
+
+- 用 `colab_overview` 汇总本地开工数据，用 `job_report` 核对下载与算力释放证据。旧版作业仍可查询，验收时可重新核验下载哈希。
+- 原生 H3 多段出片后，用 `trim_segment_to_edit_frames` 精确切出分段，或用 `concat_segments` 直接从同一 take 的原片拼接。导出时生成接点回执，保留下载原件。
+- `split_storyboard`、`verify_split` 统一母稿和段内的时间换算。微表情改稿、对白定稿、成片字幕烧录和切集清理都有相应的审批或预览入口。
 
 ## 后台事件与 MiniMax Code PTC
 
-在原会话订阅已规划的 Colab 作业时，先读取 `video_status` 的 `status_path`，再用 `prepare_video_watch` 绑定作业、目标会话和所选阶段。核对返回的宿主与配置哈希后，用 Relax Agent 的 `kaggle_stage_watch` 启动或查看监控。后台事件使用 Codex App、Antigravity Sidecar 或 MiniMax Code 对应的原生通道。作业状态、发送回执和会话实际收件分别核对。[作业监控与调用说明](plugins/minimax-design/skills/minimax-design-colab/SKILL.md)
+在原会话取得用户明确授权后，用 `authorize_video_watch` 写入授权回执并绑定作业、目标会话和所选阶段。已有授权回执可继续用 `prepare_video_watch`。核对返回的宿主与配置哈希后，用 Relax Agent 的 `kaggle_stage_watch` 启动或查看监控。后台事件使用 Codex App、Antigravity Sidecar 或 MiniMax Code 对应的原生通道。作业状态、发送回执和会话实际收件分别核对。[作业监控与调用说明](plugins/minimax-design/skills/minimax-design-colab/SKILL.md)
 
 启用 PTC 的 MiniMax Code 会话可以在原生 `run_code` 中直接组合插件工具。例如，使用当前工具清单给出的名称读取模型卡，只把可用 ID 返回给模型。
 

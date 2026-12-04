@@ -232,6 +232,87 @@ def design_asset_search(project_id, text=None, type=None, attributes=None, lifec
                        **{key: value for key, value in options.items() if value is not None})
 
 
+_COMPOSITION_BATCH_LIMIT = 20
+_MEMBER_PAGE_LIMIT = 50
+_MAX_MEMBER_PAGES = 40
+_DESIGN_READ_ERRORS = (OSError, IncompleteRead, RuntimeError, ValueError)
+
+
+def _present_id(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _composition_error(composition_id, code, message):
+    return {"id": composition_id, "error": {"code": code, "message": message}}
+
+
+def _read_member_pages(project_id, composition_id):
+    members, cursors = [], set()
+    composition = None
+    cursor = None
+    for _ in range(_MAX_MEMBER_PAGES):
+        query = {"compositionId": composition_id, "limit": _MEMBER_PAGE_LIMIT}
+        if cursor is not None:
+            query["cursor"] = cursor
+        page = READS.query("composition_get", project=project_id, **query)
+        if (not isinstance(page, dict) or page.get("id") != composition_id
+                or not isinstance(page.get("items"), list)):
+            raise ValueError("Design did not return the requested composition member page")
+        if composition is None:
+            composition = {key: value for key, value in page.items() if key not in {"items", "nextCursor"}}
+        elif page.get("revision") != composition.get("revision"):
+            raise RuntimeError("CURSOR_STALE: Design composition revision changed during pagination")
+        members.extend(page["items"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return {**composition, "members": members}
+        if not _present_id(cursor) or cursor in cursors:
+            raise ValueError("Design returned an invalid or repeated member cursor")
+        cursors.add(cursor)
+    raise ValueError(f"Design member read exceeded {_MAX_MEMBER_PAGES} pages")
+
+
+def _resolve_omitted_members(project_id, item):
+    for attempt in range(2):
+        try:
+            return _read_member_pages(project_id, item["id"])
+        except _DESIGN_READ_ERRORS as error:
+            stale = "CURSOR_STALE" in str(error)
+            if not stale or attempt:
+                issue = _composition_error(item["id"], "CURSOR_STALE" if stale else "MEMBER_READ_FAILED", str(error))
+                return {**item, **issue}
+
+
+def design_asset_members(project_id, composition_ids):
+    if not _present_id(project_id):
+        raise ValueError("Provide a Design project ID")
+    if (not isinstance(composition_ids, list) or not composition_ids
+            or not all(_present_id(value) for value in composition_ids)):
+        raise ValueError("Provide one or more Design composition IDs")
+    requested = list(dict.fromkeys(composition_ids))
+    results = {}
+    for offset in range(0, len(requested), _COMPOSITION_BATCH_LIMIT):
+        batch = requested[offset:offset + _COMPOSITION_BATCH_LIMIT]
+        try:
+            page = READS.query("composition_get", project=project_id, compositionIds=batch)
+            items = page.get("items") if isinstance(page, dict) else None
+            if not isinstance(items, list) or len(items) != len(batch):
+                raise ValueError("Design did not return one result per requested composition")
+        except _DESIGN_READ_ERRORS as error:
+            results.update({key: _composition_error(key, "COMPOSITION_READ_FAILED", str(error)) for key in batch})
+            continue
+        for key, item in zip(batch, items):
+            if not isinstance(item, dict) or item.get("id") != key:
+                item = _composition_error(key, "COMPOSITION_READ_FAILED", "Design returned a different composition ID")
+            elif not item.get("error"):
+                if item.get("membersOmitted") is True:
+                    item = _resolve_omitted_members(project_id, item)
+                elif not isinstance(item.get("members"), list):
+                    item = _composition_error(key, "MEMBER_READ_FAILED", "Design returned no composition member list")
+            results[key] = item
+    return {"items": [results[key] for key in composition_ids]}
+
+
 def project_tasks(project_id, limit=20, cursor=None, status=None, operation=None,
                   resource_id=None, composition_id=None):
     options = {"limit": limit, "cursor": cursor, "status": status, "operation": operation,
@@ -255,25 +336,61 @@ def place_design_asset(project_id, composition_id, version_id, role):
                                             "placements": [{"key": "asset", "role": role}]}})
 
 
-def continue_task(project_id, task_id, wait=False):
-    if not project_id.strip() or not task_id.strip():
-        raise ValueError("Provide the original Design project ID and task ID")
+def _task_binding(project_id, task_id):
     key = hash_bytes(json.dumps([project_id, task_id]).encode()).hexdigest()
     binding = controller.ROOT / "design-task-handoffs" / f"{key}.json"
     record = {"provider": "design", "project_id": project_id, "task_id": task_id}
-    if not binding.exists():
-        save(binding, record)
+    return binding, record
+
+
+def _record_verified_task(project_id, task_id, result):
+    task = result.get("task") if isinstance(result, dict) else None
+    if not isinstance(task, dict) or task.get("id") != task_id:
+        raise ValueError("Design did not return the requested task ID")
+    binding, record = _task_binding(project_id, task_id)
+    save(binding, {**record, "status": task.get("status"), "revision": task.get("revision")})
+    return {**record, "task": task}
+
+
+def continue_task(project_id, task_id, wait=False):
+    if not _present_id(project_id) or not _present_id(task_id):
+        raise ValueError("Provide the original Design project ID and task ID")
     if wait:
-        # Waiting on a single task must leave the shared reads session available.
+        # Verify and record the task before a wait that could be interrupted.
         with connect(timeout=45) as call:
             call("list_projects")
             call("open_project", projectId=project_id)
+            _record_verified_task(project_id, task_id, call("task_query", mode="get", taskId=task_id))
             result = call("task_wait", taskId=task_id)
     else:
         result = READS.query("task_query", project=project_id, mode="get", taskId=task_id)
-    task = result["task"]
-    save(binding, {**record, "status": task.get("status"), "revision": task.get("revision")})
-    return {**record, "task": task}
+    return _record_verified_task(project_id, task_id, result)
+
+
+def recover_design_task(project_id, task_id=None, session_id=None, tool_use_id=None, user_message_id=None):
+    if not _present_id(project_id):
+        raise ValueError("Provide the original Design project ID")
+    provenance = {key: value for key, value in {
+        "sessionId": session_id, "toolUseId": tool_use_id, "userMessageId": user_message_id,
+    }.items() if value is not None}
+    if task_id is not None:
+        if not _present_id(task_id) or provenance:
+            raise ValueError("Provide either a Design task ID or exact conversation provenance")
+    else:
+        if (not _present_id(session_id) or (tool_use_id is None and user_message_id is None)
+                or not all(_present_id(value) for value in provenance.values())):
+            raise ValueError("Provide a session ID and its tool call or user message ID to recover a Design task")
+        result = READS.query("task_query", project=project_id, mode="list", query={**provenance, "limit": 2})
+        items = result.get("items") if isinstance(result, dict) else None
+        if not isinstance(items, list) or not all(isinstance(item, dict) and _present_id(item.get("id")) for item in items):
+            raise ValueError("Design did not return valid task candidates")
+        cursor = result.get("nextCursor")
+        if len(items) != 1 or cursor:
+            status = "ambiguous" if items or cursor else "not_found"
+            return {"project_id": project_id, "status": status, "candidates": items, "next_cursor": cursor}
+        task_id = items[0]["id"]
+    result = READS.query("task_query", project=project_id, mode="get", taskId=task_id)
+    return _record_verified_task(project_id, task_id, result)
 
 
 def list_handoffs(limit=20):

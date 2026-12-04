@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from cleanup_tools import episode_cleanup
+
 
 SCRIPT = Path(__file__).parent / "skills" / "edit-from-source" / "scripts" / "episode_cleanup.py"
 
@@ -117,6 +119,27 @@ class EpisodeCleanupTests(unittest.TestCase):
         self.assertNotEqual(fresh["preview_id"], preview["preview_id"])
         self.result("--final", self.final, "--apply", "--expect-preview", fresh["preview_id"])
         self.assertFalse((self.episode / later).exists())
+        self.assertTrue((self.episode / self.final).is_file())
+
+    def test_tool_requires_explicit_approval_and_the_reviewed_snapshot(self):
+        project = str(self.project)
+        preview = episode_cleanup(project, action="preview", final=self.final)
+        untouched = self.snapshot()
+        self.assertEqual(preview["status"], "preview")
+        with self.assertRaisesRegex(ValueError, "requires user approval"):
+            episode_cleanup(project, action="apply", final=self.final, preview_id=preview["preview_id"])
+        with self.assertRaisesRegex(ValueError, "preview has changed"):
+            episode_cleanup(project, action="apply", final=self.final, preview_id="0" * 64, confirm=True)
+        self.assertEqual(self.snapshot(), untouched)
+
+        applied = episode_cleanup(
+            project, action="apply", final=self.final, preview_id=preview["preview_id"], confirm=True,
+        )
+        self.assertEqual({row["path"] for row in applied["removed"]}, {self.newer, self.intermediate})
+        with self.assertRaisesRegex(ValueError, "preview has changed"):
+            episode_cleanup(project, action="apply", final=self.final, preview_id="0" * 64, confirm=True)
+        retry = episode_cleanup(project, action="apply", final=self.final, preview_id=preview["preview_id"], confirm=True)
+        self.assertEqual(retry["removed"], [])
         self.assertTrue((self.episode / self.final).is_file())
 
     @unittest.skipUnless(os.name == "nt", "open-file removal is allowed on POSIX")

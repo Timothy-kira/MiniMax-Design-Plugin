@@ -108,7 +108,8 @@ def main():
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":
                 batches.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
-                "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip",
+                "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
+                "concat_segments", "burn_approved_subtitles", "episode_cleanup",
             }:
                 media_edits.submit(respond, packet)
             elif is_local_read(packet):
@@ -117,7 +118,7 @@ def main():
                 design_reads.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "start_video", "cancel_video", "resume_video", "review_runtime", "retry_cleanup",
-                "prepare_video_watch", "deliver_video_to_design", "reconcile_video_claim",
+                "prepare_video_watch", "authorize_video_watch", "deliver_video_to_design", "reconcile_video_claim",
             }:
                 # Existing jobs have frozen plans; start/cancel/review retain FIFO ordering.
                 job_controls.submit(respond, packet)

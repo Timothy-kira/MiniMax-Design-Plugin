@@ -10,6 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from editorial_tools import approve_dialogue_draft, review_dialogue_draft
+
 SCRIPTS = Path(__file__).parent / "skills/edit-from-source/scripts"
 sys.path.insert(0, str(SCRIPTS))
 
@@ -218,6 +220,33 @@ def test_draft_word_timestamps_are_split_and_remapped(tmp_path):
         {"start": 4, "end": 4.1, "text": "Hello"},
         {"start": 4.4, "end": 4.6, "text": "there."},
     ]
+
+
+def test_approved_dialogue_loads_only_on_its_source_and_draft_project_stays_draft(tmp_path):
+    source = tmp_path / "original.mp4"
+    source.write_bytes(b"verified source")
+    draft = write_json(tmp_path / "draft.json", {
+        "status": "draft", "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "source": str(source), "audio_stream": 0,
+        "full": {"segments": [{"start": 1.0, "end": 2.0, "text": "Found it."}]},
+    })
+    project = write_project(tmp_path / "project.json", {"a": {"path": source.name}}, [cut("a", 0.5, 2.5, 3)])
+    reference = tmp_path / "reference.json"
+    project_data = json.loads(project.read_bytes())
+    project_data["timeline"]["audio"] = [cut("a", 0, 3, 0)]
+    project_data["timeline"]["subtitles"] = {"file": draft.name}
+    write_json(reference, project_data)
+    assert cli(project, "--from-project", reference)["status"] == "draft"
+    review = review_dialogue_draft(str(draft))
+    approved = tmp_path / "approved.json"
+    approve_dialogue_draft(str(draft), review["review_sha256"], [{"id": "audio-1", "action": "keep"}],
+                           "The original recorded line is approved.", str(approved))
+    result = cli(project, "--captions", f"a={approved}")
+    assert result["status"] == "approved"
+    assert [(row["text"], row["start"], row["end"]) for row in result["subtitles"]] == [("Found it.", 3.5, 4.5)]
+    source.write_bytes(b"revised source")
+    with pytest.raises(ValueError, match="another source revision"):
+        timeline.load_captions(approved, source)
 
 
 def ffmpeg_binary():

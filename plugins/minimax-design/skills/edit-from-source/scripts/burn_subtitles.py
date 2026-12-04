@@ -2,7 +2,9 @@
 
 import argparse
 from fractions import Fraction
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -75,12 +77,41 @@ def _audio_timing(probe, offset):
     return args
 
 
+def _file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _approved_export(receipt, source, subtitles):
+    approval = json.loads(receipt.read_bytes())
+    if (not isinstance(approval, dict) or approval.get("schema") != "minimax-subtitle-export-v1"
+            or not isinstance(approval.get("user_request"), str) or not approval["user_request"].strip()
+            or approval.get("source_path") != str(source) or approval.get("ass_path") != str(subtitles)):
+        raise ValueError("Subtitle export approval does not match the exact source and subtitle paths")
+    captions = subtitles.read_bytes()
+    if (hashlib.sha256(captions).hexdigest() != approval.get("ass_sha256")
+            or _file_sha(source) != approval.get("source_sha256")):
+        raise ValueError("Source or subtitles changed after export approval")
+    dialogue = approval.get("dialogue_approval")
+    if dialogue is not None and _file_sha(Path(dialogue["path"])) != dialogue["sha256"]:
+        raise ValueError("The approved dialogue changed after export approval")
+    return approval, captions
+
+
 def burn(args):
     source = args.source.resolve(strict=True)
     subtitles = args.ass.resolve(strict=True)
     if subtitles.suffix.lower() not in {".ass", ".ssa"}:
         raise ValueError("Provide ASS or SSA subtitles")
-    target = output_path(args.output, [source, subtitles])
+    receipt = getattr(args, "approval", None)
+    inputs = [source, subtitles]
+    if receipt:
+        receipt = receipt.resolve(strict=True)
+        approved, exact_captions = _approved_export(receipt, source, subtitles)
+        inputs.append(receipt)
+    target = output_path(args.output, inputs)
+    if receipt and target.exists():
+        raise FileExistsError(f"Approved export requires a new output path: {target}")
 
     probe = metadata(source)
     video = next(
@@ -151,7 +182,11 @@ def burn(args):
     attempts = []
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp)
-        shutil.copyfile(subtitles, stage / "subtitle.ass")
+        staged_subtitles = stage / "subtitle.ass"
+        if receipt:
+            staged_subtitles.write_bytes(exact_captions)
+        else:
+            shutil.copyfile(subtitles, staged_subtitles)
         ready = stage / "delivery.mp4"
         for route in routes:
             try:
@@ -174,7 +209,12 @@ def burn(args):
                 attempts.append({"route": route.id, "render_error": str(error)})
                 mark_route_failed(route, calibration, error)
             else:
-                ready.replace(target)
+                if receipt:
+                    if _file_sha(source) != approved["source_sha256"]:
+                        raise ValueError("Source changed during the subtitle export")
+                    os.link(ready, target)
+                else:
+                    ready.replace(target)
                 return {
                     "output": str(target),
                     "encoder": route.name,
@@ -182,6 +222,7 @@ def burn(args):
                     "audio": "stream copy",
                     "attempts": attempts,
                     "calibration": calibration,
+                    **({"approval": str(receipt), "ass_sha256": approved["ass_sha256"]} if receipt else {}),
                 }
     failures = "\n".join(f"{a['route']}: {a['render_error']}" for a in attempts)
     raise RuntimeError(f"Subtitle render failed\n{failures}")
@@ -193,6 +234,7 @@ def main():
     parser.add_argument("ass", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--video-stream", type=int, help="absolute source stream index")
+    parser.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
     parser.add_argument(
         "--encoder",
         choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],

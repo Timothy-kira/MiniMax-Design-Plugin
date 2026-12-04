@@ -123,6 +123,15 @@ class HostInstallTests(unittest.TestCase):
         self.deploy(lambda *_: None, setup_dependency=setup_dependency)
         self.assertEqual(observed, [(host, "0.1.46") for host in hosts])
 
+    def test_runtime_only_host_preserves_omitted_tests_when_the_release_updates_them(self):
+        name = "test_feature.py"
+        (self.previous / installers.PLUGIN / name).write_text("old", encoding="utf-8")
+        (self.release / installers.PLUGIN / name).write_text("new", encoding="utf-8")
+        (self.targets[0] / name).write_text("old", encoding="utf-8")
+        self.deploy(lambda *_: None)
+        self.assertEqual((self.targets[0] / name).read_text(encoding="utf-8"), "new")
+        self.assertFalse((self.targets[1] / name).exists())
+
     def test_same_version_detects_missing_runtime_payload(self):
         corrupt = self.targets[1] / "managed_cli.py"
         corrupt.unlink()

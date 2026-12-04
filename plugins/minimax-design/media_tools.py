@@ -60,13 +60,18 @@ def python_for(script):
     modules = ()
     if script == "transcribe_dialogue.py":
         modules = ("faster_whisper", "numpy")
+    elif script == "h3_edit_cli.py":
+        if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
+            modules = ("av",)
+        if not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
+            modules += ("imageio_ffmpeg",)
     elif script == "locate_source_clip.py":
         modules = ("numpy",)
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
             modules += ("av",)
-    if modules and not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
+    if modules and "imageio_ffmpeg" not in modules and not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
         modules += ("imageio_ffmpeg",)
-    if script == "music_timeline.py" and not (
+    if script in {"music_timeline.py", "burn_subtitles.py"} and not (
         os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
     ):
         try:
@@ -77,14 +82,14 @@ def python_for(script):
     return media_python(modules)
 
 
-def run_media_tool(script, args):
+def run_media_tool(script, args, timeout=55):
     process = subprocess.run(
         [python_for(script), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        timeout=55,
+        timeout=timeout,
     )
     if process.returncode:
         message = process.stderr.strip().splitlines()

@@ -224,6 +224,7 @@ def transcribe(
     timings["total"] = round(perf_counter() - started, 3)
     return {
         "source": str(source),
+        "source_sha256": identity["source_sha256"],
         "audio_stream": stream,
         "status": "draft",
         "full": results[None],

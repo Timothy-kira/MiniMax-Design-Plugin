@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import stat
-import sys
 import tempfile
 
 
@@ -31,6 +30,11 @@ def fingerprint(info):
     if info is None:
         return None
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def preview_digest(plan):
+    snapshot = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(snapshot).hexdigest()
 
 
 def path_text(value):
@@ -245,13 +249,13 @@ def run(project, final, apply, expect_preview=None):
 
     plan = {"final": report["final"], "final_identity": selected_id,
             "files": {p.relative_to(root).as_posix(): ident for p, ident in todo.items()}}
-    snapshot = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
-    report["preview_id"] = hashlib.sha256(snapshot).hexdigest()
+    report["preview_id"] = preview_digest(plan)
     if not apply:
         report["status"] = ("pending" if todo else "completed") if receipt else "preview"
         return report
-    if receipt is None and expect_preview is not None and expect_preview != report["preview_id"]:
-        raise ValueError("The preview has changed; review the updated plan before confirming")
+    if expect_preview is not None and expect_preview != report["preview_id"]:
+        if receipt is None or expect_preview != preview_digest(receipt):
+            raise ValueError("The preview has changed; review the updated plan before confirming")
 
     # Any manifest edits (including new protection) invalidate this run. The next
     # invocation reads fresh manifests and resumes only the originally confirmed set.
