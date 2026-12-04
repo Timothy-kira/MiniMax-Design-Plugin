@@ -17,7 +17,6 @@ import tarfile
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 import uuid
 
 import lora_evidence
