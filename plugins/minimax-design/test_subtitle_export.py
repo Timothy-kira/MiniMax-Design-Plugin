@@ -205,6 +205,17 @@ class SubtitleExportTests(unittest.TestCase):
             export_subtitles(*inputs, "添加字幕", encoder="libx264")
         self.assertEqual(self.output.read_bytes(), result)
 
+    def test_native_export_reports_ass_failure_and_can_retry_to_same_destination(self):
+        self.create_input("0", "0")
+        self.ass.write_text("Invalid subtitle document", encoding="utf8")
+        inputs = str(self.source), str(self.ass), str(self.output), "Add subtitles."
+        with self.assertRaisesRegex(ValueError, r"(?s)burn_subtitles\.py exited with code 1.*Could not create a libass track"):
+            export_subtitles(*inputs, encoder="libx264")
+        self.assertFalse(self.output.exists())
+        self.ass.write_text(ASS, encoding="utf8")
+        export_subtitles(*inputs, encoder="libx264")
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+
     def test_different_length_subtitle_lines_center_independently_at_output_size(self):
         self.create_input("0", "0")
         # Use tangible glyphs at two positions. Alignment is authored in ASS;

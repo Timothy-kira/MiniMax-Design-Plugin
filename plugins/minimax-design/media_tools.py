@@ -105,10 +105,9 @@ def run_media_tool(script, args, timeout=55):
         timeout=timeout,
     )
     if process.returncode:
-        message = process.stderr.strip().splitlines()
-        raise ValueError(
-            message[-1] if message else f"Local media tool exited {process.returncode}"
-        )
+        summary = f"{script} exited with code {process.returncode}"
+        details = process.stderr.strip()
+        raise ValueError(f"{summary}\n{details}" if details else summary)
     return json.loads(process.stdout)
 
 
