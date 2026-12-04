@@ -6,7 +6,8 @@ import re
 from media_tools import run_media_tool
 
 
-def episode_cleanup(project, action="list", final=None, preview_id=None, confirm=False):
+def episode_cleanup(project, action="list", final=None, preview_id=None, confirm=False,
+                    *, intermediates_only=False, series_index=None):
     if action not in {"list", "preview", "apply"}:
         raise ValueError("Choose list, preview, or apply")
     if not isinstance(project, str) or not Path(project).is_absolute():
@@ -19,6 +20,10 @@ def episode_cleanup(project, action="list", final=None, preview_id=None, confirm
         raise ValueError("Use preview to inspect a selected final")
 
     args = [project]
+    if intermediates_only:
+        args += ["--intermediates-only"]
+    if series_index is not None:
+        args += ["--series-index", str(series_index)]
     if final is not None:
         args += ["--final", final]
     if action == "apply":

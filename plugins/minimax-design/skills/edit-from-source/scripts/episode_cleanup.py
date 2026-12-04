@@ -10,6 +10,9 @@ import tempfile
 
 
 RECEIPT = ".episode-cleanup.json"
+INTERMEDIATES_RECEIPT = ".episode-intermediates-cleanup.json"
+RECEIPTS = (RECEIPT, INTERMEDIATES_RECEIPT)
+SERIES_CLEANUP_QUEUE = ".series-cleanup-queue.json"
 
 
 def regular_path(path):
@@ -90,10 +93,35 @@ def output_path(base, value):
     return unresolved.resolve()
 
 
-def protection(project, apply):
+def series_members(series, series_path, keep):
+    parent = series_path.parent
+    episodes = series.get("episodes")
+    if not isinstance(episodes, list):
+        raise ValueError(f"Invalid episode list: {series_path}")
+    members = set()
+    working_projects = set()
+    for entry in episodes:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid episode entry: {series_path}")
+        if entry.get("project") is not None:
+            members.add(external_or_local(parent, entry["project"]))
+        if entry.get("script") is not None:
+            keep.add(external_or_local(parent, entry["script"]))
+        files = entry.get("files", {})
+        if not isinstance(files, dict) or any(not category.strip() for category in files):
+            raise ValueError(f"Invalid episode file categories: {series_path}")
+        for category in files:
+            registered = {external_or_local(parent, value) for value in paths(files, category)}
+            keep.update(registered)
+            if category == "project":
+                working_projects.update(registered)
+    return members, working_projects
+
+
+def protection(project, apply, series_index=None):
     """Read only registered series projects and snapshots, never discover deletion targets."""
     root = project.parent
-    keep = {project, root / RECEIPT}
+    keep = {project, *(root / name for name in RECEIPTS)}
     watched = {}
 
     def read(path, optional=False):
@@ -130,29 +158,39 @@ def protection(project, apply):
             for key in ("exports", "intermediates"):
                 for value in paths(cleanup, key):
                     keep.add(owned(manifest.parent, value).resolve())
-            receipt = manifest.parent / RECEIPT
-            keep.add(receipt)
-            saved = read(receipt, optional=True)
-            if saved is not None:
-                keep.add(external_or_local(manifest.parent, saved["final"]))
+            for name in RECEIPTS:
+                receipt = manifest.parent / name
+                keep.add(receipt)
+                saved = read(receipt, optional=True)
+                if saved is not None:
+                    keep.add(external_or_local(manifest.parent, saved["final"]))
         return doc
 
     doc = read_project(project, False)
-    for parent in (root, *root.parents):
-        series_path = parent / "edit-series.json"
-        series = read(series_path, optional=True)
+    if series_index is not None:
+        series_index = Path(series_index)
+        if not series_index.is_absolute() or series_index.name != "edit-series.json":
+            raise ValueError("Pass an absolute edit-series.json path")
+        regular_path(series_index)
+        indexes = (series_index.resolve(strict=True),)
+    else:
+        indexes = (parent / "edit-series.json" for parent in (root, *root.parents))
+    selected_index = None
+    for series_path in indexes:
+        series = read(series_path, optional=series_index is None)
         if series is None:
             continue
-        keep.add(series_path)
-        if not isinstance(series["episodes"], list):
-            raise ValueError(f"Invalid episode list: {series_path}")
-        members = {external_or_local(parent, entry["project"]) for entry in series["episodes"]}
+        selected_index = str(series_path)
+        # The queue is protected even when the series index shares the episode directory.
+        # Its worker updates queue progress independently of the frozen cleanup plan.
+        keep.update((series_path, series_path.parent / SERIES_CLEANUP_QUEUE))
+        members, working_projects = series_members(series, series_path, keep)
         if apply and project not in members:
             raise ValueError(f"Register {project} in {series_path} before applying cleanup")
-        for peer in members - {project}:
+        for peer in (members | working_projects) - {project}:
             read_project(peer, True)
         break
-    return doc, keep, watched
+    return doc, keep, watched, selected_index
 
 
 def save_choice(path, receipt):
@@ -172,7 +210,7 @@ def save_choice(path, receipt):
         tmp.unlink(missing_ok=True)
 
 
-def run(project, final, apply, expect_preview=None):
+def run(project, final, apply, expect_preview=None, intermediates_only=False, series_index=None):
     project = project.absolute()
     if project.is_dir():
         project = project / "edit-project.json"
@@ -184,21 +222,36 @@ def run(project, final, apply, expect_preview=None):
         raise ValueError("--apply requires an explicitly confirmed --final")
     if expect_preview is not None and not apply:
         raise ValueError("--expect-preview is only used with --apply")
+    if intermediates_only and apply and not expect_preview:
+        raise ValueError("--intermediates-only --apply requires the reviewed --expect-preview")
     root = project.parent
-    doc, keep, watched = protection(project, apply)
+    doc, keep, watched, selected_index = protection(project, apply, series_index)
     settings = doc.get("cleanup", {})
     exports = {owned(root, p) for p in paths(settings, "exports")}
-    registered = exports | {owned(root, p) for p in paths(settings, "intermediates")}
+    intermediates = {owned(root, p) for p in paths(settings, "intermediates")}
+    registered = intermediates if intermediates_only else exports | intermediates
     choices = set(exports)
     if doc.get("output"):
         choices.add(output_path(root, doc["output"]["path"]))
+    if intermediates_only:
+        keep.update(path.resolve() for path in choices)
 
-    receipt_path = root / RECEIPT
-    receipt_info = regular_path(receipt_path)
-    watched[receipt_path] = fingerprint(receipt_info)
-    receipt = read_object(receipt_path) if receipt_info else None
+    receipt_path = root / (INTERMEDIATES_RECEIPT if intermediates_only else RECEIPT)
+    receipt = None
+    for name in RECEIPTS:
+        path = root / name
+        info = regular_path(path)
+        watched[path] = fingerprint(info)
+        if info is not None:
+            saved_receipt = read_object(path)
+            keep.add(external_or_local(root, saved_receipt["final"]))
+            if path == receipt_path:
+                receipt = saved_receipt
     selected = output_path(root, final) if final is not None else None
     if receipt is not None:
+        if intermediates_only and (receipt.get("scope") != "intermediates_only"
+                                   or receipt.get("series_index") != selected_index):
+            raise ValueError("The confirmed cleanup belongs to a different series index")
         saved = output_path(root, receipt["final"])
         if selected is not None and selected != saved:
             raise ValueError(f"Already confirmed a different final: {saved}")
@@ -219,6 +272,8 @@ def run(project, final, apply, expect_preview=None):
 
     report = {"status": "list", "final": display(selected) if selected else None,
               "candidates": [row(p, candidates[p]) for p in sorted(candidates)], "files": [], "bytes": 0}
+    if intermediates_only:
+        report["scope"] = "intermediates_only"
     if selected is None:
         return report
 
@@ -249,6 +304,10 @@ def run(project, final, apply, expect_preview=None):
 
     plan = {"final": report["final"], "final_identity": selected_id,
             "files": {p.relative_to(root).as_posix(): ident for p, ident in todo.items()}}
+    if intermediates_only:
+        plan["scope"] = report["scope"]
+        if selected_index is not None:
+            plan["series_index"] = selected_index
     report["preview_id"] = preview_digest(plan)
     if not apply:
         report["status"] = ("pending" if todo else "completed") if receipt else "preview"
@@ -292,9 +351,12 @@ def main():
     parser.add_argument("--final", help="confirmed export path as shown in the candidate list")
     parser.add_argument("--apply", action="store_true", help="delete the listed disposable files")
     parser.add_argument("--expect-preview", help="apply only the reviewed initial preview_id")
+    parser.add_argument("--intermediates-only", action="store_true", help="retain every registered export")
+    parser.add_argument("--series-index", type=Path, help="absolute index path for peer and asset protection")
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.project, args.final, args.apply, args.expect_preview),
+        print(json.dumps(run(args.project, args.final, args.apply, args.expect_preview,
+                             args.intermediates_only, args.series_index),
                          ensure_ascii=False, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"Cleanup stopped: {exc}\n")

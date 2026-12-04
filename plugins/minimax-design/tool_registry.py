@@ -6,11 +6,13 @@ import cleanup_tools
 import colab_workflow
 import controller
 import editorial_tools
+import episode_index
 import h3_posts
 import local_assets
 import media_tools
 import design_bridge
 import relax_dependency
+import series_cleanup
 from runtime_remote import SEGMENT_ID
 from read_tools import BATCHABLE, LOCAL_READS
 
@@ -171,6 +173,17 @@ expose("episode_cleanup", cleanup_tools.episode_cleanup,
        "List or preview registered episode intermediate cleanup. Apply only for the user's chosen final, its preview ID and explicit confirmation.",
        {"project": STR, "action": {"enum": ["list", "preview", "apply"]}, "final": STR,
         "preview_id": STR, "confirm": BOOL}, ["project"])
+expose("series_index", episode_index.series_index,
+       "Read a local series index. Find an episode or its registered script/project, surrounding episodes, season files, and adjacent seasons without moving cleanup progress.",
+       {"index": STR, "episode": STR, "season": INT, "before": INT, "after": INT,
+        "kind": {"enum": ["regular", "special"]}, "query": STR, "file_kind": STR}, ["index"])
+expose("upsert_series_episode", episode_index.upsert_series_episode,
+       "Register or update one episode, its story order and linked files. IDs are stable. Omit unconfirmed season numbers or set position_confirmed=false when order is uncertain.",
+       {"index": STR, "episode": DICT}, ["index", "episode"])
+expose("series_cleanup", series_cleanup.series_cleanup,
+       "Preview or schedule approved intermediate-only cleanup, or advance the regular editing cursor when the next episode actually starts. Reads are side-effect free. Schedule requires the user's explicit approval of the exact preview and final. Advance executes only due scheduled previews.",
+       {"index": STR, "action": {"enum": ["status", "preview", "schedule", "advance", "cancel"]},
+        "episode": STR, "final": STR, "preview_id": STR, "user_request": STR, "confirm": BOOL}, ["index"])
 expose("split_storyboard", editorial_tools.split_storyboard,
        "Split a structured storyboard at absolute millisecond cuts. Preserve original text and IDs; convert shot and event intervals into the segment's clock.",
        {"mother": DICT, "cuts": {"type": "array", "items": INT}}, ["mother", "cuts"])

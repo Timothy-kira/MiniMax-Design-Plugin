@@ -231,6 +231,117 @@ class EpisodeCleanupTests(unittest.TestCase):
         self.assertEqual((self.episode / self.intermediate).read_bytes(), initial[Path(self.intermediate)])
         self.assertFalse((self.episode / self.newer).exists())
 
+    def test_scheduled_cleanup_preserves_all_exports_and_has_a_separate_approval(self):
+        self.data["cleanup"]["intermediates"].append(self.newer)
+        self.save()
+        scheduled = ("--final", self.final, "--intermediates-only")
+        preview = self.result(*scheduled)
+        manual = self.result("--final", self.final)
+        self.assertEqual(preview["scope"], "intermediates_only")
+        self.assertEqual([entry["path"] for entry in preview["files"]], [self.intermediate])
+        self.assertNotEqual(preview["preview_id"], manual["preview_id"])
+        initial = self.snapshot()
+        for args in (("--apply",), ("--apply", "--expect-preview", manual["preview_id"])):
+            self.assertNotEqual(self.invoke(*scheduled, *args).returncode, 0)
+            self.assertEqual(self.snapshot(), initial)
+
+        applied = self.result(*scheduled, "--apply", "--expect-preview", preview["preview_id"])
+        self.assertEqual([entry["path"] for entry in applied["removed"]], [self.intermediate])
+        self.assertTrue((self.episode / ".episode-intermediates-cleanup.json").is_file())
+        self.assertFalse((self.episode / ".episode-cleanup.json").exists())
+        self.assertTrue((self.episode / self.final).is_file())
+        self.assertTrue((self.episode / self.newer).is_file())
+        retry = self.result(*scheduled, "--apply", "--expect-preview", preview["preview_id"])
+        self.assertEqual(retry["removed"], [])
+
+        # A later manual cleanup can freeze a fresh set while protecting the older selected final.
+        later = "work/later.wav"
+        (self.episode / later).write_bytes(b"later registered work")
+        self.data["cleanup"]["intermediates"].append(later)
+        self.save()
+        manual = self.result("--final", self.newer, "--apply")
+        self.assertEqual([entry["path"] for entry in manual["removed"]], [later])
+        self.assertTrue((self.episode / self.final).is_file())
+        self.assertTrue((self.episode / ".episode-cleanup.json").is_file())
+
+    def test_indexed_scripts_assets_and_queue_are_protected(self):
+        script = self.episode / "script.md"
+        storyboard = self.episode / "storyboard.md"
+        queue = self.episode / ".series-cleanup-queue.json"
+        for path in (script, storyboard, queue):
+            path.write_bytes(path.name.encode())
+        self.data["cleanup"]["intermediates"] += [script.name, storyboard.name, queue.name]
+        self.save()
+        index = self.episode / "edit-series.json"
+        index.write_text(json.dumps({"episodes": [
+            {"episode": "Existing edit", "project": self.project.name},
+            {"episode": "Writing only", "script": script.name, "files": {"storyboard": [str(storyboard)]}},
+        ]}), encoding="utf-8")
+        planned = self.result("--final", self.final, "--intermediates-only")
+        applied = self.result("--final", self.final, "--intermediates-only", "--apply",
+                              "--expect-preview", planned["preview_id"])
+        self.assertEqual([entry["path"] for entry in applied["removed"]], [self.intermediate])
+        for path in (script, storyboard, queue, index):
+            self.assertTrue(path.is_file())
+
+    def test_explicit_nonancestor_index_protects_external_project_files(self):
+        index_dir = self.root / "series-catalogue"
+        index_dir.mkdir()
+        index = index_dir / "edit-series.json"
+        index.write_text(json.dumps({"episodes": [
+            {"project": str(self.project)},
+            {"episode": "Following script", "files": {"audio": ["../episode-3/" + self.intermediate]}},
+        ]}), encoding="utf-8")
+        scheduled = ("--final", self.final, "--intermediates-only")
+        ancestor_plan = self.result(*scheduled)
+        explicit_plan = self.result(*scheduled, "--series-index", str(index))
+        self.assertNotEqual(ancestor_plan["preview_id"], explicit_plan["preview_id"])
+        self.assertEqual(explicit_plan["files"], [])
+        apply = ("--series-index", str(index), "--apply", "--expect-preview", explicit_plan["preview_id"])
+        self.result(*scheduled, *apply)
+        self.assertTrue((self.episode / self.intermediate).is_file())
+        self.assertTrue((self.episode / self.newer).is_file())
+        unrelated_dir = self.root / "another-catalogue"
+        unrelated_dir.mkdir()
+        unrelated = unrelated_dir / index.name
+        unrelated.write_bytes(index.read_bytes())
+        wrong_series = self.invoke(*scheduled, "--series-index", str(unrelated), "--apply",
+                                   "--expect-preview", explicit_plan["preview_id"])
+        self.assertNotEqual(wrong_series.returncode, 0)
+        self.assertIn("different series index", wrong_series.stderr)
+
+    def test_invalid_index_file_categories_stop_before_deletion(self):
+        index = self.root / "edit-series.json"
+        index.write_text(json.dumps({"episodes": [
+            {"project": str(self.project)}, {"episode": "Bad registration", "files": {"script": "story.md"}},
+        ]}), encoding="utf-8")
+        initial = self.snapshot()
+        run = self.invoke("--final", self.final, "--apply")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("must be an array of paths", run.stderr)
+        self.assertEqual(self.snapshot(), initial)
+
+    def test_indexed_working_projects_protect_inputs_without_registering_cleanup(self):
+        peer = self.root / "working-edit"
+        peer.mkdir()
+        peer_project = peer / "edit-project.json"
+        peer_project.write_text(json.dumps({
+            "sources": {"shared": {"path": "../episode-3/" + self.intermediate}},
+            "output": {"path": "final.mp4"},
+        }), encoding="utf-8")
+        (peer / "final.mp4").write_bytes(b"peer draft")
+        (self.root / "edit-series.json").write_text(json.dumps({"episodes": [
+            {"project": str(self.project)}, {"episode": "Working edit", "files": {"project": [str(peer_project)]}},
+        ]}), encoding="utf-8")
+        planned = self.result("--final", self.final, "--intermediates-only")
+        self.assertEqual(planned["files"], [])
+        self.result("--final", self.final, "--intermediates-only", "--apply", "--expect-preview", planned["preview_id"])
+        self.assertTrue((self.episode / self.intermediate).is_file())
+
+        unregistered = self.invoke("--final", "final.mp4", "--apply", project=peer_project)
+        self.assertNotEqual(unregistered.returncode, 0)
+        self.assertIn("before applying cleanup", unregistered.stderr)
+
     def test_directory_alias_does_not_follow_links_into_another_episode(self):
         target = self.root / "episode-4"
         target.mkdir()

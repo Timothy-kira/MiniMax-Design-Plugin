@@ -60,6 +60,12 @@ Windows、macOS 和 Linux 使用同一包。插件优先在宿主系统运行经
 - 原生 H3 多段出片后，用 `trim_segment_to_edit_frames` 精确切出分段，或用 `concat_segments` 直接从同一 take 的原片拼接。导出时生成接点回执，保留下载原件。
 - `split_storyboard`、`verify_split` 统一母稿和段内的时间换算。微表情改稿、对白定稿、成片字幕烧录和切集清理都有相应的审批或预览入口。
 
+## 剧集索引与延迟清理
+
+`edit-series.json` 把剧本、分镜、工程和季集关系登记在一起。用 `series_index` 按集名、文件路径、季、前后范围或分类查找，用 `upsert_series_episode` 更新条目。旧索引可直接读取。
+
+`series_cleanup` 默认在三个已确认的后续正片之后到期。使用者先确认终版和中间产物预览，再登记延迟清理。实际开工新集时推进进度，只处理到期且获批的原清单。完成的成片继续保留。
+
 ## 后台事件与 MiniMax Code PTC
 
 在原会话取得用户明确授权后，用 `authorize_video_watch` 写入授权回执并绑定作业、目标会话和所选阶段。已有授权回执可继续用 `prepare_video_watch`。核对返回的宿主与配置哈希后，用 Relax Agent 的 `kaggle_stage_watch` 启动或查看监控。后台事件使用 Codex App、Antigravity Sidecar 或 MiniMax Code 对应的原生通道。作业状态、发送回执和会话实际收件分别核对。[作业监控与调用说明](plugins/minimax-design/skills/minimax-design-colab/SKILL.md)
