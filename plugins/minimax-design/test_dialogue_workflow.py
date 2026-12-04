@@ -434,3 +434,33 @@ def test_script_audio_drift_omitted_line_and_changed_words_remain_visible(tmp_pa
         doc.write("\n*慢一点*\n")
     edited = compare_script(script, full, [], tmp_path)
     assert not edited["cache_hit"] and edited["dialogue"] == comparison["dialogue"]
+
+
+def test_unbolded_dialogue_ignores_reaction_cues_and_surfaces_name_hint(tmp_path):
+    from script_dialogue import compare_script
+
+    script = tmp_path / "shots.md"
+    script.write_text(
+        "- @图片1　Kaelan。角色参考。\n"
+        "| 0–4 秒 | Vaughn 的手在画面近处，Kaelan 把玩偶护在胸口，低声改口：“…Was for you.” 从画面外传来 Vaughn 的声音：“Kaelan. Look at me.” |\n"
+        "| 4–8 秒 | Vaughn 说清楚：“The someone is you.” 到 “you” 时看 Kaelan。 |\n"
+        "| 8–11 秒 | Kaelan 答 “…Yes.”，贴近了才委屈地补一句 “You big meanie.” |\n",
+        encoding="utf-8",
+    )
+    full = {"segments": [
+        word_segment("Was for you Kaelyn", 0.5, 2),
+        word_segment("Look at me", 2.5, 3),
+        word_segment("That someone is you", 5, 6),
+        word_segment("Yes", 8.2, 8.9),
+        word_segment("You big meanie", 9, 10),
+    ]}
+    result = compare_script(script, full, [], tmp_path)
+    was, name, confession, yes, teasing = result["dialogue"]
+    assert [row["status"] for row in (was, yes, teasing)] == ["matched"] * 3
+    assert [row["speaker"] for row in (was, name, confession, yes, teasing)] == [
+        "Kaelan", "Vaughn", "Vaughn", "Kaelan", "Kaelan"
+    ]
+    assert name["status"] == "differs" and name["observed"] == "kaelyn look at me"
+    assert name["name_spelling_hint"] == {"expected": "Kaelan", "observed_token": "kaelyn"}
+    assert confession["status"] == "differs" and confession["observed"] == "that someone is you"
+    assert "name_spelling_hint" not in confession

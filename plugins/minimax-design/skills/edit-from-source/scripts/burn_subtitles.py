@@ -104,14 +104,31 @@ def burn(args):
     if subtitles.suffix.lower() not in {".ass", ".ssa"}:
         raise ValueError("Provide ASS or SSA subtitles")
     receipt = getattr(args, "approval", None)
+    user_request = getattr(args, "user_request", None)
+    if user_request is not None and (receipt or not user_request.strip()):
+        raise ValueError("Provide a nonempty subtitle request without an approval receipt")
     inputs = [source, subtitles]
+    provenance = {}
     if receipt:
         receipt = receipt.resolve(strict=True)
         approved, exact_captions = _approved_export(receipt, source, subtitles)
         inputs.append(receipt)
+        source_sha256 = approved["source_sha256"]
+        provenance = {"approval": str(receipt), "ass_sha256": approved["ass_sha256"]}
+    elif user_request is not None:
+        exact_captions = subtitles.read_bytes()
+        source_sha256 = _file_sha(source)
+        provenance = {
+            "authorization": "direct_local_request",
+            "user_request": user_request,
+            "source_sha256": source_sha256,
+            "ass_sha256": hashlib.sha256(exact_captions).hexdigest(),
+        }
     target = output_path(args.output, inputs)
     if receipt and target.exists():
         raise FileExistsError(f"Approved export requires a new output path: {target}")
+    if user_request is not None and target.exists():
+        raise FileExistsError(f"Subtitle export requires a new output path: {target}")
 
     probe = metadata(source)
     video = next(
@@ -183,7 +200,7 @@ def burn(args):
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp)
         staged_subtitles = stage / "subtitle.ass"
-        if receipt:
+        if provenance:
             staged_subtitles.write_bytes(exact_captions)
         else:
             shutil.copyfile(subtitles, staged_subtitles)
@@ -209,8 +226,8 @@ def burn(args):
                 attempts.append({"route": route.id, "render_error": str(error)})
                 mark_route_failed(route, calibration, error)
             else:
-                if receipt:
-                    if _file_sha(source) != approved["source_sha256"]:
+                if provenance:
+                    if _file_sha(source) != source_sha256:
                         raise ValueError("Source changed during the subtitle export")
                     os.link(ready, target)
                 else:
@@ -222,7 +239,7 @@ def burn(args):
                     "audio": "stream copy",
                     "attempts": attempts,
                     "calibration": calibration,
-                    **({"approval": str(receipt), "ass_sha256": approved["ass_sha256"]} if receipt else {}),
+                    **provenance,
                 }
     failures = "\n".join(f"{a['route']}: {a['render_error']}" for a in attempts)
     raise RuntimeError(f"Subtitle render failed\n{failures}")
@@ -234,7 +251,9 @@ def main():
     parser.add_argument("ass", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--video-stream", type=int, help="absolute source stream index")
-    parser.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
+    authorization = parser.add_mutually_exclusive_group()
+    authorization.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
+    authorization.add_argument("--user-request", help="User's direct request to export local subtitles")
     parser.add_argument(
         "--encoder",
         choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],

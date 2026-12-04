@@ -72,10 +72,14 @@ def transcode(args, cwd=None):
 def metadata(source):
     probe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
     if not probe:
-        exe = Path(ffmpeg())
-        sibling = exe.with_name("ffprobe" + exe.suffix)
-        if sibling.is_file():
-            probe = str(sibling)
+        try:
+            exe = Path(ffmpeg())
+            sibling = exe.with_name("ffprobe" + exe.suffix)
+            if sibling.is_file():
+                probe = str(sibling)
+        except (OSError, RuntimeError, ValueError):
+            # PyAV can inspect the source without an FFmpeg executable.
+            pass
     if probe:
         return json.loads(
             call(

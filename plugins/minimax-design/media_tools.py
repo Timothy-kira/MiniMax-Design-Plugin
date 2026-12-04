@@ -60,6 +60,16 @@ def python_for(script):
     modules = ()
     if script == "transcribe_dialogue.py":
         modules = ("faster_whisper", "numpy")
+    elif script == "burn_subtitles.py":
+        ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
+        ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
+        if not ffmpeg:
+            modules = ("imageio_ffmpeg",)
+        if not ffprobe and ffmpeg:
+            executable = Path(ffmpeg)
+            ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
+        if not ffprobe:
+            modules += ("av",)
     elif script == "h3_edit_cli.py":
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
             modules = ("av",)
@@ -71,7 +81,7 @@ def python_for(script):
             modules += ("av",)
     if modules and "imageio_ffmpeg" not in modules and not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
         modules += ("imageio_ffmpeg",)
-    if script in {"music_timeline.py", "burn_subtitles.py"} and not (
+    if script == "music_timeline.py" and not (
         os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
     ):
         try:
@@ -161,6 +171,19 @@ def align_timeline(
 
 def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
+
+
+def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None):
+    """Burn captions for a direct local edit request, without a review receipt."""
+    if not isinstance(user_request, str) or not user_request.strip():
+        raise ValueError("Provide the user's request to add subtitles")
+    paths = [Path(item) for item in (source, ass, output)]
+    if not all(path.is_absolute() for path in paths):
+        raise ValueError("Provide absolute source, subtitle and output paths")
+    args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder]
+    if video_stream is not None:
+        args.extend(["--video-stream", str(video_stream)])
+    return run_media_tool("burn_subtitles.py", args)
 
 
 def extract_dialogue(

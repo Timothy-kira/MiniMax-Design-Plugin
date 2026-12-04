@@ -16,10 +16,12 @@ ACTOR = r"[A-Z][A-Za-z0-9_-]*(?:[ -][A-Z][A-Za-z0-9_-]*)*"
 NAMED_DIALOGUE = re.compile(
     rf"^\s*(?:\*\*)?({ACTOR})(?:\*\*)?(?:[（(][^）)]*[）)])?(?:\*\*)?\s*(?:[:：]\s*)?[“\"](.+?)[”\"]\s*$"
 )
-SHOT_DIALOGUE = re.compile(r"\*\*[“\"](.+?)[”\"]\*\*")
+SHOT_DIALOGUE = re.compile(r'\*\*[“"]([^”"]+)[”"]\*\*|[“"]([^”"]+)[”"]')
 SAY = re.compile(
-    r"(?:说(?:完|出|道)?|念(?:完|出)?|宣布|接上|问(?:道)?|回答|喊(?:道)?|回应|传出)[^。！？“”\"]*$"
+    r"(?:说(?:完|出|道|清楚|给[^，。！？]*听)?|念(?:完|出)?|宣布|接上|问(?:道|了一声)?|"
+    r"答|回答|喊(?:道)?|回应|传出|传来[^，。！？]*的声音|改口|补(?:了)?一句)\s*[:：]?\s*$"
 )
+CHARACTER_ASSET = re.compile(r"^\s*-\s+@图片\d+\s+(" + ACTOR + r")(?=[。．.｜|：:])", re.M)
 WORDS = re.compile(r"[\u3400-\u9fff]|[^\W_]+(?:'[^\W_]+)*", re.UNICODE)
 WINDOW_MARGIN = 2.0
 
@@ -31,7 +33,7 @@ def tokens(value):
 
 
 def script_lines(text):
-    """Use named quoted dialogue and explicitly spoken bold quotes in timed storyboard rows."""
+    """Read named lines and quoted speech following a speaking cue in timed rows."""
     lines = []
     for index, line in enumerate(text.splitlines(), 1):
         if match := NAMED_DIALOGUE.match(line):
@@ -49,18 +51,25 @@ def script_lines(text):
                 previous = quote.end()
                 if not SAY.search(lead):
                     continue
-                clause = re.split(r"[。！？；，]", lead)[-1]
-                actors = re.findall(ACTOR, clause)
+                sentence = re.split(r"[。！？]", lead)[-1]
+                voice = re.search(rf"传来\s*({ACTOR})\s*的声音", sentence)
+                actor = next(
+                    (match for clause in reversed(re.split(r"[；，]", sentence))
+                     if (match := re.match(ACTOR, clause.lstrip()))),
+                    None,
+                )
                 focus = re.search(rf"(?:看|拍|对着|对准)\s*({ACTOR})", lead)
-                if len(actors) == 1:
-                    speaker = actors[0]
+                if voice:
+                    speaker = voice[1]
+                elif actor:
+                    speaker = actor[0]
                 elif speaker is None:
                     fallback = focus or re.search(ACTOR, lead)
                     if fallback:
                         speaker = fallback[1] if focus else fallback[0]
                 item = {
                     "speaker": speaker,
-                    "text": quote[1],
+                    "text": quote[1] or quote[2],
                     "line": index,
                     "shot_window": window.copy(),
                 }
@@ -94,7 +103,15 @@ def within_window(start, end, window):
     )
 
 
-def align_lines(lines, full, reviews):
+def similar_name(expected, actual, names):
+    return (
+        expected in names
+        and actual not in names
+        and SequenceMatcher(None, expected, actual).ratio() >= 0.65
+    )
+
+
+def align_lines(lines, full, reviews, names):
     audio = recorded_words(full["segments"])
     actual = [item[0] for item in audio]
     spans = []
@@ -110,6 +127,20 @@ def align_lines(lines, full, reviews):
         for idx in range(group.size)
     }
     matched_tokens = set(aligned.values())
+    # A misspelled leading name can be assigned to the previous ASR segment.
+    # Reserve it only when two exact neighboring words anchor it to this line.
+    # Keep the original audio spelling and the regular mismatch status.
+    for lower, upper in spans:
+        if upper - lower < 3 or lower in aligned:
+            continue
+        first_word = aligned.get(lower + 1)
+        if first_word is None or first_word < 1 or aligned.get(lower + 2) != first_word + 1:
+            continue
+        position = first_word - 1
+        if position not in matched_tokens and similar_name(expected[lower], actual[position], names):
+            if position > aligned.get(lower - 1, -1):
+                aligned[lower] = position
+                matched_tokens.add(position)
     result = []
     accepted = -1
     reviewed = [
@@ -188,6 +219,21 @@ def align_lines(lines, full, reviews):
     return result
 
 
+def name_spelling_hint(row, names):
+    if row["status"] != "differs":
+        return None
+    intended = tokens(row["text"])
+    observed = tokens(row["observed"])
+    if len(intended) < 2 or len(intended) != len(observed):
+        return None
+    changes = [(before, after) for before, after in zip(intended, observed) if before != after]
+    if len(changes) == 1:
+        expected, actual = changes[0]
+        if similar_name(expected, actual, names):
+            return {"expected": names[expected], "observed_token": actual}
+    return None
+
+
 def compare_script(path, full, reviews, cache):
     started = perf_counter()
     source = path.read_bytes()
@@ -196,17 +242,26 @@ def compare_script(path, full, reviews, cache):
         full["segments"],
         [{"window": row["window"], "segments": row["segments"]} for row in reviews],
     ]
-    frozen = json.dumps([3, key, evidence], sort_keys=True).encode("utf-8")
+    frozen = json.dumps([4, key, evidence], sort_keys=True).encode("utf-8")
     target = cache / ("dialogue-script-" + hashlib.sha256(frozen).hexdigest() + ".json")
     try:
         alignment = json.loads(target.read_bytes())
     except (FileNotFoundError, ValueError):
-        lines = script_lines(source.decode("utf-8-sig"))
+        text = source.decode("utf-8-sig")
+        lines = script_lines(text)
         if not lines:
             raise ValueError(
                 "No explicit quoted dialogue in the supplied script or storyboard"
             )
-        dialogue = align_lines(lines, full, reviews)
+        stated_names = set(CHARACTER_ASSET.findall(text))
+        stated_names.update(
+            row["speaker"] for row in lines if "shot_window" not in row and row["speaker"]
+        )
+        names = {tokens(name)[0]: name for name in stated_names if len(tokens(name)) == 1}
+        dialogue = align_lines(lines, full, reviews, names)
+        for row in dialogue:
+            if hint := name_spelling_hint(row, names):
+                row["name_spelling_hint"] = hint
         alignment = {
             "dialogue": dialogue,
             "unmapped_audio": [

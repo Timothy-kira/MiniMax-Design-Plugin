@@ -109,7 +109,8 @@ def main():
                 batches.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
-                "concat_segments", "burn_approved_subtitles", "episode_cleanup", "series_cleanup", "upsert_series_episode",
+                "concat_segments", "burn_approved_subtitles", "export_edit_subtitles",
+                "episode_cleanup", "series_cleanup", "upsert_series_episode",
             }:
                 media_edits.submit(respond, packet)
             elif is_local_read(packet):

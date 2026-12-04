@@ -24,11 +24,11 @@ description: 用本地工程剪辑已有视频，支持源素材修订、音轨�
 
 ## 原片对白、配乐与新版对齐
 
-- 已有核准字幕时，用 `align_edit_timeline` 读取现有字幕，或使用已核准的旧工程和新版切点重新计算字幕落点。只有原片缺少对白时间时，才调用 `extract_edit_dialogue`。有剧本或分镜就传入 Markdown，由原声确认说话时间。文件里的秒点用来缩小搜索范围。检查稿件和实际台词不一致的条目后才作为定稿。
+- 已有核准字幕时，用 `align_edit_timeline` 读取现有字幕，或使用已核准的旧工程和新版切点重新计算字幕落点。只有原片缺少对白时间时，才调用 `extract_edit_dialogue`。有剧本或分镜就传入 Markdown，由原声确认说话时间。文件里的秒点用来缩小搜索范围。对白差异的 `name_spelling_hint` 提示参考里已确认的角色拼写。核对原声后将实际台词和确认的拼写写进定稿。
 - 将识别草稿保存为 JSON，调用 `review_dialogue_draft` 取得差异编号。用户复核后，用 `approve_dialogue_draft` 逐项登记保留识别文字、删除或用已确认文字替换，包含修改后的时间和用户原话。将返回的核准字幕 JSON 交给 `align_edit_timeline`。草稿可以先预览对位，结果仍标为 `draft`。
 - 只有独立导出的原速连续片段时，`match_edit_clip` 可以从可匹配的原声定位原片区间，并保存供校准复用的收据。拼了多段或音频明显重混时使用工程记录的原片切点。
 - BGM 也可从已确认的旧工程对齐。按音乐与画面的关系选择跟随画面或连续铺轨。同一音乐源在新时间轴与音乐源时间都连续时再合并，去掉分段接缝多余的淡出与淡入。明确的跨曲交叉淡化按原决定保留。
-- 只烧录字幕时，先确认最终 ASS 的文字和时间。用户明确同意后调用 `approve_subtitle_export` 绑定原片与最终 ASS；台词来自识别草稿时，同时传入已核准的对白文件。用 `burn_approved_subtitles` 交付新成片，原声沿用流复制；随后用 `subtitle_review.py` 同批抽取字幕边界并验收音画。[本地媒体工具用法](references/fast-media.md)
+- 用户直接要求给本地原片添加字幕时，核对原声、完成 ASS 后，用 `export_edit_subtitles` 保存为新成片，带上用户的原始剪辑指示。这条路径登记为直接剪辑请求。用户逐项审阅了对白与 ASS 的情况下，调用 `approve_subtitle_export` 绑定原片、ASS 和已核准的对白文件，再用 `burn_approved_subtitles` 交付新成片。两种导出都流复制原声音轨。用 `subtitle_review.py` 同批抽取字幕边界并验收音画。[本地媒体工具用法](references/fast-media.md)
 
 ## 开始剪下一集
 

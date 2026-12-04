@@ -25,12 +25,12 @@ python scripts/fast_media.py remux-audio "picture-lock.mp4" "final-mix.wav" "exp
 
 - **分段**输出无声 H.264 画面，以便单独更新音乐或对白。开启 `--cache` 后，会核对完整源文件和叠层内容指纹、时间、输出参数及 FFmpeg 构建。命中时直接取用文件。依赖系统字体的 ASS 区间每次重新绘制。合并相同编码参数的画面片段时可以使用 FFmpeg concat demuxer 流复制，并以工程决定重组同期声。
 - **大文件指纹。** `frames --index` 和 `segment --cache` 默认使用 `--fingerprint strict`，每次完整计算 SHA-256。只在可控本地磁盘的普通改稿中，可显式选择 `--fingerprint trusted-local`。首次仍完整校验；后续核对文件标识、大小、最后写入时间、文件系统变更时间和三处采样，全部吻合才复用上次完整摘要。Windows 读取打开文件的 ChangeTime。普通编辑即使还原 mtime 也会触发重新计算。缺少文件标识或变更时间时仍完整读取；网络盘、可伪造元数据的环境及最终严格复核使用 strict。临时预览索引和 `source-*.json` 可按工程清理。
-- **自动硬件选择。** 分段、代理和全片字幕烧录默认 `--encoder auto`。首次遇到该类任务时，用本机 FFmpeg 短测 libx264 和当前系统能使用的 NVIDIA NVENC、Intel QSV、AMD AMF、Apple VideoToolbox 或 Linux VA-API。编码器列表只作候选，实际媒体通过才参与计时。按原分辨率级别、片段长度、源编码和滤镜负载复用已测路线。驱动、设备、软件版本或配置变动会更新配置签名。结果包括 `calibration`、`route` 和失败的 `attempts`。显式指定编码器可跳过短测。设备拒绝渲染时回退其他已测路线或 CPU。设 `MINIMAX_MEDIA_CACHE` 可指定本机短测缓存目录。
+- **自动硬件选择。** 分段、代理和全片字幕烧录默认 `--encoder auto`。首次遇到该类任务时，用本机 FFmpeg 短测 libx264 和当前系统能使用的 NVIDIA NVENC、Intel QSV、AMD AMF、Apple VideoToolbox 或 Linux VA-API。编码器列表只作候选，实际媒体通过才参与计时。Windows 的即插即用清单只发现 AMD 或 NVIDIA 的 PCI 显卡且未配置自定义 Intel 编码运行时，自动选择会省去 QSV 短测，并在 `calibration.excluded_routes` 说明原因。按原分辨率级别、片段长度、源编码和滤镜负载复用已测路线。驱动、设备、软件版本或配置变动会更新配置签名。结果包括 `calibration`、`route` 和失败的 `attempts`。显式指定编码器可跳过短测。设备拒绝渲染时回退其他已测路线或 CPU。设 `MINIMAX_MEDIA_CACHE` 可指定本机短测缓存目录。
 - **换轨**使用从同版工程确认的画面和从原声轨、特效、BGM 合成的完整混音。保留视频流、可封装的软字幕与章节，混音补静音或裁至画面时长，输出 AAC。修改画面剪点时先更新画面和时间线。软字幕在匹配的 MP4 中可直接添加，例如 `ffmpeg -i picture.mp4 -i dialogue.srt -map 0:v -map 0:a? -map 1:s -c copy -c:s mov_text output.mp4`。已有其他字幕需要保留时也显式映射其流索引。
 - **短片与长片。** 硬编码的初始化也计入总耗时。批量导出大量很短的区间前，可在实际素材上用 `--encoder libx264` 对照 `auto`。软件编码按进程可用逻辑核数配置线程；线程数进入分段缓存键。精确抽多帧时，PNG 输出编码按请求帧数与可用核数取较小值。单张叠层图片只需解码一次。
 - **仅本地组接的片段。** `segment --no-faststart` 将 MP4 索引留在文件尾，省去末尾移动整段数据的工作。默认分段、观看代理和最终换轨成片都把索引放在文件头，方便边下载边播放。两种分段布局分别缓存。缓存与导出各有独立文件内容，可单独修改或删除。Windows 的 Python 3.12 及以上在新片段写入缓存时调用系统文件复制接口。
 - **内存与磁盘。** 解码建表时以连续的 64 位整数保存帧时间戳，大约每帧 8 字节，落盘时再进行差分压缩。批量提取的高分辨率 PNG 会增加 FFmpeg 的临时内存用量。把可重建的代理、时间戳索引和画面缓存登记在本集工程里，切集时按已确认的终版清单清理。
-- **运行环境**可用 PATH 中的 FFmpeg，也可通过 `FFMPEG_BINARY` 指定可执行文件，或使用已安装的 Python 包 `imageio-ffmpeg`。读取元数据和按画面时长换轨使用 ffprobe（可设置 `FFPROBE_BINARY`，也可与 FFmpeg 同目录）或 Python 包 PyAV。脚本只在输出目录写成品和临时文件。登记单个缓存条目时，从本集缓存目录选择实际生成的对应 MP4。
+- **运行环境**可用 PATH 中的 FFmpeg，也可通过 `FFMPEG_BINARY` 指定可执行文件，或使用已安装的 Python 包 `imageio-ffmpeg`。读取元数据和按画面时长换轨使用 ffprobe（可设置 `FFPROBE_BINARY`，也可与 FFmpeg 同目录）或 Python 包 PyAV。纯元数据读取在两个命令都不可用时也可直接使用 PyAV。脚本只在输出目录写成品和临时文件。登记单个缓存条目时，从本集缓存目录选择实际生成的对应 MP4。
 
 ## 对白与 BGM 的时间轴
 

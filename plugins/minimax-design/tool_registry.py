@@ -194,6 +194,12 @@ expose("verify_split", editorial_tools.verify_split,
 expose("sync_storyboard_splits", editorial_tools.sync_storyboard_splits,
        "Rebuild all named timeline layouts from the same reviewed mother storyboard, keeping a common fingerprint.",
        {"mother": DICT, "layouts": mapping({"type": "array", "items": INT})}, ["mother", "layouts"])
+expose("sync_markdown_storyboard", editorial_tools.sync_markdown_storyboard,
+       "Verify or synchronize matching timed rows across a Markdown mother storyboard and its segments. "
+       "Each segment has an absolute path, a zero-based mother section and a section-relative start_ms. "
+       "Preview exact edits before applying their preview_sha256.",
+       {"mother": STR, "segments": OBJECT_LIST, "edits": OBJECT_LIST, "preview_sha256": STR},
+       ["mother", "segments"])
 expose("propose_prompt_patches", editorial_tools.propose_prompt_patches,
        "Save identified minimal prompt replacements against the exact current source. Does not edit it.",
        {"source": STR, "proposals": OBJECT_LIST}, ["source", "proposals"])
@@ -219,6 +225,11 @@ expose("burn_approved_subtitles", editorial_tools.burn_approved_subtitles,
        "Verify the approved ASS and source fingerprint, then burn subtitles once into a new MP4.",
        {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT},
        ["source", "ass", "approval", "output"])
+expose("export_edit_subtitles", media_tools.export_subtitles,
+       "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles. "
+       "Keep the original audio stream and record the request separately from exact-text approval.",
+       {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT},
+       ["source", "ass", "output", "user_request"])
 
 expose("find_local_assets", local_assets.search,
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "

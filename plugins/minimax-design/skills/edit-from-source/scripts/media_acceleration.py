@@ -63,6 +63,42 @@ def _read(path):
         return ""
 
 
+def _windows_present_display_vendors():
+    """Read present PCI display adapters from Plug and Play, including headless GPUs."""
+    import ctypes
+    from ctypes import wintypes
+
+    display_class = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+    present_in_class = 0x100 | 0x200  # CM_GETIDLIST_FILTER_PRESENT | _CLASS
+    try:
+        cfg = ctypes.WinDLL("cfgmgr32")
+        size = cfg.CM_Get_Device_ID_List_SizeW
+        size.argtypes = (
+            ctypes.POINTER(wintypes.ULONG),
+            wintypes.LPCWSTR,
+            wintypes.ULONG,
+        )
+        enumerate_ids = cfg.CM_Get_Device_ID_ListW
+        enumerate_ids.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            wintypes.ULONG,
+            wintypes.ULONG,
+        )
+        length = wintypes.ULONG()
+        if (
+            size(ctypes.byref(length), display_class, present_in_class)
+            or not length.value
+        ):
+            return []
+        ids = ctypes.create_unicode_buffer(length.value)
+        if enumerate_ids(display_class, ids, length.value, present_in_class):
+            return []
+    except (AttributeError, OSError):
+        return []
+    return sorted(set(re.findall(r"(?:^|\x00)PCI\\VEN_([0-9A-F]{4})&", ids[:].upper())))
+
+
 def _windows_hardware():
     import winreg
 
@@ -102,7 +138,11 @@ def _windows_hardware():
                 present.append([name, str(value)])
     except OSError:
         present = []
-    return cpu, {"drivers": sorted(adapters), "active_mapping": sorted(present)}
+    return cpu, {
+        "drivers": sorted(adapters),
+        "active_mapping": sorted(present),
+        "present_pci_vendors": _windows_present_display_vendors(),
+    }
 
 
 def _hardware(threads):
@@ -454,6 +494,19 @@ def calibrated_routes(
         else:
             length = "short" if duration <= 3 else "medium"
         hardware = _hardware(threads)
+        excluded = []
+        if sys.platform == "win32":
+            vendors = set(hardware.get("graphics", {}).get("present_pci_vendors", []))
+            custom_qsv = {"MFX_HOME", "ONEVPL_SEARCH_PATH"} & hardware.get(
+                "accelerator_env", {}
+            ).keys()
+            if vendors and vendors <= {"1002", "10DE"} and not custom_qsv:
+                excluded = [
+                    {"id": route.id, "reason": "no present Intel display adapter"}
+                    for route in routes
+                    if route.name == "h264_qsv"
+                ]
+                routes = [route for route in routes if route.name != "h264_qsv"]
         key = [
             SCHEMA,
             str(target),
@@ -509,6 +562,7 @@ def calibrated_routes(
                 "workload": workload,
                 "hardware": hardware,
                 "results": results,
+                "excluded_routes": excluded,
                 "calibration_seconds": round(perf_counter() - begin, 3),
                 "sample_class": length,
             }

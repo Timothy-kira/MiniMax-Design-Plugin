@@ -143,6 +143,12 @@ def sync_storyboard_splits(mother, layouts):
     return {"mother_sha256": result["mother_sha256"], "layouts": derived}
 
 
+def sync_markdown_storyboard(mother, segments, edits=None, preview_sha256=None):
+    from storyboard_markdown import synchronize
+
+    return synchronize(mother, segments, edits, preview_sha256)
+
+
 def _patch_dir(proposal_id):
     if not isinstance(proposal_id, str) or not SHA256.fullmatch(proposal_id):
         raise ValueError("Invalid prompt patch proposal ID")

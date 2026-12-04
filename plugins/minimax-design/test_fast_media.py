@@ -127,6 +127,82 @@ class FastMediaTests(unittest.TestCase):
             mark_route_failed(cpu, second, RuntimeError("No capable devices found"))
             self.assertEqual(calibrate()[1]["status"], "cached")
 
+    def test_windows_auto_omits_qsv_only_for_known_non_intel_devices(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(
+                os.environ, {"MINIMAX_MEDIA_CACHE": str(self.base / "profiles")}
+            ),
+        ):
+            from fast_media import ENCODERS
+            from media_acceleration import build_routes, calibrated_routes
+
+            with patch.object(sys, "platform", "win32"):
+                routes = build_routes("auto", "picture", ENCODERS, 1)
+                explicit = build_routes("h264_qsv", "picture", ENCODERS, 1)
+            self.assertEqual([r.name for r in explicit], ["h264_qsv", "libx264"])
+            stream = {"index": 0, "width": 160, "height": 96, "codec_name": "h264"}
+
+            def measure(_ffmpeg, _source, candidates, *_):
+                return [{"id": r.id, "seconds": 1.0} for r in candidates]
+
+            cases = [
+                (["1002", "10DE"], {}, True),
+                (["8086", "1002"], {}, False),
+                (["1002", "1414"], {}, False),
+                ([], {}, False),
+                (["10DE"], {"ONEVPL_SEARCH_PATH": "custom"}, False),
+            ]
+            for vendors, override, excluded in cases:
+                with self.subTest(vendors=vendors, override=override):
+                    hardware = {
+                        "graphics": {"present_pci_vendors": vendors},
+                        "accelerator_env": override,
+                    }
+                    with (
+                        patch.object(sys, "platform", "win32"),
+                        patch("media_acceleration._hardware", return_value=hardware),
+                        patch("media_acceleration._measure", side_effect=measure),
+                    ):
+                        selected, profile = calibrated_routes(
+                            FFMPEG, self.video, routes, stream, "picture", 1, 0, 2
+                        )
+                        cached, reused = calibrated_routes(
+                            FFMPEG, self.video, routes, stream, "picture", 1, 0, 2
+                        )
+                    self.assertEqual(reused["status"], "cached")
+                    self.assertEqual(selected, cached)
+                    self.assertEqual(
+                        "h264_qsv" not in {r.name for r in selected}, excluded
+                    )
+                    self.assertEqual(
+                        [r["id"] for r in profile["excluded_routes"]],
+                        [r.id for r in routes if r.name == "h264_qsv"]
+                        if excluded
+                        else [],
+                    )
+
+    @unittest.skipUnless(av, "PyAV needed for metadata fallback")
+    def test_metadata_uses_pyav_when_neither_executable_is_available(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ),
+            patch("shutil.which", return_value=None),
+        ):
+            os.environ.pop("FFPROBE_BINARY", None)
+            import fast_media
+
+            with patch.object(
+                fast_media, "ffmpeg", side_effect=ValueError("FFmpeg unavailable")
+            ):
+                result = fast_media.metadata(self.video)
+
+        self.assertAlmostEqual(result["format"]["duration"], 2, delta=0.01)
+        stream = result["streams"][0]
+        self.assertEqual(
+            (stream["codec_name"], stream["width"], stream["height"]), ("h264", 160, 96)
+        )
+
     def test_preview_orders_original_indices_and_rejects_partial_result(self):
         directory = self.base / "preview"
         self.assertEqual(

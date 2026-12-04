@@ -1,5 +1,6 @@
 """Check one-pass caption export against real MP4 frames and audio packets."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 
 from editorial_tools import approve_subtitle_export
+from media_tools import export_subtitles
 from test_fast_media import FFMPEG, av
 
 SCRIPT = Path(__file__).parent / "skills/edit-from-source/scripts/burn_subtitles.py"
@@ -183,6 +185,22 @@ class SubtitleExportTests(unittest.TestCase):
         self.assertEqual(result["approval"], str(approval))
         self.assertEqual(self.audio(self.source), self.audio(self.output))
         self.assertIn("requires a new output path", self.cli(ok=False, extra=("--approval", str(approval))))
+
+    def test_direct_native_export_has_its_own_provenance_and_preserves_aac(self):
+        self.create_input("0", "0.25")
+        inputs = str(self.source), str(self.ass), str(self.output)
+        report = export_subtitles(*inputs, "添加字幕", encoder="libx264", video_stream=1)
+        self.assertEqual(report["authorization"], "direct_local_request")
+        self.assertEqual(report["user_request"], "添加字幕")
+        self.assertNotIn("approval", report)
+        self.assertEqual(report["ass_sha256"], hashlib.sha256(self.ass.read_bytes()).hexdigest())
+        self.assertEqual(report["source_sha256"], hashlib.sha256(self.source.read_bytes()).hexdigest())
+        self.assertEqual(self.audio(self.source), self.audio(self.output))
+        self.assertTrue(any(luma > 200 for luma in self.video(self.output)[3].values()))
+        result = self.output.read_bytes()
+        with self.assertRaisesRegex(ValueError, "requires a new output path"):
+            export_subtitles(*inputs, "添加字幕", encoder="libx264")
+        self.assertEqual(self.output.read_bytes(), result)
 
     def test_caption_times_are_relative_to_nonzero_source_origin(self):
         self.create_input("0.5", "0.5")
