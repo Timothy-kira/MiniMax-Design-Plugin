@@ -219,6 +219,10 @@ def status(job_id):
         raise ValueError(f"Cannot read status for {job_id} at {status_file}: {error}") from error
     if not isinstance(value, dict) or not isinstance(value.get("phase"), str):
         raise ValueError(f"Invalid status for {job_id} at {status_file}: missing phase")
+    phase = value["phase"]
+    if phase == "completed" or (phase == "cleanup_pending" and value.get("outcome") == "completed"):
+        # Older jobs can retain their first allocation failure after producing an artifact.
+        value.pop("allocation_failure", None)
     if value.get("segments"):
         progress = job / "segment-outputs.json"
         value["segment_outputs"] = read_json(progress) if progress.exists() else []
@@ -2257,8 +2261,8 @@ def finish(job, plan, outcome, *, reviewed_session=None, **fields):
         log_event(job, "cleanup_error", detail=str(error))
         fields["cleanup_error"] = str(error)
     phase = outcome if released and "cleanup_error" not in fields else "cleanup_pending"
-    update(job, phase, runtime_released=released, outcome=outcome,
-           cleanup_error=fields.pop("cleanup_error", None), **fields)
+    update(job, phase, clear=("allocation_failure",) if outcome == "completed" else (),
+           runtime_released=released, outcome=outcome, cleanup_error=fields.pop("cleanup_error", None), **fields)
     if phase in {"failed", "cleanup_pending"}:
         log_event(job, "diagnostic_required", phase=phase, last_phase=last_phase, runtime_released=released)
     notify(job, phase)

@@ -782,6 +782,62 @@ class ControllerTests(unittest.TestCase):
         rejected = [event["http_status"] for event in events if event["event"] == "allocation_failed"]
         self.assertEqual(rejected, [503])
 
+    def test_video_status_hides_legacy_allocation_failures_only_for_completed_work(self):
+        failure = {"kind": "backend_unavailable", "http_status": 503}
+        path = self.job / "status.json"
+        for phase, outcome, show_failure in (
+            ("completed", None, False), ("cleanup_pending", "completed", False),
+            ("allocation_failed", None, True), ("failed", "failed", True),
+            ("cleanup_pending", "failed", True),
+        ):
+            with self.subTest(phase=phase, outcome=outcome):
+                controller.save(path, {"phase": phase, "outcome": outcome, "allocation_failure": failure,
+                                       "cleanup_error": "pending release" if phase == "cleanup_pending" else None})
+                stored = path.read_bytes()
+                response = server.dispatch({"method": "tools/call", "params": {
+                    "name": "video_status", "arguments": {"job_id": self.job.name},
+                }})["structuredContent"]
+                if show_failure:
+                    self.assertEqual(response["allocation_failure"], failure)
+                else:
+                    self.assertNotIn("allocation_failure", response)
+                self.assertEqual(response["cleanup_error"], controller.read_json(path)["cleanup_error"])
+                self.assertEqual(path.read_bytes(), stored)
+
+    def test_finish_clears_inherited_allocation_failure_even_if_cleanup_is_pending(self):
+        status_path = self.job / "status.json"
+        event_path = self.job / "events.jsonl"
+        failure = {"kind": "backend_unavailable", "http_status": 503}
+        controller.log_event(self.job, "allocation_failed", **failure)
+        prior_event = event_path.read_bytes()
+        session = f"{self.job.name}-2"
+        plan = self.plan(gpus=["A100"])
+        for release_ack in (True, False):
+            with self.subTest(release_ack=release_ack):
+                provider = ColabFixture()
+                provider.live.add(session)
+                if not release_ack:
+                    stop_or_status = provider.run_colab
+
+                    def run_colab(account, argv, timeout_seconds):
+                        if argv[0] == "stop":
+                            return {"exit_code": 1, "stdout": "", "stderr": "temporarily unavailable"}
+                        return stop_or_status(account, argv, timeout_seconds)
+
+                    provider.run_colab = run_colab
+                controller.save(self.job / "lease.json", {"session": session, "released": False,
+                                                          "new_outcome": "returned"})
+                controller.save(status_path, {"phase": "output_ready", "allocation_failure": failure})
+                with (patch.object(controller, "identity", return_value=(self.accounts, provider, self.pool)),
+                      patch.object(controller, "notify"), patch.object(controller.time, "sleep")):
+                    controller.finish(self.job, plan, "completed")
+                state = controller.read_json(status_path)
+                self.assertEqual(state["phase"], "completed" if release_ack else "cleanup_pending")
+                self.assertEqual(state["outcome"], "completed")
+                self.assertEqual(state["runtime_released"], release_ack)
+                self.assertNotIn("allocation_failure", state)
+                self.assertTrue(event_path.read_bytes().startswith(prior_event))
+
     def test_allocation_429_requires_absence_and_uses_throttle_backoff(self):
         provider = ColabFixture()
         allocate = provider.run_colab
