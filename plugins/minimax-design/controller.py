@@ -59,16 +59,19 @@ TERMINAL = {"completed", "failed", "cancelled", "cleanup_pending", "review_pendi
 CAPACITY = re.compile(r"RESOURCE_EXHAUSTED|no available (?:runtime|accelerator|gpu)|"
                       r"(?:accelerator|gpu|runtime) (?:is )?unavailable|allocation (?:capacity|quota)|"
                       r"(?:not enough|insufficient) (?:resources|capacity)|no compatible runtime spec|"
-                      r"^\[colab\] (?:Backend rejected accelerator '[A-Za-z0-9]+'\.|"
+                      r"^\[colab\] (?:(?P<accelerator_rejected>Backend rejected accelerator '[A-Za-z0-9]+'\.)|"
                       r"Allocation refused \(precondition failed\)\.)", re.I | re.M)
 COLAB_BACKEND_HTTP_STATUS = {"Bad Gateway": 502, "Service Unavailable": 503, "Gateway Timeout": 504,
                              "Too Many Requests": 429}
 COLAB_ASSIGN_BACKEND_ERROR = re.compile(
-    r"^ColabRequestError: Failed to issue request (?:GET|POST)\b[^\r\n]*"
+    r"^ColabRequestError: Failed to issue request (GET|POST)\b[^\r\n]*"
     r"(?:\r?\n[^\r\n]+){0,3}?:[ \t]*(Bad Gateway|Service Unavailable|Gateway Timeout|Too Many Requests)[ \t\r]*$", re.M)
+COLAB_ASSIGN_REQUEST_METHOD = re.compile(r"\bin _(get|post)_assignment\b")
 COLAB_ASSIGN_DISCONNECT = re.compile(
     r"^(?:requests\.exceptions\.)?ConnectionError:[ \t]+\('Connection aborted\.',\s*"
     r"RemoteDisconnected\('Remote end closed\s+connection without response'\)\)", re.M)
+COLAB_ASSIGN_PROXY_ERROR = re.compile(r"^(?:requests\.exceptions\.)?ProxyError:", re.M)
+COLAB_CHAINED_EXCEPTION = re.compile(r"^(?:During handling of the above exception|The above exception was the direct cause)", re.M)
 COLAB_ASSIGN_NOT_ISSUED = re.compile(
     r"No valid default credentials found\.|google\.auth\.exceptions\.|\bin _get_assignment\b")
 COLAB_SESSION_ROW = re.compile(r"\[([^\]]+)\] .+ \| Hardware: [^|]+ \| Shape: [^|]+ \| Variant: \S+")
@@ -1359,6 +1362,53 @@ def recover_allocation(job, transport, plan, lease, timeout):
     return True
 
 
+def recover_pending_allocation(job, transport, plan, lease, deadline, wait_for_settle, check_cancel):
+    # A named idle session is sufficient positive evidence before the lease settles.
+    # Its temporary absence is not evidence that the allocation can be retried yet.
+    while True:
+        check_cancel()
+        timeout = min(COLAB_ALLOCATION_SETTLE, math.floor(deadline - time.time()) - COLAB_PREFLIGHT_RESERVE)
+        if timeout > 0 and recover_allocation(job, transport, plan, lease, timeout):
+            return True
+        remaining = lease["allocation_deadline"] - time.time()
+        if not wait_for_settle or remaining <= 0:
+            return False
+        time.sleep(min(30, remaining))
+
+
+def allocation_failure_details(job, session, reply):
+    reason = clean_cli_text(reply["stdout"]) + "\n" + clean_cli_text(reply["stderr"])
+    responses = list(COLAB_ASSIGN_BACKEND_ERROR.finditer(reason))
+    methods = COLAB_ASSIGN_REQUEST_METHOD.findall(reason)
+    post_attempted = "post" in methods or any(match[1] == "POST" for match in responses)
+    for match in responses:
+        log_event(job, "allocation_http_response", session=session, method=match[1],
+                  http_status=COLAB_BACKEND_HTTP_STATUS[match[2]])
+
+    final_error = reason[responses[-1].end():] if responses else reason
+    failure = {"cli_exit_code": reply["exit_code"]}
+    if reply["exit_code"] == 124 or "requests.exceptions.ReadTimeout:" in final_error:
+        failure.update(kind="allocation_timeout", message=(
+            "Colab allocation timed out and its outcome could not be verified. Check run.log."))
+    elif post_attempted and COLAB_ASSIGN_PROXY_ERROR.search(final_error):
+        failure.update(kind="proxy_error", message=(
+            "The Colab CLI could not reach the provider through its proxy; "
+            "the allocation outcome could not be verified. Check run.log."))
+    elif post_attempted and COLAB_ASSIGN_DISCONNECT.search(final_error):
+        failure.update(kind="transport_lost", message=(
+            "Connection to Colab closed without a response to the allocation request."))
+    elif post_attempted and responses and COLAB_CHAINED_EXCEPTION.search(final_error):
+        failure.update(kind="allocation_outcome_unknown", message=(
+            "The Colab CLI failed during reconciliation of an allocation request. "
+            "Its outcome could not be verified. Check run.log."))
+    else:
+        backend_error = responses[-1] if responses and not COLAB_CHAINED_EXCEPTION.search(final_error) else None
+        return reason, post_attempted, None, backend_error
+    if methods:
+        failure["request_method"] = methods[-1].upper()
+    return reason, post_attempted, failure, None
+
+
 def confirm_unallocated(job, transport, plan, lease):
     session = lease["session"]
     try:
@@ -1621,16 +1671,12 @@ def _run_worker(job, plan, run_log):
                 save(job / "lease.json", lease)
                 emit_queue_hook(job, plan, "allocated", session=session, gpu=item["gpu"], attempt=session_counter)
                 break
-            reason = reply["stdout"] + "\n" + reply["stderr"]
-            timed_out = reply["exit_code"] == 124 or "requests.exceptions.ReadTimeout:" in reason
-            transport_failure = None
-            if "in _post_assignment" in reason and COLAB_ASSIGN_DISCONNECT.search(reason):
-                transport_failure = {"kind": "transport_lost", "cli_exit_code": reply["exit_code"],
-                                     "message": "Connection to Colab closed without a response to the allocation request."}
+            reason, post_attempted, transport_failure, backend_error = allocation_failure_details(job, session, reply)
+            if transport_failure:
+                update(job, "allocating", allocation_failure=transport_failure)
                 log_event(job, "allocation_failed", session=session, **transport_failure)
-            uncertain = timed_out or transport_failure is not None
-            if not uncertain and (backend_error := COLAB_ASSIGN_BACKEND_ERROR.search(reason)):
-                http_reason = backend_error[1]
+            if backend_error:
+                http_reason = backend_error[2]
                 http_status = COLAB_BACKEND_HTTP_STATUS[http_reason]
                 throttled = http_status == 429
                 kind = "backend_throttled" if throttled else "backend_unavailable"
@@ -1671,7 +1717,7 @@ def _run_worker(job, plan, run_log):
                         lease.update(released=True, release_evidence=evidence)
                         save(job / "lease.json", lease)
                 raise RuntimeError(detail)
-            if not uncertain and "in _post_assignment" not in reason and COLAB_ASSIGN_NOT_ISSUED.search(reason):
+            if not transport_failure and not post_attempted and COLAB_ASSIGN_NOT_ISSUED.search(reason):
                 # The CLI stopped before it could send the assignment POST, so no provider session can exist.
                 lease.update(new_outcome="not_issued", released=True, release_evidence="request_not_issued")
                 save(job / "lease.json", lease)
@@ -1693,36 +1739,42 @@ def _run_worker(job, plan, run_log):
                     session = f"{job.name}-{session_counter}"
                     continue
                 raise RuntimeError(detail)
-            if not uncertain and "Assignment request failed; retrying" not in reason and CAPACITY.search(reason):
+            if (not transport_failure and "Assignment request failed; retrying" not in reason
+                    and (rejection := CAPACITY.search(reason))):
                 lease["new_outcome"] = "rejected"
                 save(job / "lease.json", lease)
                 if confirm_unallocated(job, transport, plan, lease):
                     exhausted.add(item["gpu"])
-                    log_event(job, "gpu_unavailable", gpu=item["gpu"])
-                    emit_queue_hook(job, plan, "candidate_unavailable", session=session, gpu=item["gpu"])
+                    # The official CLI emits this exact diagnostic for HTTP 400 with an explicit accelerator.
+                    evidence = {"kind": "accelerator_rejected", "http_status": 400} if rejection["accelerator_rejected"] else {}
+                    log_event(job, "gpu_unavailable", gpu=item["gpu"], session=session, **evidence)
+                    emit_queue_hook(job, plan, "candidate_unavailable", session=session, gpu=item["gpu"], **evidence)
                     rejected_gpu = True
                     break
-            if uncertain:
-                check_cancel()
-                status_timeout = min(COLAB_ALLOCATION_SETTLE, math.floor(deadline - time.time()) - COLAB_PREFLIGHT_RESERVE)
-                if status_timeout > 0 and recover_allocation(job, transport, plan, lease, status_timeout):
+            if transport_failure:
+                retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
+                wait_for_settle = (alloc_attempt < max_alloc_attempts - 1 and item["gpu"] not in allocation_retried
+                                   and deadline - max(time.time(), lease["allocation_deadline"]) >= retry_budget)
+                if wait_for_settle:
+                    log_event(job, "allocation_reconciling", session=session, reason=transport_failure["kind"],
+                              allocation_deadline=lease["allocation_deadline"])
+                if recover_pending_allocation(job, transport, plan, lease, deadline, wait_for_settle, check_cancel):
+                    update(job, "allocating", clear=("allocation_failure",))
                     emit_queue_hook(job, plan, "allocated", session=session, gpu=item["gpu"], attempt=session_counter,
                                     recovered=True)
                     break
-                retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
-                if (alloc_attempt < max_alloc_attempts - 1 and item["gpu"] not in allocation_retried
-                        and deadline - max(time.time(), lease["allocation_deadline"]) >= retry_budget):
-                    time.sleep(max(0, lease["allocation_deadline"] - time.time()))
+                if wait_for_settle:
+                    check_cancel()
                     if confirm_unallocated(job, transport, plan, lease) and deadline - time.time() >= retry_budget:
                         allocation_retried.add(item["gpu"])
                         log_event(job, "allocation_retry", gpu=item["gpu"], previous_session=session,
-                                  release_evidence=lease.get("release_evidence"))
+                                  reason=transport_failure["kind"], release_evidence=lease["release_evidence"])
                         emit_queue_hook(job, plan, "allocation_retry", session=session, gpu=item["gpu"])
                         session_counter += 1
                         session = f"{job.name}-{session_counter}"
                         continue
             if transport_failure:
-                update(job, "allocation_failed", allocation_failure=transport_failure)
+                update(job, "allocation_failed")
                 raise RuntimeError(transport_failure["message"])
             raise RuntimeError("Colab allocation failed or its outcome could not be verified. Check run.log.")
         if rejected_gpu:

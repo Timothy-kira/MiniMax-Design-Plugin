@@ -31,6 +31,23 @@ ALLOCATION_DISCONNECT = (
     "connection without response'))\n"
 )
 
+ALLOCATION_PROXY_ERROR = (
+    "│ colab_cli\\client.py:358 in _post_assignment                                 │\n"
+    "ProxyError: HTTPSConnectionPool(host='colab.research.google.com', port=443):\n"
+    "Max retries exceeded (Caused by ProxyError('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response')))\n"
+)
+
+ALLOCATION_503_THEN_RECONCILIATION_DISCONNECT = (
+    "│ colab_cli\\client.py:358 in _post_assignment                                 │\n"
+    "ColabRequestError: Failed to issue request POST \n"
+    "[REDACTED_URL]\n"
+    "fixture-notebook-fragment&variant=GPU&accelerator=A100&shape=hm: Service Unavailable\n\n"
+    "During handling of the above exception, another exception occurred:\n"
+    "│ colab_cli\\client.py:346 in _get_assignment                                  │\n"
+    "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed \n"
+    "connection without response'))\n"
+)
+
 
 class Pool:
     class CapacityError(RuntimeError):
@@ -616,6 +633,20 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(failure["kind"], "transport_lost")
         self.assertEqual(failure["cli_exit_code"], 1)
 
+    def test_proxy_error_on_allocation_post_retries_only_after_provider_confirms_absence(self):
+        events = self.exercise_allocation_retry(exit_code=1, stderr=ALLOCATION_PROXY_ERROR)
+        failure = next(event for event in events if event["event"] == "allocation_failed")
+        self.assertEqual((failure["kind"], failure["request_method"]), ("proxy_error", "POST"))
+
+    def test_503_before_a_reconciliation_disconnect_preserves_both_observations(self):
+        events = self.exercise_allocation_retry(exit_code=1, stderr=ALLOCATION_503_THEN_RECONCILIATION_DISCONNECT)
+        response = next(event for event in events if event["event"] == "allocation_http_response")
+        failure = next(event for event in events if event["event"] == "allocation_failed")
+        self.assertEqual((response["method"], response["http_status"]), ("POST", 503))
+        self.assertEqual((failure["kind"], failure["request_method"]), ("transport_lost", "GET"))
+        self.assertEqual(response["session"], failure["session"])
+        self.assertNotIn("fixture-notebook-fragment", json.dumps(events))
+
     def exercise_allocation_retry(self, exit_code, stderr):
         provider = ColabFixture()
         original = provider.run_colab
@@ -646,11 +677,19 @@ class ControllerTests(unittest.TestCase):
                 patch.object(controller.time, "sleep", side_effect=advance):
             self.exercise(plan, provider, "completed")
         actions = [call[0] for call in provider.calls]
-        self.assertEqual(actions, ["new", "status", "status", "sessions", "new", "exec", "stop"])
-        self.assertNotEqual(provider.calls[0][2], provider.calls[4][2])
+        confirmed = actions.index("sessions")
+        self.assertEqual(actions[0], "new")
+        self.assertGreaterEqual(confirmed, 3)
+        self.assertEqual(actions[1:confirmed], ["status"] * (confirmed - 1))
+        self.assertTrue(all(call[2] == provider.calls[0][2] for call in provider.calls[1:confirmed]))
+        self.assertEqual(actions[confirmed + 1:], ["new", "exec", "stop"])
+        self.assertNotEqual(provider.calls[0][2], provider.calls[confirmed + 1][2])
         events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        reconciling = next(event for event in events if event["event"] == "allocation_reconciling")
         retry = next(event for event in events if event["event"] == "allocation_retry")
         self.assertEqual(retry["release_evidence"], "no_active_server_sessions")
+        self.assertEqual(retry["previous_session"], reconciling["session"])
+        self.assertGreaterEqual(retry["at"], reconciling["allocation_deadline"])
         return events
 
     def test_allocation_timeout_recovers_the_original_session_without_a_second_new(self):
@@ -660,31 +699,45 @@ class ControllerTests(unittest.TestCase):
         self.exercise_named_allocation_recovery(exit_code=1, stderr=ALLOCATION_DISCONNECT)
         self.assertNotIn("allocation_failure", controller.status(self.job.name))
 
-    def exercise_named_allocation_recovery(self, exit_code, stderr):
+    def test_late_named_session_recovers_before_the_allocation_window_expires(self):
+        self.exercise_named_allocation_recovery(exit_code=1, stderr=ALLOCATION_PROXY_ERROR, delayed=True)
+
+    def exercise_named_allocation_recovery(self, exit_code, stderr, delayed=False):
         provider = ColabFixture()
         original = provider.run_colab
         allocation_timeouts = []
+        now = [1000.0]
 
         def late(account, argv, timeout_seconds, stdin=None, on_output=None):
             if argv[0] == "new":
                 allocation_timeouts.append(timeout_seconds)
                 original(account, argv, timeout_seconds, stdin=stdin, on_output=on_output)
+                now[0] += 60
                 return {"exit_code": exit_code, "stdout": "", "stderr": stderr}
             if argv[0] == "status" and argv[2] in provider.live:
                 provider.calls.append(argv[:])
+                if delayed and now[0] < 1090:
+                    return {"exit_code": 0, "stderr": "", "stdout": f"[colab] Session '{argv[2]}' not found.\n"}
                 return {"exit_code": 0, "stderr": "", "stdout": (
                     f"[{argv[2]}] test-endpoint | Hardware: A100 | Shape: High RAM | Variant: GPU | Status: IDLE\n")}
             return original(account, argv, timeout_seconds, stdin=stdin, on_output=on_output)
 
+        def advance(seconds):
+            now[0] += seconds
+
         provider.run_colab = late
         plan = self.plan(gpus=["A100"]) | {"preflight_only": True, "timeout_seconds": 900}
-        self.exercise(plan, provider, "completed")
+        with patch.object(controller.time, "time", side_effect=lambda: now[0]), \
+                patch.object(controller.time, "sleep", side_effect=advance):
+            self.exercise(plan, provider, "completed")
 
-        self.assertEqual([call[0] for call in provider.calls], ["new", "status", "exec", "stop"])
+        status_calls = ["status", "status"] if delayed else ["status"]
+        self.assertEqual([call[0] for call in provider.calls], ["new", *status_calls, "exec", "stop"])
         self.assertEqual(len({call[2] for call in provider.calls}), 1)
         self.assertGreaterEqual(allocation_timeouts[0], 120 + 120 + 10 + 120)
         events = [json.loads(line)["event"] for line in (self.job / "events.jsonl").read_text().splitlines()]
         self.assertIn("allocation_recovered", events)
+        self.assertLess(now[0] - 1000, allocation_timeouts[0])
 
     def test_allocation_disconnection_does_not_retry_without_confirmed_release(self):
         provider = ColabFixture()
@@ -1793,6 +1846,10 @@ class ControllerTests(unittest.TestCase):
         actions = [a[0] for a in provider.calls]
         self.assertEqual(actions.count("new"), 2)
         self.assertEqual(actions[:3], ["new", "status", "new"])
+        events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
+        rejected = next(event for event in events if event["event"] == "gpu_unavailable")
+        self.assertEqual((rejected["gpu"], rejected["http_status"], rejected["kind"], rejected["session"]),
+                         ("H100", 400, "accelerator_rejected", provider.calls[0][2]))
 
     def test_assigned_capacity_failure_keeps_runtime_pending_review(self):
         provider = ColabFixture(mismatched_first=True)

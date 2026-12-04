@@ -61,7 +61,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 每次开始新的分配请求时，插件清除上一次的分配错误摘要。作业生成成功后，当前状态省去已恢复的分配错误，历史事件继续保留。`video_status` 读取旧版作业时也按同样规则显示，原始状态文件保留。
 
-分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。CLI 在发出分配请求之前就失败（如 `No valid default credentials found.` 或 `_get_assignment` 阶段报错）时，作业记录 `allocation_not_issued`，租约按未发出请求直接释放，并在预算内退避重试，不会进入 `review_pending`。503 重试耗尽且服务端列表确认没有本作业会话时，租约按该证据释放，作业直接进入 `failed`，同样不需要人工复核。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
+分配请求收到终态 HTTP 502、503 或 504 时，`video_status.allocation_failure` 会记录 `backend_unavailable` 和 HTTP 状态码。CLI 明确拒绝所请求的卡型时，`gpu_unavailable` 记录具体卡型及 HTTP 400。是否属于该卡型的额度或账号权限，须另有证据。等待服务端确认释放后，再判断是否需要按原任务授权有限退避重试。CLI 在发出分配请求之前就失败（如 `No valid default credentials found.` 或 `_get_assignment` 阶段报错）时，作业记录 `allocation_not_issued`，租约按未发出请求直接释放，并在预算内退避重试，不会进入 `review_pending`。503 重试耗尽且服务端列表确认没有本作业会话时，租约按该证据释放，作业直接进入 `failed`，同样不需要人工复核。保持账号与模型方案的绑定，并检查已验证的分段是否可以复用。
 
 ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的虚拟环境，再向该环境安装依赖。Colab 实测 `ensurepip` 曾退出 1，而此路径成功。已配 `wheelhouse` 时从匹配当前 Python、Torch 和固定 ComfyUI 提交的 wheel 仓安装。排查仍区分虚拟环境创建、pip 安装和依赖导入。
 
@@ -71,7 +71,7 @@ ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的�
 
 下载传输失败时插件自动重试一次。作业遇错且租约仍待处理时进入 `review_pending`，事件日志记录 `diagnostic_required`。先用 `review_runtime(action="inspect", probe_exec=True)`（或 `probe_session`）核对实际实例与内核 `exec` 可达性，再查出错阶段、插件调用链和可复用资产。若 `status` 显示 `IDLE` 但 `exec` 探测超时（exit 124 / `exec_reachable: false`），按该作业的命名会话核对是否能继续使用，释放时检查该会话的回执。`wsl.exe` 产生的 UTF-16LE 空字节警告会由 `clean_cli_text` 剥离，避免干扰日志与错误判读。可修复且 `exec_reachable: true` 时用 `keep` 记录继续使用的依据。确认无需保留时用 `release` 记录原因并清理。修复已复现的插件缺陷后验证并更新相关 skill。
 
-`colab new` 在分配 POST 发出后收到 `RemoteDisconnected` 时，记录 `allocation_failure.kind="transport_lost"`。这类结果可能留下尚未返回的会话。先查询任务原会话，只有确认原租约已释放且剩余时限足够，才允许一次有界重试。用同路由的 `sessions` 区分会话查询可达与分配请求断开。
+分配 POST 或此后的同一请求复核遇到 `ProxyError` 或 `RemoteDisconnected` 时，分别记录 `allocation_failure.kind="proxy_error"` 或 `"transport_lost"`。先查询任务原会话。在 `allocation_reconciling` 记录的期限内若查到原会话已空闲，同一次分配立即进入硬件预检。只有原租约等待期限已到、原命名会话与服务端列表均确认不存在且预算充足，才允许一次有界重试。CLI 错误链中出现的 HTTP 响应单独写入 `allocation_http_response`，最终失败仍写入 `allocation_failed`。同一条 CLI 错误链可能先有 HTTP 503，再出现连接中断。HTTP 响应和最终失败按会话名称关联，响应事件只统计 CLI 实际输出的错误链记录。
 
 分配问题需要对照时，可以在 `plan_video` 冻结 `runtime_shape="standard"` 来省略 `--high-mem`，或指定 `high_mem`。默认 `auto` 沿用模型卡自动选择。三种模式都校验模型卡要求的实际显存和系统内存，完成核验才上传素材与准备模型。
 
