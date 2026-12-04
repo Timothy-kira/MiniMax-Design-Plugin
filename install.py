@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 
 MARKETPLACE = "minimax-design-local"
@@ -32,6 +33,27 @@ def activate_codex(root, registered, *, quiet=False):
     subprocess.run(["codex", "plugin", "add", PLUGIN_ID, "--json"], check=True, stdout=stdout)
 
 
+def dependency_setup(root, args):
+    module_root = str(root / "plugins/minimax-design")
+
+    def setup(host, minimax_data_dir=None):
+        target = {"host": host, "minimax_data_dir": minimax_data_dir}
+        sys.path.insert(0, module_root)
+        try:
+            from relax_dependency import dependency_status, setup_relax_dependency
+
+            if args.dry_run:
+                return dependency_status(**target)
+            try:
+                return setup_relax_dependency(authorized=args.authorize_relax, **target)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                return {**dependency_status(**target), "setup_error": str(error)}
+        finally:
+            sys.path.remove(module_root)
+
+    return setup
+
+
 def main():
     parser = argparse.ArgumentParser(description="Install MiniMax Design locally.")
     parser.add_argument("--all-hosts", action="store_true",
@@ -41,6 +63,8 @@ def main():
     parser.add_argument("--parallel-launcher", type=Path, metavar="CMD",
                         help="Register an existing MiniMax Parallel launcher for this and future updates")
     parser.add_argument("--dry-run", action="store_true", help="Report changes without installing them")
+    parser.add_argument("--authorize-relax", action="store_true",
+                        help="Authorize a first-time Relax Agent download and installation for the selected hosts")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     command = codex_launcher()
@@ -48,7 +72,8 @@ def main():
     if args.all_hosts:
         from install_hosts import deploy
 
-        deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True))
+        deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True),
+               setup_dependency=dependency_setup(root, args))
         return
     if args.previous or args.parallel_launcher:
         parser.error("--previous and --parallel-launcher require --all-hosts")
@@ -60,11 +85,13 @@ def main():
     server = config["mcpServers"]["minimax-design-compute"]
     if args.dry_run:
         print(f"Codex would install {PLUGIN_ID} from {root} using {command}.")
+        print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))
         return
     if server["command"] != command:
         server["command"] = command
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     activate_codex(root, registered)
+    print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

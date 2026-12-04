@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import uuid
 
 import managed_cli
+import relax_dependency
 from job_log import RunLog, LogCursor
 from model_cards import (
     GPU_MEMORY, HERE, SHA256, build_lora, list_lora_registrations, load_cards, make_plan, read_json, sha256,
@@ -170,30 +171,9 @@ def configure_runtime(**changes):
 
 
 def load_relax_path():
-    override = os.environ.get("H3_COLAB_RELAX_MCP")
-    if override:
-        roots = [Path(override)]
-    else:
-        cache = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "plugins/cache"
-        def version(path):
-            match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", path.name)
-            return tuple(map(int, match.groups())) if match else (0, 0, 0)
-        roots = [p / "mcp" for p in sorted(cache.glob("*/relax-agent/*"), key=version, reverse=True)]
-        host = os.environ.get("RELAX_AGENT_HOST")
-        antigravity = Path.home() / ".gemini/config/plugins/relax-agent/mcp"
-        minimax = Path(os.environ.get("MINIMAX_DATA_DIR") or Path.home() / ".minimax") / "plugins/relax-agent/mcp"
-        if host == "minimax":
-            roots = [minimax, *roots, antigravity]
-        elif host == "antigravity":
-            roots = [antigravity, *roots, minimax]
-        else:
-            roots.extend((antigravity, minimax))
-    folder = next((p.resolve() for p in roots if (p / "colab_transport.py").is_file()
-                   and (p / "resource_pool.py").is_file()), None)
-    if folder is None:
-        raise RuntimeError("Install Relax Agent with the official Colab CLI transport")
-    if str(folder) not in sys.path:
-        sys.path.insert(0, str(folder))
+    folder = str(relax_dependency.legacy_module_path())
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
 
 
 def backend():

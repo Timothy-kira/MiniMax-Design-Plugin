@@ -54,10 +54,10 @@ class HostInstallTests(unittest.TestCase):
         (plugin / ".mcp.json").write_text(json.dumps(source), encoding="utf-8")
         (plugin / "mcp_config.json").write_text("{}", encoding="utf-8")
 
-    def deploy(self, activate):
+    def deploy(self, activate, **options):
         output = StringIO()
         with redirect_stdout(output):
-            installers.deploy(self.release, self.marketplace, "uvw", self.args, activate)
+            installers.deploy(self.release, self.marketplace, "uvw", self.args, activate, **options)
         return json.loads(output.getvalue())
 
     def test_unpacked_release_updates_existing_marketplace_and_keeps_host_config(self):
@@ -104,6 +104,24 @@ class HostInstallTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.deploy(activate)
         self.assertEqual([installers.read_package(target) for target in self.targets], prior)
+
+    def test_host_update_reports_dependency_checks_after_design_installation(self):
+        hosts = dict(zip(("codex", "antigravity", "minimax"), self.targets))
+        observed = []
+
+        def setup_dependency(host):
+            running = installers.version(installers.read_package(hosts[host]))
+            observed.append((host, running))
+            return {"state": "needs_install"}
+
+        self.args.dry_run = True
+        plan = self.deploy(lambda *_: self.fail("dry run registered Codex"), setup_dependency=setup_dependency)
+        self.assertEqual(observed, [(host, "0.1.45") for host in hosts])
+        self.assertEqual(set(plan["relax_dependency"]), {"Codex", "Antigravity", "MiniMax Code"})
+        observed.clear()
+        self.args.dry_run = False
+        self.deploy(lambda *_: None, setup_dependency=setup_dependency)
+        self.assertEqual(observed, [(host, "0.1.46") for host in hosts])
 
     def test_same_version_detects_missing_runtime_payload(self):
         corrupt = self.targets[1] / "managed_cli.py"

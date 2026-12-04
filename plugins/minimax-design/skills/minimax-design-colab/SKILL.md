@@ -3,6 +3,8 @@ name: minimax-design-colab
 description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 ComfyUI 视频工作流，管理自定义模型卡与 LoRA，自动下载成片并释放当前任务专属算力。
 ---
 
+首次配置 Colab 或使用新版 Design 时先调用 `setup_relax_dependency`，由脚本检查本机并按需升级。仅当结果要求首次安装授权时，用当前宿主的问卷工具给出「同意安装」和「暂不安装」。MiniMax Code 有 `AskUserQuestion` 时使用它。当前宿主缺少问卷时，在聊天中等待明确答复。收到同意后再调用 `setup_relax_dependency(authorized=true)`，看安装回执后继续 Colab 任务。
+
 先用 `doctor` 或 `list_cards` 查看账号、缓存设置和模型卡。用 `colab_accounts` 管理账号，用 `configure_runtime` 核对或修改本地设置。用 `plan_video` 查看模型精度顺序、候选显卡、时长及需要传输的素材。生成任务的素材清单须排除导演白模及其截帧。模型卡可以通过 `register_card` 导入。
 
 同时查询模型卡、LoRA 或近期交接记录时，用 `read_batch` 把独立读取合成一次宿主调用，按输入顺序取回结果。下一项依赖前一项返回值时，分开调用。
@@ -35,7 +37,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 配置为 WSL、指向 venv 的 `bin/colab` 且未设置显式网络路由时，插件检查子进程里的官方 CLI 版本。仅 `google-colab-cli 0.8.0` 与 `jupyter-kernel-client 0.9.0` 组合启用握手兼容。若 `doctor(live=true)` 显示 `kernel_websocket_policy=child_compat_if_jupyter_0.9.0`，表示此路径符合条件，Jupyter 依赖版本在每次启动时检查。握手等到打开、监听结束或总时限内的最多 60 秒。运行时 REST 请求沿用原有超时。WebSocket 发出 ping 后最多等待 20 秒的 pong。切换工作目录的前导断连时关闭本地 Jupyter 通道，保留原 VM 和内核供作业恢复。
 
-使用较旧的 Relax Agent 传输时，若缺少独立的受管进程入口，会沿用该宿主的原有 CLI 行为。`H3_COLAB_RELAX_MCP` 可以指向本机另一宿主已安装且已验证兼容的 Relax Agent `mcp` 目录，复用 Colab 传输和本地账号库。用当前宿主的 `doctor(live=true)` 核对实际账户和路线。
+`H3_COLAB_RELAX_MCP` 可以指向本机另一个兼容的 Relax Agent `mcp` 目录，复用 Colab 传输和本地账号库。用当前宿主的 `doctor(live=true)` 核对实际账户和路线。
 
 远端在生成完成后限时回收 ComfyUI 进程组和守护进程。超时的回收诊断留在日志里。核对所有分段的下载校验、作业终态和 Colab 释放回执，再确认是否完成。已冻结计划绑定原远端 runner 哈希，升级后按完整性校验决定能否续跑。重试开始后，上一笔分配请求的失败留在事件历史。当前状态显示本次尝试。会话等待问卷或权限确认时，后台事件可能被宿主拒收。看监视器的投递回执，并以作业及产物校验回执确认完成。
 
@@ -79,6 +81,6 @@ MiniMax Design 使用本插件附带的本地 MCP。调用 `ensure_design` 启�
 
 核对返回的 `delivery_host`、`watch_id` 和冻结配置哈希，通过同一宿主的 Relax Agent `kaggle_stage_watch` 执行 `start`、`status` 或 `stop`。Codex 使用 App 当前对话，Antigravity 使用该会话授权的 Sidecar，MiniMax Code 使用绑定的原生会话。按 Relax Agent 的 `log-monitor` 用独立 canary 核对该会话的实际投递回执。失败或结果不明时保留事件和回执供排查。
 
-投递是否真的落到会话以事件回执为准：只有 `status: accepted` 且 `delivery_verified: true` 才算送达；`session_busy` 表示目标会话正在跑回合，适配器按 5/15/30 秒重试后放弃且不会重发；`no_matching_native_receipt` 表示启动器层就失败。Windows 上先查 `mcode` 启动器：适配器用 `powershell … -ExecutionPolicy Bypass -File mcode.ps1` 启动（`LocalMachine` 为 `Restricted` 时不加进程级 `Bypass` 会被直接拦下），并把 stdin 源写成 `--input=-`（PowerShell 启动器无法转发裸 `-` 参数）；没有 `.ps1` 时回退到 `mcode.cmd`。这些需要 Relax Agent 1.39.10 及以上。会话空闲时先用 `minimax_watch_event.dispatch_event` 对一个一次性会话自检，拿到 `accepted` 再开始正式通知。
+投递结果以事件回执为准。`status: accepted` 且 `delivery_verified: true` 表示已送达。MCode 明确因交互待处理而拒收时， 短间隔重试用完后每 5 分钟重试同一事件，直到原监控截止。`no_matching_native_receipt` 表示缺少可确认的原生回执。Windows 上先查 `mcode` 启动器：适配器用 `powershell … -ExecutionPolicy Bypass -File mcode.ps1` 启动（`LocalMachine` 为 `Restricted` 时不加进程级 `Bypass` 会被直接拦下），并把 stdin 源写成 `--input=-`（PowerShell 启动器无法转发裸 `-` 参数）；没有 `.ps1` 时回退到 `mcode.cmd`。会话空闲时先用 `minimax_watch_event.dispatch_event` 对一个一次性会话自检，拿到 `accepted` 再开始正式通知。
 
 在启用了 PTC 的 MiniMax Code 会话里，从当前 `run_code` 工具清单选择已注册的插件工具名。可以把 `list_cards` 和 `list_loras` 放在同一段程序并行查询，检查各子调用的 `isError`，再从成功结果中返回需要的字段。支持 MCP 结构化结果的宿主将模型卡列表放在 `r.data.items`，文本结果保留原 JSON 数组，供 `JSON.parse(r.output)` 读取。启动、恢复、取消和交付按实际任务顺序执行。

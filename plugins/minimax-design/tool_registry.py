@@ -6,6 +6,7 @@ import controller
 import local_assets
 import media_tools
 import design_bridge
+import relax_dependency
 from runtime_remote import SEGMENT_ID
 from read_tools import BATCHABLE, LOCAL_READS
 
@@ -34,6 +35,11 @@ def expose(name, handler, description, properties=None, required=()):
         TOOLS[name][1]["annotations"] = {"readOnlyHint": True}
 
 
+expose("relax_dependency_status", relax_dependency.dependency_status,
+       "Read the paired Relax Agent version, local installation and next action for this host. No network or installation.")
+expose("setup_relax_dependency", relax_dependency.setup_relax_dependency,
+       "Ensure the paired Relax Agent version for Colab. Existing older versions update automatically. When a fresh installation needs authorization, ask the user with the host questionnaire and pass authorized=true only after a positive response.",
+       {"authorized": BOOL})
 expose("doctor", controller.doctor, "Check the local Colab transport, login and runtime configuration without starting cloud compute. Live checks use the selected cli_transport.",
        {"name": STR, "live": BOOL, "cli_transport": CLI_TRANSPORT})
 expose("check_colab_cli_update", controller.check_cli_update, "Check the upstream official Colab CLI release and validate the best available version without allocating compute.",

@@ -22,7 +22,7 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PIN = re.compile(rb"(MINIMAX_DESIGN_PARALLEL_READS_DIGEST=)(sha256-tree-v1:[0-9a-f]{64})")
 MISSING = object()
 MANIFESTS = ("plugin.json", ".codex-plugin/plugin.json", ".minimax-plugin/plugin.json")
-CORE_FILES = ("controller.py", "managed_cli.py", "server.py")
+CORE_FILES = ("controller.py", "managed_cli.py", "relax_dependency.py", "server.py")
 
 
 def version(files):
@@ -260,7 +260,7 @@ def codex_cache_matches(registered, payload, requested_version):
                for entry in json.loads(output)["installed"])
 
 
-def deploy(root, registered, launcher, args, activate_codex):
+def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency=None):
     started = perf_counter()
     storage = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "MiniMaxDesign/installer"
     source = root / PLUGIN
@@ -316,7 +316,18 @@ def deploy(root, registered, launcher, args, activate_codex):
     codex_needed = not codex_cache_matches(registered, codex_expected, requested)
     receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
                "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
+
+    def record_dependencies():
+        if setup_dependency is None:
+            return
+        statuses = {"Codex": setup_dependency("codex"), "Antigravity": setup_dependency("antigravity"),
+                    "MiniMax Code": setup_dependency("minimax")}
+        if parallel is not None:
+            statuses["MiniMax Parallel"] = setup_dependency("minimax", parallel[1].parents[1])
+        receipt["relax_dependency"] = statuses
+
     if args.dry_run:
+        record_dependencies()
         print(json.dumps(receipt, indent=2))
         return
     written = []
@@ -348,5 +359,6 @@ def deploy(root, registered, launcher, args, activate_codex):
         for change in reversed(written):
             replace(change.path, change.before)
         raise
+    record_dependencies()
     receipt["elapsed_seconds"] = round(perf_counter() - started, 3)
     print(json.dumps(receipt, indent=2))

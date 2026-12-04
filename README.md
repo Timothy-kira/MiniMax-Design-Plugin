@@ -17,13 +17,21 @@
 
 ## 安装
 
-需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+、uv，以及带 Colab 账户传输模块的 Relax Agent。原有账户信息保存在 Relax Agent 的用户目录，插件包不含 ADC、项目素材或模型权重。
+需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+ 和 uv。剧本、分镜、画布和本地剪辑可以直接使用。Relax Agent 是 Colab 生成与会话通知的配套插件。
 
 - **Antigravity**：将 `plugins/minimax-design` 安装或同步到 `~/.gemini/config/plugins/minimax-design`（使用 `plugin.json` 与 `mcp_config.json`）。Windows 下可将 `mcp_config.json` 中本地服务的 `command` 设为无控制台 `uvw.exe`；后台监听与工作进程支持自动通过 WMI 脱离受限作业对象。插件可复用 Antigravity 安装的 Relax Agent。[Antigravity 本地插件](https://antigravity.google/docs/ide/plugins/)
 - **Codex**：在仓库根目录执行 `python install.py`（macOS / Linux 用 `python3 install.py`）。安装器在 Windows 选择无控制台 `uvw.exe`，其他平台选择 `uv`。
 - **MiniMax Code**：将 `plugins/minimax-design` 安装或同步到 `~/.minimax/plugins/minimax-design`（使用 `.minimax-plugin/plugin.json`、`servers.mcp.json` 与内置 `skills/`）。
 
 一台机器上使用多个宿主时，在解压后的发布包根目录执行 `python install.py --all-hosts`。三种标准宿主共用一份版本化发布包，更新器只写各安装目录发生变化的文件，保留本机的启动配置，并复用现有 Codex 市场来源。重跑同一版时可直接跳过安装；用 `--dry-run` 查看计划。首次更新现有独立并行宿主时，用 `--parallel-launcher` 指向该宿主自己的 `.cmd` 启动器，后续更新会沿用已登记的路径并重新核对包指纹。升级已有旧版时，如果本机还没有对应的发布基线，可以用 `--previous` 指定解压后的上一版包根目录。
+
+### Colab 配套插件
+
+`install.py` 在安装或升级 MiniMax Design 时检查本机 Relax Agent。直接通过宿主安装的用户，首次使用 Colab 时也会运行相同的检查。结果包含本机版本和本版 Design 要求的最低版本。
+
+- 本机版本符合要求时直接复用。既有版本低于要求时自动升级到本版 Design 指定的配套版本。`python install.py --all-hosts` 会检查各宿主，`--dry-run` 只报告计划。
+- 本机缺少 Relax Agent 时，助手使用当前宿主的问卷请求安装授权，收到同意后由脚本下载并安装。也可在命令行明确加 `--authorize-relax` 授权首次安装。暂不安装时仍可使用 Design 的本地功能。
+- 配套版本来自独立的 Relax Agent GitHub 发布。安装或升级保留已有 Colab 账号与作业记录。在 Colab 生成前，仍需用自己的账号完成 Google 登录。[Relax Agent 配套发布](https://github.com/Timothy-kira/relax-agent/releases)
 
 ## 配套 Skill 与适用场景
 
