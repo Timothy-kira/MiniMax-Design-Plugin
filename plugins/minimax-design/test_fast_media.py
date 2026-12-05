@@ -119,6 +119,47 @@ class FastMediaTests(unittest.TestCase):
         self.assertNotEqual(ret.returncode, 0)
         return ret.stderr
 
+    def test_audio_window_matches_decoded_aac_on_fractional_picture_boundary(self):
+        music = self.base / "music.m4a"
+        output = self.base / "window.wav"
+        self.ff(
+            "-f", "lavfi", "-i", "sine=frequency=413:sample_rate=44100:duration=53",
+            "-c:a", "aac", music,
+        )
+        start = 20 * 44100
+        count = 1398338  # 761 frames at 24 fps on a 44.1 kHz mix grid.
+        report = self.cli(
+            "audio-window", music, output, "--start", 20, "--duration", "761/24",
+            "--sample-rate", 44100, "--channels", 1,
+        )
+        self.assertEqual(report["start_sample"], start)
+        self.assertEqual(report["sample_frames"], count)
+        result = self.ff("-i", output, "-c:a", "pcm_f32le", "-f", "f32le", "-")
+        full = self.ff("-i", music, "-c:a", "pcm_f32le", "-f", "f32le", "-")
+        self.assertEqual(len(result), count * 4)
+        self.assertEqual(result, full[start * 4:(start + count) * 4])
+
+    def test_audio_window_reports_real_source_shortfall_and_keeps_previous_file(self):
+        source = self.base / "cue.wav"
+        output = self.base / "window.wav"
+        self.ff(
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=0.5",
+            "-c:a", "pcm_f32le", source,
+        )
+        report = self.cli(
+            "audio-window", source, output, "--start", "0.25", "--samples", 11025,
+            "--sample-rate", 44100,
+        )
+        self.assertEqual(report["sample_frames"], 11025)
+        self.assertEqual(report["channels"], 2)
+        previous = output.read_bytes()
+        error = self.cli(
+            "audio-window", source, output, "--start", "0.25", "--samples", 11026,
+            "--sample-rate", 44100, ok=False,
+        )
+        self.assertIn("requested 11026 sample frames, got 11025", error)
+        self.assertEqual(output.read_bytes(), previous)
+
     def test_benchmark_runs_once_and_reuses_device_and_tool_profile(self):
         with (
             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),

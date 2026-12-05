@@ -1,4 +1,4 @@
-"""Local FFmpeg shortcuts for inspection, exact-frame previews, picture segments and remuxing."""
+"""Local FFmpeg helpers for media inspection, frame and audio windows, and export."""
 
 import argparse
 from array import array
@@ -510,10 +510,10 @@ def overlays(sheet, rate):
     return inputs, steps, previous, assets
 
 
-def output_path(path, sources):
+def output_path(path, sources, suffix=".mp4"):
     target = path.resolve()
-    if target.suffix.lower() != ".mp4":
-        raise ValueError("Choose a .mp4 output")
+    if target.suffix.lower() != suffix:
+        raise ValueError(f"Choose a {suffix} output")
     if any(
         target == src.resolve() or (target.exists() and target.samefile(src))
         for src in sources
@@ -732,6 +732,54 @@ def proxy(args):
     }
 
 
+def audio_window(args):
+    source = args.source.resolve(strict=True)
+    if args.start < 0 or args.sample_rate <= 0 or args.channels <= 0:
+        raise ValueError("Use a nonnegative start and positive sample rate and channel count")
+    if args.stream is not None and args.stream < 0:
+        raise ValueError("Use a nonnegative source stream index")
+    # Quantize once to the mix sample grid, with half-sample ties rounding up.
+    half_sample = Fraction(1, 2)
+    start = math.floor(args.start * args.sample_rate + half_sample)
+    count = args.samples
+    if count is None:
+        count = math.floor(args.duration * args.sample_rate + half_sample)
+    if count <= 0:
+        raise ValueError("The requested window must contain at least one sample frame")
+    target = output_path(args.output, [source], ".wav")
+    stream = "0:a:0" if args.stream is None else f"0:{args.stream}"
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+        raw = Path(stage) / "window.f32"
+        ready = Path(stage) / "window.wav"
+        trim = f"atrim=start_sample={start}:end_sample={start + count}"
+        transcode(
+            [
+                "-i", str(source), "-map", stream, "-vn", "-sn", "-dn",
+                "-af", f"aresample={args.sample_rate},{trim}",
+                "-ac", str(args.channels), "-c:a", "pcm_f32le", "-f", "f32le", str(raw),
+            ]
+        )
+        frames, partial_bytes = divmod(raw.stat().st_size, args.channels * 4)
+        if partial_bytes or frames != count:
+            raise ValueError(
+                f"Audio window at sample {start} requested {count} sample frames, got {frames}"
+            )
+        transcode(
+            [
+                "-f", "f32le", "-ar", str(args.sample_rate), "-ac", str(args.channels),
+                "-i", str(raw), "-c:a", "copy", str(ready),
+            ]
+        )
+        ready.replace(target)
+    return {
+        "output": str(target),
+        "start_sample": start,
+        "sample_frames": count,
+        "sample_rate": args.sample_rate,
+        "channels": args.channels,
+    }
+
+
 def remux(args):
     sources = [args.source.resolve(strict=True), args.audio.resolve(strict=True)]
     target = output_path(args.output, sources)
@@ -843,6 +891,16 @@ def main():
             default="strict",
             help="strict rehashes content; trusted-local allows filesystem change metadata on local disks",
         )
+    audio = subs.add_parser("audio-window", help="decode an exact mix window into float PCM WAV")
+    audio.add_argument("source", type=Path)
+    audio.add_argument("output", type=Path)
+    audio.add_argument("--start", type=Fraction, default=Fraction(0), help="seconds from the first decoded sample")
+    length = audio.add_mutually_exclusive_group(required=True)
+    length.add_argument("--duration", type=Fraction, help="decimal or rational seconds, e.g. 761/24")
+    length.add_argument("--samples", type=int, help="number of sample frames at the output sample rate")
+    audio.add_argument("--sample-rate", type=int, required=True)
+    audio.add_argument("--channels", type=int, default=2)
+    audio.add_argument("--stream", type=int, help="absolute source stream index; defaults to the first audio stream")
     mux = subs.add_parser("remux-audio")
     mux.add_argument("source", type=Path)
     mux.add_argument("audio", type=Path)
@@ -857,6 +915,7 @@ def main():
                 "overview": overview,
                 "proxy": proxy,
                 "segment": segment,
+                "audio-window": audio_window,
                 "remux-audio": remux,
             }[args.action](args)
         print(json.dumps(report, ensure_ascii=False, indent=2))
