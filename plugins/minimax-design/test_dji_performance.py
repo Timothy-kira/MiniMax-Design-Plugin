@@ -261,12 +261,16 @@ def test_episode_cleanup_only_removes_its_generated_index(tmp_path):
     cache.mkdir()
     index = cache / ("f-" + "a" * 24 + ".pts.z")
     index.write_bytes(b"generated index")
+    graded = cache / ("g-" + "b" * 24 + ".pngc")
+    graded.write_bytes(b"generated preview")
     unknown = cache / "notes.txt"
     unknown.write_bytes(b"user notes")
     preview = run(project, final.name, False)
-    assert [row["path"] for row in preview["files"]] == [f"{PROJECT_INDEX}/{index.name}"]
+    assert {row["path"] for row in preview["files"]} == {
+        f"{PROJECT_INDEX}/{index.name}", f"{PROJECT_INDEX}/{graded.name}",
+    }
     run(project, final.name, True, preview["preview_id"])
-    assert not index.exists()
+    assert not index.exists() and not graded.exists()
     assert final.read_bytes() == b"confirmed"
     assert unknown.read_bytes() == b"user notes"
 

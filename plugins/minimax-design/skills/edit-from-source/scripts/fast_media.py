@@ -7,8 +7,10 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,7 +23,8 @@ from media_acceleration import (
     mark_route_failed,
     subtitle_filter,
 )
-from media_index import digest, packet_index, read_index, write_index
+from media_index import (GRADED_FRAME_PATTERN, atomic_write, digest, packet_index, read_index,
+                         source_stamp, write_index)
 
 ENCODERS = {
     "libx264": ["-preset", "veryfast", "-crf", "15"],
@@ -322,7 +325,7 @@ def write_frames(source, pattern, select, width, count, before=(), *, image_filt
         [
             *before,
             "-i",
-            str(source),
+            str(source.resolve()) if filter_cwd is not None else str(source),
             "-map",
             "0:v:0",
             "-vf",
@@ -334,14 +337,17 @@ def write_frames(source, pattern, select, width, count, before=(), *, image_filt
             str(count),
             "-threads",
             str(min(count, cpu_threads())),
-            str(pattern),
+            str(pattern.absolute()) if filter_cwd is not None else str(pattern),
         ],
         cwd=filter_cwd,
     )
 
 
-def seek_frames(source, stage, wanted, width, cache, fingerprint, *, index_data=None, frame_options=None):
-    route, unit, pts = index_data if index_data is not None else decoded_index(source, cache, stage, fingerprint)
+def seek_frames(source, stage, wanted, width, cache, fingerprint, *, index_data=None,
+                source_sha256=None, source_identity=None, frame_options=None):
+    route, unit, pts = index_data if index_data is not None else decoded_index(
+        source, cache, stage, fingerprint, source_sha256=source_sha256, source_identity=source_identity
+    )
     if wanted[-1] >= len(pts):
         return route, []
     groups = []
@@ -374,60 +380,175 @@ def seek_frames(source, stage, wanted, width, cache, fingerprint, *, index_data=
     return route, files
 
 
-def frames(args):
+_GRADED_FRAME_MAX = 8 * 1024**2
+_GRADED_CACHE_BYTES = 96 * 1024**2
+_GRADED_CACHE_COUNT = 256
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _graded_cache_directory(path):
+    candidate = Path(os.path.abspath(path))
+    if candidate.resolve() != candidate:
+        return None
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return candidate
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return None
+    return candidate
+
+
+def graded_frame_key(source_sha256, lut_sha256, width):
+    binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
+    build = binary.stat()
+    return json.dumps([1, source_sha256, lut_sha256, width, str(binary), build.st_size, build.st_mtime_ns])
+
+
+def _read_graded_frame(path, destination):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return False
+        with path.open("rb") as stream:
+            checksum = stream.read(4)
+            pixels = stream.read(_GRADED_FRAME_MAX + 1)
+        if (len(pixels) > _GRADED_FRAME_MAX or not pixels.startswith(_PNG_SIGNATURE)
+                or checksum != zlib.crc32(pixels).to_bytes(4, "big")):
+            return False
+        destination.write_bytes(pixels)
+        return True
+    except OSError:
+        return False
+
+
+def _store_graded_frames(cache, entries):
+    """Keep exact, rebuildable previews with a bounded footprint per project."""
+    try:
+        if _graded_cache_directory(cache) != cache:
+            return
+        cache.mkdir(parents=True, exist_ok=True)
+        if _graded_cache_directory(cache) != cache:
+            return
+        added = 0
+        for frame, path in entries:
+            length = frame.stat().st_size
+            if length > _GRADED_FRAME_MAX or added + length > _GRADED_CACHE_BYTES:
+                continue
+            pixels = frame.read_bytes()
+            atomic_write(path, zlib.crc32(pixels).to_bytes(4, "big") + pixels)
+            added += length
+        records = []
+        for path in cache.glob("g-*.pngc"):
+            if not re.fullmatch(GRADED_FRAME_PATTERN, path.name) or not path.is_file() or path.is_symlink():
+                continue
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue  # Another preview may have reclaimed the entry.
+            records.append((info.st_mtime_ns, info.st_size, path))
+        size = 0
+        for count, (_, length, path) in enumerate(sorted(records, reverse=True), 1):
+            size += length
+            if count > _GRADED_CACHE_COUNT or size > _GRADED_CACHE_BYTES:
+                if _graded_cache_directory(cache) != cache:
+                    break
+                path.unlink(missing_ok=True)
+    except (OSError, RuntimeError):
+        pass  # Frame images can still be published when the project cache is unavailable.
+
+
+def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
+           source_sha256=None, lut_sha256=None):
     wanted = sorted(set(args.frame))
     if wanted[0] < 0 or args.width < 1:
         raise ValueError("Frame indices must be nonnegative and width positive")
     parent = args.directory
+    cache = getattr(args, "index", None)
     parent.mkdir(parents=True, exist_ok=True)
     targets = [parent / f"frame-{n:08}.png" for n in wanted]
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
-    route = "sequential"
-    frame_options = {
-        "image_filter": getattr(args, "image_filter", None),
-        "filter_cwd": getattr(args, "filter_cwd", None),
-    }
+    frame_options = {"image_filter": image_filter, "filter_cwd": filter_cwd}
+    keys = {}
+    graded_cache = None
+    if cache is not None and source_sha256 and lut_sha256:
+        try:
+            graded_cache = _graded_cache_directory(cache)
+            if graded_cache is not None:
+                key = graded_frame_key(source_sha256, lut_sha256, args.width)
+                keys = {
+                    n: graded_cache / ("g-" + hashlib.sha256(f"{key}/{n}".encode()).hexdigest()[:24] + ".pngc")
+                    for n in wanted
+                }
+        except (OSError, RuntimeError):
+            pass  # Frame extraction does not require a writable preview cache.
     with tempfile.TemporaryDirectory(prefix=".f-", dir=getattr(args, "work_dir", parent)) as work:
         stage = Path(work)
+        resolved = {}
+        for n, path in keys.items():
+            reused = stage / f"cached-{n:08}.png"
+            if _read_graded_frame(path, reused):
+                resolved[n] = reused
+        missing = [n for n in wanted if n not in resolved]
+        route = "sequential" if missing else "graded-cache"
         files = None
-        if getattr(args, "index", None):
+        if missing and cache is not None:
             try:
                 route, files = seek_frames(
-                    args.source.resolve(strict=True),
-                    stage,
-                    wanted,
-                    args.width,
-                    args.index,
+                    args.source.resolve(strict=True), stage, missing, args.width, cache,
                     getattr(args, "fingerprint", "strict"),
                     index_data=getattr(args, "index_data", None),
+                    source_sha256=source_sha256, source_identity=source_identity,
                     frame_options=frame_options,
                 )
             except (RuntimeError, ValueError):
                 # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
                 pass
-        if files is None:
-            expr = "+".join(f"eq(n,{n})" for n in wanted)
-            write_frames(
-                args.source,
-                stage / "%08d.png",
-                f"select='{expr}'",
-                args.width,
-                len(wanted),
-                **frame_options,
-            )
+        if missing and files is None:
+            expr = "+".join(f"eq(n,{n})" for n in missing)
+            write_frames(args.source, stage / "%08d.png", f"select='{expr}'",
+                         args.width, len(missing), **frame_options)
             files = sorted(stage.glob("[0-9]*.png"))
-        if len(files) != len(wanted):
-            raise ValueError(
-                "At least one requested frame is past the end of the video"
-            )
-        for source, target in zip(files, targets):
-            source.replace(target)
+        files = files or []
+        if len(files) != len(missing):
+            raise ValueError("At least one requested frame is past the end of the video")
+        generated = dict(zip(missing, files))
+        if source_identity is not None and source_stamp(args.source) != source_identity:
+            raise ValueError("Original changed while extracting frames")
+        if keys and generated:
+            _store_graded_frames(graded_cache, ((frame, keys[n]) for n, frame in generated.items()))
+        resolved.update(generated)
+        for n, target in zip(wanted, targets):
+            resolved[n].replace(target)
     return {
         "frame_indices": wanted,
         "files": [str(path) for path in targets],
         "route": route,
+        "cached_frames": len(wanted) - len(missing),
     }
+
+
+def extract_frames(args):
+    """Resolve the capture profile for the standalone original-frame command."""
+    from capture_color_lut import LUT_FILTER, prepare_lut
+    from media_index import cached_capture, source_cache
+
+    source = args.source.resolve(strict=True)
+    original = source_stamp(source)
+    capture = cached_capture(source, source_cache(source))
+    with tempfile.TemporaryDirectory(prefix="minimax-lut-") as temporary:
+        stage = Path(temporary)
+        _, lut, action = prepare_lut(
+            source, stage, args.dlog_lut, not args.no_auto_dlog, capture=capture
+        )
+        source_sha = digest(source, args.index, args.fingerprint) if lut and args.index is not None else None
+        result = frames(
+            args, image_filter=LUT_FILTER if lut else None, filter_cwd=stage if lut else None,
+            source_identity=original, source_sha256=source_sha,
+            lut_sha256=lut["sha256"] if lut else None,
+        )
+    return {**result, "capture_color": capture, "color_action": action, "dlog_lut": lut}
 
 
 def overview(args):
@@ -926,6 +1047,10 @@ def main():
     inspect.add_argument("directory", type=Path)
     inspect.add_argument("frame", nargs="+", type=int)
     inspect.add_argument("--width", type=int, default=640)
+    inspect.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
+    inspect.add_argument(
+        "--no-auto-dlog", action="store_true", help="turn off automatic source D-Log conversion",
+    )
     inspect.add_argument(
         "--index",
         type=Path,
@@ -1004,14 +1129,14 @@ def main():
             report = metadata(args.source)
         else:
             report = {
-                "frames": frames,
+                "frames": extract_frames,
                 "overview": overview,
                 "proxy": proxy,
                 "segment": segment,
                 "audio-window": audio_window,
                 "remux-audio": remux,
             }[args.action](args)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, indent=2))
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.exit(1, f"{error}\n")
 

@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -143,6 +144,43 @@ def test_dlog_lut_changes_preview_and_binds_ten_bit_rec709_export(tmp_path):
     assert np.abs(original_rgb.astype(float) - changed_rgb).mean() > 30
     assert changed_rgb[:, :, 2].mean() > 245 and changed_rgb[:, :, :2].mean() < 8
 
+    standalone = subprocess.run(
+        [sys.executable, "-B", str(media_tools.SCRIPTS / "fast_media.py"),
+         "frames", str(original.relative_to(tmp_path)), "stills", str(first["frame"]),
+         "--dlog-lut", str(lut), "--index", "standalone-index"],
+        cwd=tmp_path, capture_output=True, check=True,
+    )
+    still = json.loads(standalone.stdout)
+    assert still["color_action"] == "explicit" and still["dlog_lut"] == expected
+    assert still["cached_frames"] == 0
+    with image.open(tmp_path / still["files"][0]) as picture:
+        assert np.array_equal(np.asarray(picture.convert("RGB")), changed_rgb)
+
+    # The overlapping standalone request renders only the new ordinal.
+    both = subprocess.run(
+        [sys.executable, "-B", str(media_tools.SCRIPTS / "fast_media.py"), "frames",
+         str(original), "next-stills", str(first["frame"]), str(first["frame"] + 1),
+         "--dlog-lut", str(lut), "--index", "standalone-index"],
+        cwd=tmp_path, capture_output=True, check=True,
+    )
+    overlap = json.loads(both.stdout)
+    assert overlap["cached_frames"] == 1
+    assert (tmp_path / overlap["files"][0]).read_bytes() == (tmp_path / still["files"][0]).read_bytes()
+
+    repeated = media_tools.preview_rough_cut(**windows, dlog_lut=str(lut))
+    unique = {item["frame"] for window in repeated["windows"].values() for item in window}
+    assert repeated["cached_frames"] == len(unique)
+    short_cache = tmp_path / "edits" / ".mm-index"
+    corrupt = next(short_cache.glob("g-*.pngc"))
+    corrupt.write_bytes(b"not a PNG cache record")
+    recovered = media_tools.preview_rough_cut(**windows, dlog_lut=str(lut))
+    assert recovered["cached_frames"] == len(unique) - 1
+
+    altered = tmp_path / "different.cube"
+    altered.write_bytes(b"LUT_3D_SIZE 2\n" + b"1 0 0\n" * 8)
+    new_look = media_tools.preview_rough_cut(**windows, dlog_lut=str(altered))
+    assert new_look["cached_frames"] == 0
+
     select = {"receipt": graded["receipt"], "start_frame": first["frame"],
               "end_frame": last["frame"], "user_request": "Keep the reviewed blue frames"}
     lut.write_bytes(payload.replace(b"proof", b"alter"))
@@ -162,3 +200,47 @@ def test_dlog_lut_changes_preview_and_binds_ten_bit_rec709_export(tmp_path):
         pixels = next(container.decode(video=0)).to_ndarray(format="rgb24")
     assert pixels[:, :, 2].mean() > 245 and pixels[:, :, :2].mean() < 8
     assert not try_image.exists() and lut.read_bytes() == payload
+
+
+def test_standalone_frames_auto_resolve_verified_pocket4_lut(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import capture_color_lut
+    from fast_media import extract_frames
+    import media_index
+
+    pytest.importorskip("av")
+    original = _write_vfr_clip(tmp_path, pixel_format="yuv420p10le")
+    lut = tmp_path / capture_color_lut._POCKET4_NAME
+    rows = [f"{blue} {green} {1 - red}" for blue in range(2) for green in range(2) for red in range(2)]
+    payload = ("LUT_3D_SIZE 2\n" + "\n".join(rows) + "\n").encode("ascii")
+    lut.write_bytes(payload)
+    monkeypatch.setenv("MINIMAX_DESIGN_LUT_DIR", str(tmp_path))
+    monkeypatch.setenv("MINIMAX_SOURCE_CACHE", str(tmp_path / "source-cache"))
+    monkeypatch.setattr(capture_color_lut, "_POCKET4_SHA256", sha256(payload).hexdigest())
+    monkeypatch.setattr(media_index, "cached_capture", lambda *args: {
+        "source": str(original), "profile": "d-log",
+        "model": "Osmo Pocket 4", "firmware": "01.03.10.05",
+    })
+    args = SimpleNamespace(source=original, directory=tmp_path / "stills", frame=[5],
+                           width=80, index=tmp_path / "index", dlog_lut=None, no_auto_dlog=False,
+                           fingerprint="strict")
+    graded = extract_frames(args)
+    assert graded["color_action"] == "automatic"
+    assert graded["dlog_lut"] == {"path": str(lut), "sha256": sha256(payload).hexdigest()}
+    args.directory = tmp_path / "overlap"
+    args.frame = [5, 12]
+    overlap = extract_frames(args)
+    assert overlap["cached_frames"] == 1
+    args.index = None
+    args.directory = tmp_path / "reference"
+    args.frame = [12]
+    cold = extract_frames(args)
+    assert Path(overlap["files"][1]).read_bytes() == Path(cold["files"][0]).read_bytes()
+    assert Path(overlap["files"][0]).read_bytes() != Path(cold["files"][0]).read_bytes()
+    args.directory = tmp_path / "raw"
+    args.frame = [5]
+    args.no_auto_dlog = True
+    raw = extract_frames(args)
+    assert raw["color_action"] == "disabled" and raw["dlog_lut"] is None
+    assert Path(graded["files"][0]).read_bytes() != Path(raw["files"][0]).read_bytes()

@@ -27,16 +27,17 @@ description: 从已挂载的相机、存储卡或本地文件夹批量导入去�
 ## 逐帧选点与粗剪工作流
 
 - 用户给出大致入点和出点时，调用 `preview_rough_cut`，传已导入的原片和独立剪辑目录的绝对路径。按设备和日期管理素材时，例如用 `Pocket 4/原片/2026-12-06` 保存原片，剪辑目录用 `Pocket 4/剪辑/2026-12-06`。工具按原片的实际呈现时间在入点和出点前后各 0.2 秒逐帧导图，也可用 `radius` 调整秒数。
-- 粗剪默认使用 `trusted-local`，在受支持的本地文件系统上复用同一原片的 SHA-256 与帧表。网络或无法确认文件身份的磁盘使用完整哈希。确认导出沿用预览的指纹策略，也可在预览或确认时传 `fingerprint="strict"` 强制完整重读。每轮联络表和帧图独立保存。
+- 粗剪默认使用 `trusted-local`，在受支持的本地文件系统上复用同一原片的 SHA-256 与帧表。网络或无法确认文件身份的磁盘使用完整哈希。确认导出沿用预览的指纹策略，也可在预览或确认时传 `fingerprint="strict"` 强制完整重读。每轮联络表和帧图独立保存。使用同一原片、LUT 和宽度重看或移动剪点时，复用 `.mm-index` 中已还原的预览帧，只有新帧需要重新解码和套 LUT。每集缓存有容量上限，可在本集清理预览回收。
 - 分开给用户看入点和出点的编号总览图及单帧链接。让用户选第一帧和**最后一帧要保留的画面**。收到用户选择才调用 `confirm_rough_cut`，带对应预览回执路径、两个帧号和用户原话。它会校验原片哈希，另存含原声的粗剪 MP4 和 `edit-project.json`。工程登记原片路径、原片哈希、视频轨和音轨以及确切帧号；内部出点是最后一帧保留画面的下一帧时间。粗剪修改仍从原片取材。
 - 粗剪和工程都写入成功后，自动清理这一轮预览的单帧图和总览图。保留原片、最终粗剪、剪辑工程和选帧清单。还在选帧或导出失败时，保留预览供重试。
 - 宿主未加载工具时，在技能目录运行 `python -X utf8 -B scripts/rough_cut.py preview "<原片>" "<剪辑目录>" 1.5 4.0`，得到用户选帧后再运行 `python -X utf8 -B scripts/rough_cut.py confirm "<frame-review.json>" 36 96 --user-request "从第 36 帧开始，保留到第 96 帧"`。
 
 ## 本地剪辑与导出速度
 
+- 粗剪预览和独立抽帧都先核对录制色彩，再生成预览图。针对确认的 D-Log，工具定位需要的原片帧，在原分辨率上应用核验过的 Rec.709 LUT，然后缩图、写出 PNG。确认导出复用预览绑定的 LUT，并从原片裁剪。
 - 用 `probe_edit_color` 核对录制色彩。自动识别限于已验证的 Osmo Pocket 4 拍摄固件 `01.03.10.05`，要求大疆私有模式标记与伽马记录一致；普通色彩及 `unknown` 保留原色。不能用文件名后缀、10-bit 或通用 BT.709 标签推断 D-Log。
 - `preview_rough_cut` 识别到该固件的 D-Log 时，自动使用官方标准 V1.0 LUT。将官网下载的 `DJI OSMO Pocket 4 D-Log to Rec.709 V1.0.cube` 放在 `~/.minimax-design/luts`，或用 `MINIMAX_DESIGN_LUT_DIR` 指定 LUT 目录。插件校验该官方 LUT 的指纹，文件缺失或内容不同会在预览结果中提示，保持原色。需要输出原录制色彩时传 `auto_dlog=false`（CLI 用 `--no-auto-dlog`）。
-- 其他已明确核实为 D-Log 的原片，可通过 `dlog_lut`（CLI 用 `--dlog-lut`）指定匹配相机、录制模式及拍摄时固件的本地 Rec.709 `.cube`。预览和确认导出沿用同一 LUT，工程记录色彩识别依据和 LUT 指纹。Pocket 4 所拍素材固件 `v01.04.12.08` 及以后使用[标准 V2.0 LUT](https://www.dji.com/cn/downloads/softwares/osmo-pocket-4-dlog-to-rec709-lut-2)，早期固件用 V1.0。
+- 其他已明确核实为 D-Log 的原片，可在粗剪传 `dlog_lut`，或在独立抽帧 `fast_media.py frames` 加 `--dlog-lut`，指定匹配相机、录制模式及拍摄时固件的本地 Rec.709 `.cube`。预览和确认导出沿用同一 LUT，工程记录色彩识别依据和 LUT 指纹。Pocket 4 所拍素材固件 `v01.04.12.08` 及以后使用[标准 V2.0 LUT](https://www.dji.com/cn/downloads/softwares/osmo-pocket-4-dlog-to-rec709-lut-2)，早期固件用 V1.0。
 - 多原片混剪时，用 `render_edit_segment`（CLI 为 `fast_media.py segment`）从各原片渲染要用的画面区间，工具在拼接前逐段判断并还原已验证的 D-Log。普通色彩、模式未知或已渲染的剪辑片段直接沿用原色。检查每段的 `capture_color`、`color_action` 和 LUT 指纹，拼接已处理的画面，再按工程合成原声和配乐。已还原的片段不重复套 LUT。
 
 - 找剪点或核对成片规格时，优先调用 `probe_edit_media`，将原片或成片的绝对路径传给 `source`。宿主没有这个 MCP 工具时，在本技能目录运行 `python -X utf8 -B scripts/fast_media.py metadata "<素材绝对路径>"`。两种入口在找不到 ffprobe 时都会使用 PyAV。用 `frames` 一次传入同一原片上待比较的所有帧号，按顺序解码，默认缩至 640 像素宽。精看嘴形、手指、字边时按原片宽度提取。长片先用 `overview` 查看时间轴缩略图；反复核对相距很远的准确帧号时，为 `frames` 指定同一 `--index` 目录，复用已核验的呈现时间戳。对于受控本地磁盘的大素材，按媒体工具说明选择指纹模式。

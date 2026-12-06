@@ -112,11 +112,13 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
                 "end": _window(pts, unit, end, radius, terminal),
             }
             indices = sorted({entry["frame"] for window in windows.values() for entry in window})
-            exported = frames(SimpleNamespace(
-                source=source, directory=review / "frames", frame=indices, work_dir=edit,
-                width=width, index=cache, index_data=index,
+            exported = frames(
+                SimpleNamespace(source=source, directory=review / "frames", frame=indices, work_dir=edit,
+                                width=width, index=cache, index_data=index),
                 image_filter=LUT_FILTER if lut else None, filter_cwd=scratch if lut else None,
-            ))
+                source_identity=original, source_sha256=sha,
+                lut_sha256=lut["sha256"] if lut else None,
+            )
         if source_stamp(source) != original:
             raise OSError("Original changed during frame review")
         images = dict(zip(exported["frame_indices"], exported["files"]))
@@ -131,6 +133,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
             "windows": windows, "contact_sheets": _contact_sheets(review, windows),
             "out_point": "last retained frame, inclusive",
             "capture_color": capture, "color_action": color_action,
+            "cached_frames": exported["cached_frames"],
         }
         if lut is not None:
             details["dlog_lut"] = lut

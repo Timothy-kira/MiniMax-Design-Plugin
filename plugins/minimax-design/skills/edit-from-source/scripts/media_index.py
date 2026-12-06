@@ -12,6 +12,7 @@ import zlib
 
 SAMPLE_BYTES = 64 * 1024
 PROJECT_INDEX = ".mm-index"
+GRADED_FRAME_PATTERN = r"g-[a-f0-9]{24}\.pngc"
 FINGERPRINTS = ("strict", "trusted-local")
 
 
