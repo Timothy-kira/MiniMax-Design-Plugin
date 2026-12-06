@@ -8,6 +8,7 @@
 python -X utf8 -B scripts/fast_media.py metadata "<素材绝对路径>"
 python scripts/fast_media.py frames "source.mp4" "previews/cut-03" 306 314 319 320 321 --width 1280
 python scripts/fast_media.py frames "source.mp4" "previews/late" 7200 14399 --index "cache/timestamps"
+python scripts/fast_media.py screenshot "source.mp4" "stills" --time 3.5 7.25
 python scripts/fast_media.py overview "source.mp4" "previews/timeline" --count 12
 python scripts/fast_media.py proxy "source.mp4" "previews/working-copy.mp4"
 python scripts/fast_media.py segment "source.mp4" "picture/03.mp4" --start 12 --duration 3.5 --cache "cache/picture"
@@ -17,6 +18,7 @@ python scripts/fast_media.py remux-audio "picture-lock.mp4" "final-mix.wav" "exp
 
 - **精确帧号。** 短片和单次检查默认按呈现顺序从头解码，输出缩略图默认宽 640 像素。多次审读长片时，可指定同一项目的 `--index` 目录。首轮检查普通 MP4 中逐行的 H.264（avc1）和包括 10-bit 在内的 HEVC（hvc1）。零起点、每个样本对应一幅图、无重排、丢弃或参数变更，且全程 PTS、DTS、时长和样本计数吻合时，从样本时间建立索引。需要 PyAV 支持包元数据。其他时间线（包括 B 帧、变帧率、预卷编辑和非零起点）仍逐帧解码建表。再次使用时按源指纹与 FFmpeg 构建复用差分压缩的时间戳索引，临近帧合并读取。索引不支持、时间戳重叠或 seek 找不到指定 PTS 时回退到顺序解码。启动时间、首次建表、读取完整源文件和存储速度均影响总耗时。对既有工程仍按零基帧号解释。
 - **抽帧还原色彩。** `frames` 与粗剪预览遵循同一 LUT 规则。工具先定位原片帧，再用已核验的 LUT 按原尺寸处理选定画面，缩放后写出 PNG。指定相同 `--index` 时复用已完成 LUT 还原的帧。缓存按原片指纹、LUT 指纹、尺寸、帧号和 FFmpeg 构建核对。返回 `capture_color`、`color_action` 和适用的 `dlog_lut`。已确认的其他 D-Log 源可用 `--dlog-lut` 提供匹配的本地绝对路径。需要原始录制色彩时用 `--no-auto-dlog`。
+- **原画截图。** `screenshot --time` 按实际呈现时间返回附近候选帧和正在显示的帧，供 Agent 目视挑选，不会自动判断表情。`--preview-width` 控制候选最大宽度；用 `--frame` 提交确定的原片帧号，以原片尺寸导出。最终默认 8-bit 无损 PNG，转换高位深画面时存在量化；仅明确需要时用 `--bit-depth 16`。候选与最终保持相同 `--dlog-lut`、`--no-auto-dlog` 和位深参数。已存在的同名截图不会被覆盖。
 - **先看全片。** `overview` 将首条视频流按时长等分，每段中点取一张缩略图（最多 64 张），产生 `overview.jpg`、独立 JPEG 和 `timeline.json`；清单记录的是请求的时间，用于导航。只有一两次定位时可直接阅读此图，需确认准确剪点再按帧号提取。`proxy` 另存有声轨的小体积 SDR 观看副本；保留原音轨数量。最终裁剪及色彩判断仍指向原片。
 - **图片叠层**使用如下 JSON 数组。路径相对清单，每条的时间相对待渲染区间。位置原点是画面左上角，淡入淡出时长以秒计，`--fps` 使用该画面的实际节奏。图层依数组顺序叠在 ASS 上方。变帧率片的逐帧定制动画按源 PTS 另行处理。
 

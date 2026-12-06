@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -69,7 +70,7 @@ def python_for(script, action=None):
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
-        if script == "fast_media.py" and action != "segment":
+        if script == "fast_media.py" and action not in {"segment", "screenshot"}:
             # The MCP caller uses only the metadata subcommand, which can use PyAV alone.
             return media_python(()) if ffprobe else media_python(("av",))
         if not ffmpeg:
@@ -230,6 +231,33 @@ def align_timeline(
 
 def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
+
+
+def export_video_screenshots(source, directory, frames=None, times=None, dlog_lut=None,
+                             auto_dlog=True, fingerprint="trusted-local", preview_width=1920, bit_depth=8):
+    if not all(Path(path).is_absolute() for path in (source, directory)):
+        raise ValueError("Provide absolute source and screenshot directory paths")
+    if (frames is None) == (times is None):
+        raise ValueError("Provide either frame numbers or times")
+    if frames is not None:
+        if not isinstance(frames, list) or not frames or any(type(n) is not int or n < 0 for n in frames):
+            raise ValueError("Frame numbers must be a nonempty list of nonnegative integers")
+        selection = ["--frame", *map(str, frames)]
+    else:
+        if not isinstance(times, list) or not times or any(
+            type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in times
+        ):
+            raise ValueError("Times must be a nonempty list of nonnegative finite seconds")
+        selection = ["--time", *map(str, times)]
+    if type(preview_width) is not int or not 64 <= preview_width <= 3840 or bit_depth not in (8, 16):
+        raise ValueError("Preview width must be 64..3840 and bit depth must be 8 or 16")
+    args = ["screenshot", source, directory, *selection, "--fingerprint", fingerprint,
+            "--preview-width", str(preview_width), "--bit-depth", str(bit_depth)]
+    if dlog_lut is not None:
+        args += ["--dlog-lut", dlog_lut]
+    if not auto_dlog:
+        args.append("--no-auto-dlog")
+    return run_media_tool("fast_media.py", args, timeout=300)
 
 
 def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None,

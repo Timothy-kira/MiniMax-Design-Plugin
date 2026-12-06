@@ -207,6 +207,18 @@ expose("match_edit_clip", media_tools.match_clip,
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
        {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
+expose("export_video_screenshots", media_tools.export_video_screenshots,
+       "Export native-resolution lossless PNG screenshots from a local video. Provide either zero-based original "
+       "frame numbers or seconds from the first displayed picture. Frames export directly; times return neighboring "
+       "candidates with original frame numbers and presentation times for visual review; select a frame and call again. "
+       "Default 8-bit PNG is lossless after quantization; 16-bit is available on request. Verified D-Log uses its Rec.709 LUT by default; "
+       "set auto_dlog=false to keep recorded color, or supply a matching absolute dlog_lut.",
+       {"source": STR, "directory": STR,
+        "frames": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
+        "times": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
+        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT,
+        "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840},
+        "bit_depth": {"type": "integer", "enum": [8, 16]}}, ["source", "directory"])
 expose("preview_rough_cut", media_tools.preview_rough_cut,
        "Export every original presentation frame in two windows around approximate cut points in seconds. "
        "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "

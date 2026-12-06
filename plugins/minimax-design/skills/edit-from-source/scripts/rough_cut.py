@@ -15,7 +15,8 @@ from PIL import Image, ImageDraw, ImageOps
 
 from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, stage_lut
 from fast_media import decoded_index, frames, transcode
-from media_index import FINGERPRINTS, PROJECT_INDEX, cached_capture, digest, source_cache, source_stamp
+from media_index import (FINGERPRINTS, PROJECT_INDEX, cached_capture, digest, source_cache,
+                         source_stamp, terminal_time)
 
 
 def absolute(value):
@@ -30,17 +31,6 @@ def write_json(path, value):
         json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-
-
-def terminal_time(source, unit, pts):
-    with av.open(str(source)) as container:
-        stream = container.streams.video[0]
-        if stream.duration is not None:
-            origin = stream.start_time * stream.time_base if stream.start_time is not None else pts[0] * unit
-            end = origin + stream.duration * stream.time_base
-            if end > pts[-1] * unit:
-                return end
-    return None
 
 
 def _window(pts, unit, target, radius, terminal=None):

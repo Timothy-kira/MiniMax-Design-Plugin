@@ -109,7 +109,8 @@ def main():
     def respond_edit(packet):
         params = packet["params"]
         args = params.get("arguments") or {}
-        key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt"}.get(params["name"])
+        key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt",
+               "export_video_screenshots": "directory"}.get(params["name"])
         if key and isinstance(args, dict) and isinstance(args.get(key), str):
             try:
                 identity = os.path.normcase(str(Path(args[key]).resolve()))
@@ -153,7 +154,7 @@ def main():
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
                 "concat_segments", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
-                "preview_rough_cut", "confirm_rough_cut", "render_edit_segment",
+                "preview_rough_cut", "confirm_rough_cut", "render_edit_segment", "export_video_screenshots",
             }:
                 media_edits.submit(respond_edit, packet)
             elif is_local_read(packet):

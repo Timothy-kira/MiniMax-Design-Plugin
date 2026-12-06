@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 import hashlib
 import json
@@ -24,7 +25,7 @@ from media_acceleration import (
     subtitle_filter,
 )
 from media_index import (GRADED_FRAME_PATTERN, atomic_write, digest, packet_index, read_index,
-                         source_stamp, write_index)
+                         source_cache, source_stamp, terminal_time, write_index)
 
 ENCODERS = {
     "libx264": ["-preset", "veryfast", "-crf", "15"],
@@ -319,8 +320,11 @@ def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None, sour
     return publish("decoded-index", Fraction(scale), stamps)
 
 
-def write_frames(source, pattern, select, width, count, before=(), *, image_filter=None, filter_cwd=None):
-    graph = ",".join(item for item in (select, image_filter, f"scale='min(iw,{width})':-1") if item)
+def write_frames(source, pattern, select, width, count, before=(), *, image_filter=None,
+                 filter_cwd=None, png_format=None):
+    shrink = f"scale='min(iw,{width})':-1" if width is not None else None
+    graph = ",".join(item for item in (select, image_filter, shrink) if item)
+    original_png = ["-noautoscale", "-pix_fmt", png_format] if png_format else []
     transcode(
         [
             *before,
@@ -335,6 +339,7 @@ def write_frames(source, pattern, select, width, count, before=(), *, image_filt
             "vfr",
             "-frames:v",
             str(count),
+            *original_png,
             "-threads",
             str(min(count, cpu_threads())),
             str(pattern.absolute()) if filter_cwd is not None else str(pattern),
@@ -458,10 +463,32 @@ def _store_graded_frames(cache, entries):
         pass  # Frame images can still be published when the project cache is unavailable.
 
 
+def _tag_png_color(path, codes):
+    # PNG cICP describes the RGB samples without changing the compressed image data.
+    image = path.read_bytes()
+    if not image.startswith(_PNG_SIGNATURE) or image[8:16] != b"\0\0\0\x0dIHDR":
+        raise ValueError(f"Invalid screenshot PNG: {path}")
+    body = b"cICP" + codes
+    chunk = len(codes).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+    offset = 33  # Signature and the complete IHDR chunk.
+    while offset + 12 <= len(image):
+        size = int.from_bytes(image[offset:offset + 4], "big") + 12
+        kind = image[offset + 4:offset + 8]
+        if kind == b"cICP":
+            if image[offset:offset + size] != chunk:
+                path.write_bytes(image[:offset] + chunk + image[offset + size:])
+            return
+        if kind in {b"PLTE", b"IDAT"}:
+            path.write_bytes(image[:33] + chunk + image[33:])
+            return
+        offset += size
+    raise ValueError(f"Invalid screenshot PNG chunk table: {path}")
+
+
 def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
-           source_sha256=None, lut_sha256=None):
+           source_sha256=None, lut_sha256=None, png_format=None, png_color=None):
     wanted = sorted(set(args.frame))
-    if wanted[0] < 0 or args.width < 1:
+    if not wanted or wanted[0] < 0 or (args.width is not None and args.width < 1):
         raise ValueError("Frame indices must be nonnegative and width positive")
     parent = args.directory
     cache = getattr(args, "index", None)
@@ -469,10 +496,10 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     targets = [parent / f"frame-{n:08}.png" for n in wanted]
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
-    frame_options = {"image_filter": image_filter, "filter_cwd": filter_cwd}
+    frame_options = {"image_filter": image_filter, "filter_cwd": filter_cwd, "png_format": png_format}
     keys = {}
     graded_cache = None
-    if cache is not None and source_sha256 and lut_sha256:
+    if args.width is not None and png_format is None and cache is not None and source_sha256 and lut_sha256:
         try:
             graded_cache = _graded_cache_directory(cache)
             if graded_cache is not None:
@@ -519,8 +546,30 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
         if keys and generated:
             _store_graded_frames(graded_cache, ((frame, keys[n]) for n, frame in generated.items()))
         resolved.update(generated)
-        for n, target in zip(wanted, targets):
-            resolved[n].replace(target)
+        if png_color is not None:
+            for picture in resolved.values():
+                _tag_png_color(picture, png_color)
+        published = []
+        try:
+            for n, target in zip(wanted, targets):
+                frame = resolved[n]
+                if png_format is None:
+                    frame.replace(target)
+                else:
+                    identity = frame.stat()
+                    if os.name == "nt":
+                        frame.rename(target)
+                    else:
+                        os.link(frame, target)
+                    published.append((target, identity))
+        except OSError:
+            for target, identity in published:
+                try:
+                    if os.path.samestat(target.lstat(), identity):
+                        target.unlink()
+                except OSError:
+                    pass
+            raise
     return {
         "frame_indices": wanted,
         "files": [str(path) for path in targets],
@@ -529,26 +578,112 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     }
 
 
-def extract_frames(args):
-    """Resolve the capture profile for the standalone original-frame command."""
+def extract_frames(args, *, source_identity=None):
+    """Resolve the capture profile before writing the selected frames."""
     from capture_color_lut import LUT_FILTER, prepare_lut
-    from media_index import cached_capture, source_cache
+    from media_index import cached_capture
 
     source = args.source.resolve(strict=True)
-    original = source_stamp(source)
+    original = source_stamp(source) if source_identity is None else source_identity
     capture = cached_capture(source, source_cache(source))
     with tempfile.TemporaryDirectory(prefix="minimax-lut-") as temporary:
         stage = Path(temporary)
         _, lut, action = prepare_lut(
             source, stage, args.dlog_lut, not args.no_auto_dlog, capture=capture
         )
-        source_sha = digest(source, args.index, args.fingerprint) if lut and args.index is not None else None
+        native = args.width is None
+        screenshot = getattr(args, "screenshot", False)
+        source_sha = digest(source, args.index, args.fingerprint) if lut and args.index is not None and not native else None
+        png_format, png_color = original_png_settings(source, graded=lut is not None, output_8bit=screenshot and args.bit_depth == 8, force_16bit=screenshot and args.bit_depth == 16) if native or screenshot else (None, None)
+        image_filter = LUT_FILTER if lut else None
+        if lut and png_format in {"rgba64be", "rgba"}:
+            image_filter = LUT_FILTER.replace("format=gbrp16le", "format=gbrap16le")
         result = frames(
-            args, image_filter=LUT_FILTER if lut else None, filter_cwd=stage if lut else None,
+            args, image_filter=image_filter, filter_cwd=stage if lut else None,
             source_identity=original, source_sha256=source_sha,
-            lut_sha256=lut["sha256"] if lut else None,
+            lut_sha256=lut["sha256"] if lut else None, png_format=png_format, png_color=png_color,
         )
     return {**result, "capture_color": capture, "color_action": action, "dlog_lut": lut}
+
+
+def original_png_settings(source, *, graded, output_8bit=False, force_16bit=False):
+    """Choose PNG precision and the known color signaling for RGB output."""
+    import av
+
+    with av.open(str(source)) as container:
+        if not container.streams.video:
+            raise ValueError("Source does not contain a video stream")
+        stream = container.streams.video[0]
+        codec = stream.codec_context
+        pixel = codec.format
+        if pixel is None:
+            first = next(container.decode(stream), None)
+            if first is None:
+                raise ValueError("Source does not contain a decoded picture")
+            pixel = first.format
+        alpha = pixel.name == "pal8" or any(component.is_alpha for component in pixel.components)
+        high_depth = graded or any(component.bits > 8 for component in pixel.components)
+        primaries, transfer = codec.color_primaries, codec.color_trc
+        full_range = not (pixel.is_rgb and codec.color_range == 1)
+    if graded:
+        color = bytes((1, 1, 0, 1))  # The selected LUT outputs full-range Rec.709 RGB.
+    elif primaries not in {None, 0, 2, 3} and transfer not in {None, 0, 2, 3}:
+        color = bytes((primaries, transfer, 0, full_range))
+    else:
+        color = None
+    if (high_depth or force_16bit) and not output_8bit:
+        return ("rgba64be" if alpha else "rgb48be"), color
+    return ("rgba" if alpha else "rgb24"), color
+
+
+def export_screenshots(args):
+    """Export source-resolution PNGs selected by ordinal or visible presentation time."""
+    source = args.source.resolve(strict=True)
+    original = source_stamp(source)
+    args.width = None if args.times is None else args.preview_width
+    args.screenshot = True
+    selections = []
+    with tempfile.TemporaryDirectory(prefix="minimax-shot-") as temporary:
+        if args.times is not None:
+            stage = Path(temporary)
+            args.index = args.index or source_cache(source) or stage / "index"
+            args.index_data = decoded_index(source, args.index, stage, args.fingerprint,
+                                            source_identity=original)
+            _, unit, pts = args.index_data
+            if not pts:
+                raise ValueError("Source does not contain a decoded picture")
+            origin = pts[0] * unit
+            end = terminal_time(source, unit, pts)
+            for seconds in args.times:
+                requested = origin + seconds
+                if seconds < 0 or (requested >= end if end is not None else requested > pts[-1] * unit):
+                    raise ValueError(f"Screenshot time {float(seconds):g} is outside the video")
+                lo = bisect_left(pts, (requested - Fraction(1, 5)) / unit)
+                hi = bisect_right(pts, (requested + Fraction(1, 5)) / unit)
+                visible = bisect_right(pts, requested / unit) - 1
+                indices = sorted({visible, *range(lo, hi)})
+                selections.append({"requested_seconds": float(seconds), "frames": indices})
+            args.frame = sorted({n for selection in selections for n in selection["frames"]})
+            args.directory.mkdir(parents=True, exist_ok=True)
+            args.directory = Path(tempfile.mkdtemp(prefix="screenshot-candidates-", dir=args.directory))
+        result = extract_frames(args, source_identity=original)
+    pictures = []
+    for number, filename in zip(result["frame_indices"], result["files"]):
+        with Path(filename).open("rb") as stream:
+            header = stream.read(25)
+        if not header.startswith(_PNG_SIGNATURE) or len(header) != 25:
+            raise ValueError(f"Invalid screenshot PNG: {filename}")
+        pictures.append({"frame": number, "path": filename,
+                         "width": int.from_bytes(header[16:20], "big"),
+                         "height": int.from_bytes(header[20:24], "big"), "bit_depth": header[24]})
+    first = pictures[0]
+    if selections:
+        for picture in pictures:
+            picture["frame_seconds"] = float(pts[picture["frame"]] * unit - origin)
+    return {**result, "source": str(source), "format": "png", "width": first["width"],
+            "height": first["height"], "bit_depth": first["bit_depth"],
+            "mode": "candidates" if selections else "final", "screenshots": pictures,
+            "time_selections": selections}
 
 
 def overview(args):
@@ -1056,6 +1191,19 @@ def main():
         type=Path,
         help="reuse decoded presentation timestamps for long sources",
     )
+    screenshots = subs.add_parser("screenshot", help="export lossless PNGs at source resolution")
+    screenshots.add_argument("source", type=Path)
+    screenshots.add_argument("directory", type=Path)
+    points = screenshots.add_mutually_exclusive_group(required=True)
+    points.add_argument("--frame", nargs="+", type=int, help="zero-based source frame numbers")
+    points.add_argument("--time", dest="times", nargs="+", type=Fraction,
+                        help="seconds from the first displayed picture")
+    screenshots.add_argument("--bit-depth", type=int, choices=(8, 16), default=8)
+    screenshots.add_argument("--preview-width", type=int, default=1920, choices=range(64, 3841), metavar="64..3840", help="maximum width of candidate previews")
+    screenshots.add_argument("--index", type=Path, help="reuse a local timestamp index")
+    screenshots.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
+    screenshots.add_argument("--no-auto-dlog", action="store_true", help="keep the recorded color")
+    screenshots.add_argument("--fingerprint", choices=("strict", "trusted-local"), default="trusted-local")
     thumbnails = subs.add_parser(
         "overview", help="sample a bounded number of times for a timeline preview"
     )
@@ -1130,6 +1278,7 @@ def main():
         else:
             report = {
                 "frames": extract_frames,
+                "screenshot": export_screenshots,
                 "overview": overview,
                 "proxy": proxy,
                 "segment": segment,
@@ -1137,7 +1286,7 @@ def main():
                 "remux-audio": remux,
             }[args.action](args)
         print(json.dumps(report, indent=2))
-    except (OSError, ValueError, RuntimeError, KeyError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, ImportError) as error:
         parser.exit(1, f"{error}\n")
 
 

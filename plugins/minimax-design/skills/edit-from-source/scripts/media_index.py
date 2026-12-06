@@ -318,6 +318,20 @@ def packet_index(source):
         return stream.time_base, range(0, count * step, step)
 
 
+def terminal_time(source, unit, pts):
+    """Return the end of the final presentation interval when the stream declares it."""
+    import av
+
+    with av.open(str(source)) as container:
+        stream = container.streams.video[0]
+        if stream.duration is not None and stream.time_base is not None:
+            origin = stream.start_time * stream.time_base if stream.start_time is not None else pts[0] * unit
+            end = origin + stream.duration * stream.time_base
+            if end > pts[-1] * unit:
+                return end
+    return None
+
+
 def write_index(path, route, scale, pts):
     differences = array("q")
     previous = 0
