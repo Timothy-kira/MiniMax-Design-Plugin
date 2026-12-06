@@ -221,8 +221,11 @@ def encoder_routes(
     )
 
 
-def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None):
+def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None, source_identity=None):
+    from media_index import source_cache, source_stamp
+
     # Presentations with B frames, edit lists or VFR cannot be indexed by packet ordinal.
+    source_identity = source_identity if source_identity is not None else source_stamp(source)
     binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
     stat = binary.stat()
     key = json.dumps(
@@ -234,24 +237,38 @@ def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None):
             stat.st_mtime_ns,
         ]
     )
-    cache.mkdir(parents=True, exist_ok=True)
-    target = cache / ("frames-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
-    compact = target.with_suffix(".pts.z")
-    try:
-        return read_index(compact)
-    except (
-        FileNotFoundError,
-        ValueError,
-        OverflowError,
-        ZeroDivisionError,
-        zlib.error,
-    ):
-        pass
-    if target.is_file():  # Existing 0.1.39 cache already contains decoded timestamps.
-        try:
-            record = json.loads(target.read_bytes())
-            return "decoded-index", Fraction(record["time_base"]), record["pts"]
-        except (ValueError, KeyError, TypeError, ZeroDivisionError):
+    identifier = hashlib.sha256(key.encode()).hexdigest()
+    name = f"f-{identifier[:24]}.pts.z"
+    compact = cache / name
+    common = source_cache(source)
+
+    def publish(route, scale, pts):
+        if source_stamp(source) != source_identity:
+            raise ValueError("Source changed while indexing frames")
+        for folder in dict.fromkeys(folder for folder in (cache, common) if folder is not None):
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                write_index(folder / name, route, scale, pts)
+            except OSError:
+                # The verified timestamp index can still serve this request.
+                pass
+        return route, scale, pts
+
+    for folder in dict.fromkeys(folder for folder in (cache, common) if folder is not None):
+        for candidate in (folder / name, folder / f"frames-{identifier}.pts.z"):
+            try:
+                found = read_index(candidate)
+            except (OSError, ValueError, OverflowError, ZeroDivisionError, zlib.error):
+                continue
+            if candidate == compact:
+                if source_stamp(source) != source_identity:
+                    raise ValueError("Source changed while reusing the frame index")
+                return found
+            return publish(*found)
+        try:  # Existing 0.1.39 cache stores a JSON timestamp list.
+            record = json.loads((folder / f"frames-{identifier}.json").read_bytes())
+            return publish("decoded-index", Fraction(record["time_base"]), record["pts"])
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
             pass
     try:
         quick = packet_index(source)
@@ -259,8 +276,7 @@ def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None):
         quick = None
     if quick is not None:
         unit, stamps = quick
-        write_index(compact, "packet-index", unit, stamps)
-        return "packet-index", unit, stamps
+        return publish("packet-index", unit, stamps)
     transcode(
         [
             "-copyts",
@@ -297,8 +313,7 @@ def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None):
             scale = unit
     if scale is None:
         raise ValueError("No decoded video timestamps")
-    write_index(compact, "decoded-index", scale, stamps)
-    return "decoded-index", Fraction(scale), stamps
+    return publish("decoded-index", Fraction(scale), stamps)
 
 
 def write_frames(source, pattern, select, width, count, before=(), *, image_filter=None, filter_cwd=None):
@@ -373,7 +388,7 @@ def frames(args):
         "image_filter": getattr(args, "image_filter", None),
         "filter_cwd": getattr(args, "filter_cwd", None),
     }
-    with tempfile.TemporaryDirectory(dir=parent) as work:
+    with tempfile.TemporaryDirectory(prefix=".f-", dir=getattr(args, "work_dir", parent)) as work:
         stage = Path(work)
         files = None
         if getattr(args, "index", None):
@@ -533,19 +548,15 @@ def output_path(path, sources, suffix=".mp4"):
     return target
 
 
-def segment_cache_paths(args, routes, deps, target, faststart, lut):
+def segment_cache_paths(args, routes, dependencies, target, faststart, lut):
     # Source pixels, cue files, encoder settings and the local software build define a clean segment.
     # Styled text can depend on installed fonts, so it is deliberately outside this cache.
     cache_paths = {}
-    if args.cache and not args.ass:
-        args.cache.mkdir(parents=True, exist_ok=True)
+    if dependencies:
         stat = Path(shutil.which(ffmpeg()) or ffmpeg()).stat()
         payload = [
             2,
-            [
-                (str(p), digest(p, args.cache, getattr(args, "fingerprint", "strict")))
-                for p in deps
-            ],
+            dependencies,
             args.start,
             args.duration,
             args.fps,
@@ -569,7 +580,8 @@ def segment_cache_paths(args, routes, deps, target, faststart, lut):
 
 
 def segment(args):
-    from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut
+    from capture_color_lut import LUT_FILTER, REC709_TAGS, resolve_lut, stage_lut
+    from media_index import cached_capture, source_cache, source_stamp
 
     if not math.isfinite(args.start) or args.start < 0:
         raise ValueError("--start must be finite and nonnegative")
@@ -582,15 +594,37 @@ def segment(args):
         raise ValueError(
             "Provide the picture frame rate with --fps when using PNG cues"
         )
+    input_stamps = {source: source_stamp(source)}
+    if args.cues:
+        input_stamps[args.cues] = source_stamp(args.cues)
     ins, steps, label, assets = (
         overlays(args.cues, args.fps) if args.cues else ([], [], "base", [])
     )
+    for asset in dict.fromkeys(assets):
+        input_stamps[asset] = source_stamp(asset)
     deps = [source, *assets]
     if args.cues:
         deps.append(args.cues.resolve(strict=True))
     if args.ass:
         deps.append(args.ass.resolve(strict=True))
+        input_stamps[args.ass] = source_stamp(args.ass)
+
+    def verify_inputs():
+        for path, stamp in input_stamps.items():
+            if source_stamp(path) != stamp:
+                name = "Source" if path == source else "Segment input"
+                raise ValueError(f"{name} changed during segment rendering: {path}")
+
     target = output_path(args.output, deps)
+    cache_root = args.cache if args.cache and not args.ass else None
+    dependencies = []
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        fingerprint = getattr(args, "fingerprint", "strict")
+        dependencies = [(str(path), digest(path, cache_root, fingerprint)) for path in deps]
+    source_digest = dependencies[0][1] if dependencies else None
+    color_cache = source_cache(source) if source_digest is not None else None
+    capture = cached_capture(source, color_cache, source_digest)
     attempts = []
     faststart = not getattr(args, "no_faststart", False)
     workload = (
@@ -601,9 +635,9 @@ def segment(args):
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         stage = Path(stage)
         auto_dlog = not getattr(args, "no_auto_dlog", False)
-        capture, lut, action = prepare_lut(
-            source, stage, explicit=getattr(args, "dlog_lut", None),
-            enabled=auto_dlog,
+        lut, action = resolve_lut(
+            capture, explicit=getattr(args, "dlog_lut", None), enabled=auto_dlog,
+            stage=stage if cache_root is None else None,
         )
         if auto_dlog and capture["profile"] == "d-log" and lut is None:
             raise ValueError(
@@ -614,21 +648,28 @@ def segment(args):
         routes, calibration = encoder_routes(
             args.encoder, source, workload, duration=args.duration, start=args.start
         )
-        cache_paths = segment_cache_paths(args, routes, deps, target, faststart, lut)
+        cache_paths = segment_cache_paths(args, routes, dependencies, target, faststart, lut)
         result = stage / "render.mp4"
         for route, cached in cache_paths.items():
-            if cached.is_file() and cached.stat().st_size:
+            try:
+                if not cached.is_file() or not cached.stat().st_size:
+                    continue
                 shutil.copyfile(cached, result)
-                result.replace(target)
-                return {
-                    "output": str(target),
-                    "encoder": route.name,
-                    "route": route.id,
-                    "cache": "hit",
-                    "attempts": [],
-                    "calibration": calibration,
-                    **color,
-                }
+            except FileNotFoundError:
+                continue
+            verify_inputs()
+            result.replace(target)
+            return {
+                "output": str(target),
+                "encoder": route.name,
+                "route": route.id,
+                "cache": "hit",
+                "attempts": [],
+                "calibration": calibration,
+                **color,
+            }
+        if cache_root is not None and lut is not None:
+            stage_lut(lut["path"], stage, expected=lut["sha256"])
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
         grade = (
@@ -692,6 +733,7 @@ def segment(args):
                     }
                 )
                 mark_route_failed(route, calibration, error)
+        verify_inputs()
         cached = cache_paths.get(route)
         if cached:
             with tempfile.TemporaryDirectory(dir=args.cache) as staging_cache:
@@ -702,7 +744,11 @@ def segment(args):
                     shutil.copy2(result, tmp)
                 else:
                     shutil.copyfile(result, tmp)
-                tmp.replace(cached)
+                try:
+                    tmp.replace(cached)
+                except PermissionError:
+                    if not cached.is_file() or not cached.stat().st_size:
+                        raise
         result.replace(target)
     return {
         "output": str(target),

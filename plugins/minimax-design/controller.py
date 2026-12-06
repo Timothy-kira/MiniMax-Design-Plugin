@@ -642,8 +642,9 @@ def _spawn_detached_via_wmi(argv, cwd, log_path):
     raise OSError(f"Win32_Process.Create failed: rc={reply.returncode} out={reply.stdout.strip()!r}")
 
 
-def background(command, job, log_name):
-    argv = [sys.executable, "-B", str(Path(__file__).resolve()), command, job.name]
+def background(command, job, log_name, *, script=None, arguments=()):
+    script = Path(__file__).resolve() if script is None else script
+    argv = [sys.executable, "-B", str(script), command, job.name, *arguments]
     log_path = job / log_name
     with log_path.open("ab") as log:
         if os.name != "nt":

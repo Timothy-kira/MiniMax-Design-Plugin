@@ -11,6 +11,8 @@ import tempfile
 import zlib
 
 SAMPLE_BYTES = 64 * 1024
+PROJECT_INDEX = ".mm-index"
+FINGERPRINTS = ("strict", "trusted-local")
 
 
 def change_time(stream, stat):
@@ -38,64 +40,233 @@ def change_time(stream, stat):
     return info.change if ok and info.change > 0 else None
 
 
-def digest(path, cache=None, policy="strict"):
-    with path.open("rb") as stream:
-        stat = os.fstat(stream.fileno())
-        if (
-            policy != "trusted-local"
-            or not cache
-            or stat.st_size < 8 * 1024**2
-            or not stat.st_ino
-        ):
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-        changed = change_time(stream, stat)
-        if not changed:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-        sample = hashlib.sha256()
-        for offset in (0, stat.st_size // 2, stat.st_size - SAMPLE_BYTES):
-            stream.seek(offset)
-            sample.update(stream.read(SAMPLE_BYTES))
-        signature = [
-            stat.st_dev,
-            stat.st_ino,
-            stat.st_size,
-            stat.st_mtime_ns,
-            changed,
-            sample.hexdigest(),
-        ]
-        cache.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()
-        record = cache / ("source-" + key + ".json")
+def _local_volume(path):
+    """Admit only filesystems with reliable local file identity and ChangeTime."""
+    if os.name == "nt":
+        import ctypes
+
+        drive = path.drive
+        if len(drive) != 2 or drive[1] != ":":
+            return None
+        kernel = ctypes.windll.kernel32
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        volume = ctypes.create_unicode_buffer(32768)
+        if not kernel.GetVolumePathNameW(ctypes.c_wchar_p(str(probe)), volume, len(volume)):
+            return None
+        root = volume.value
+        if kernel.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3:  # DRIVE_FIXED
+            return None
+        filesystem = ctypes.create_unicode_buffer(32)
+        ok = kernel.GetVolumeInformationW(
+            ctypes.c_wchar_p(root), None, 0, None, None, None, filesystem, len(filesystem)
+        )
+        return root if ok and filesystem.value in {"NTFS", "ReFS"} else None
+    if sys.platform == "linux":
+        # Resolve the most specific mount, including remote mounts beneath a local directory.
+        matches = []
         try:
-            previous = json.loads(record.read_bytes())
-            if previous["signature"] == signature and len(previous["sha256"]) == 64:
-                return previous["sha256"]
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
-            pass
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+                for line in mounts:
+                    entry, filesystem = line.rstrip().split(" - ", 1)
+                    fields = entry.split()
+                    mount = Path(fields[4].replace(r"\040", " ").replace(r"\011", "\t")
+                                 .replace(r"\012", "\n").replace(r"\134", "\\"))
+                    if path.is_relative_to(mount):
+                        matches.append((len(mount.parts), fields[0], filesystem.split()[0]))
+        except (OSError, ValueError, IndexError):
+            return None
+        if matches:
+            _, mount, kind = max(matches)
+            if kind in {"ext4", "ext3", "xfs", "btrfs", "zfs", "f2fs", "tmpfs", "overlay"}:
+                return mount
+    return None
+
+
+def source_cache(source):
+    """One local source store shared by import, rough cuts, and segment rendering."""
+    default = Path.home() / ".minimax-design" / "source-cache"
+    folder = Path(os.environ.get("MINIMAX_SOURCE_CACHE") or default).expanduser()
+    try:
+        source = Path(source).resolve(strict=True)
+        info = source.stat()
+        if getattr(info, "st_file_attributes", 0) & (0x1000 | 0x40000 | 0x400000):
+            return None  # Offline or recall-on-access cloud files.
+        for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            synced = os.environ.get(key)
+            if synced and source.is_relative_to(Path(synced).resolve()):
+                return None
+        volume = _local_volume(source)
+        root = folder.resolve()
+        if volume is not None and volume == _local_volume(root):
+            return root
+    except OSError:
+        pass
+    return None
+
+
+def _identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _file_stamp(stream, stat):
+    return (*_identity(stat), change_time(stream, stat))
+
+
+def source_stamp(path):
+    with Path(path).open("rb") as stream:
+        return _file_stamp(stream, os.fstat(stream.fileno()))
+
+
+def _signature(stream, stamp):
+    sample = hashlib.sha256()
+    size = stamp[2]
+    for offset in (0, size // 2, max(0, size - SAMPLE_BYTES)):
+        stream.seek(offset)
+        sample.update(stream.read(SAMPLE_BYTES))
+    return [*stamp, sample.hexdigest()]
+
+
+def _key(path):
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
+def _read_record(path):
+    try:
+        value = json.loads(path.read_bytes())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_record(path, record):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(record).encode())
+    except OSError:
+        # The cache is optional. A full digest or the computed color result stays valid.
+        pass
+
+
+def _is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def digest(path, cache=None, policy="strict"):
+    if policy not in FINGERPRINTS:
+        raise ValueError("fingerprint must be strict or trusted-local")
+    path = Path(path).resolve(strict=True)
+    trusted = policy == "trusted-local"
+    common = source_cache(path) if cache is not None or trusted else None
+    with path.open("rb") as stream:
+        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
+        if common is None or stamp[2] < 8 * 1024**2 or not stamp[1] or not stamp[-1]:
+            full = hashlib.file_digest(stream, "sha256").hexdigest()
+            if source_stamp(path) != stamp:
+                raise ValueError("Source changed while its content was being hashed")
+            return full
+        key = _key(path)
+        record = common / ("d-" + key[:24] + ".json")
+        signature = _signature(stream, stamp)
+        if trusted:
+            # Keep reading the original project memo names so existing edits stay warm.
+            candidates = [record]
+            if cache:
+                candidates.append(Path(cache) / ("source-" + key + ".json"))
+            for candidate in candidates:
+                old = _read_record(candidate)
+                if old.get("signature") == signature and _is_digest(old.get("sha256")):
+                    if source_stamp(path) != stamp:
+                        raise ValueError("Source changed while its fingerprint was checked")
+                    if candidate != record:
+                        _write_record(record, {"signature": signature, "sha256": old["sha256"]})
+                    return old["sha256"]
         stream.seek(0)
         full = hashlib.file_digest(stream, "sha256").hexdigest()
-        end = os.fstat(stream.fileno())
-        if (end.st_size, end.st_mtime_ns, change_time(stream, end)) != (
-            stat.st_size,
-            stat.st_mtime_ns,
-            changed,
-        ):
+        if source_stamp(path) != stamp:
             raise ValueError("Source changed while its content was being hashed")
-        atomic_write(
-            record, json.dumps({"signature": signature, "sha256": full}).encode()
-        )
+        _write_record(record, {"signature": signature, "sha256": full})
         return full
 
 
+def prime_digest(path, sha256, *, expected_stat):
+    """Store a complete digest already proven by the importer for this published file."""
+    path = Path(path).resolve(strict=True)
+    cache = source_cache(path)
+    if cache is None or not _is_digest(sha256):
+        return
+    with path.open("rb") as stream:
+        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
+        if stamp[:4] != _identity(expected_stat) or not stamp[1] or not stamp[-1]:
+            return
+        signature = _signature(stream, stamp)
+        if source_stamp(path) == stamp:
+            _write_record(cache / ("d-" + _key(path)[:24] + ".json"),
+                          {"signature": signature, "sha256": sha256})
+
+
+def cached_capture(source, cache=None, source_digest=None):
+    from dji_capture_color import detect_capture_color
+
+    source = Path(source).expanduser()
+    if not source.is_absolute() or not source.is_file():
+        raise ValueError("Provide an absolute path to a local recording file")
+    source = source.resolve(strict=True)
+    def probe():
+        try:
+            return detect_capture_color(source)
+        except ImportError:
+            return {"source": str(source), "profile": "unknown", "model": None, "firmware": None,
+                    "evidence": {"reason": "pyav_unavailable"}}
+
+    if cache is None:
+        return probe()
+    with source.open("rb") as stream:
+        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
+        if not stamp[1] or not stamp[-1]:
+            return probe()
+        signature = _signature(stream, stamp)
+    # Bump when packet interpretation changes. The proof is valid across the
+    # host interpreters and does not require loading PyAV again on a warm read.
+    version = 1
+    record = Path(cache) / ("c-" + _key(source)[:24] + ".json")
+    saved = _read_record(record)
+    capture = saved.get("capture")
+    reusable = (
+        saved.get("signature") == signature and saved.get("version") == version
+        and isinstance(capture, dict) and capture.get("source") == str(source)
+        and capture.get("profile") in {"unknown", "normal", "d-log", "hlg", "d-log-m"}
+        and {"model", "firmware", "evidence"} <= capture.keys()
+        and isinstance(capture["evidence"], dict)
+        and (source_digest is None or saved.get("sha256") == source_digest)
+    )
+    if not reusable:
+        capture = probe()
+    if source_stamp(source) != stamp:
+        raise ValueError("Source changed while its capture color was checked")
+    if capture["evidence"]["reason"] in {"pyav_unavailable", "packet_read_failed"}:
+        return capture
+    if not reusable or (source_digest and not saved.get("sha256")):
+        _write_record(record, {"signature": signature, "version": version, "capture": capture,
+                               "sha256": source_digest})
+    return capture
+
+
 def atomic_write(path, data):
-    with tempfile.TemporaryDirectory(dir=path.parent) as work:
-        tmp = Path(work) / "entry"
-        tmp.write_bytes(data)
-        tmp.replace(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".i-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
 
 
 def packet_index(source):
-    """Fast ordinal proof for conforming progressive AVC samples on a simple MP4 timeline."""
+    """Fast ordinal proof for conforming progressive AVC or HEVC samples on a simple MP4 timeline."""
     try:
         import av
     except ImportError:
@@ -106,8 +277,7 @@ def packet_index(source):
         stream = container.streams.video[0]
         codec = stream.codec_context
         if (
-            codec.name != "h264"
-            or codec.codec_tag != "avc1"
+            (codec.name, codec.codec_tag) not in {("h264", "avc1"), ("hevc", "hvc1")}
             or codec.has_b_frames
             or getattr(codec, "field_order", None) != 1
             or stream.start_time != 0
@@ -115,7 +285,7 @@ def packet_index(source):
             or not stream.time_base
         ):
             return None
-        # An AVC MP4 sample is one access unit. Require progressive pictures, a single
+        # An avc1 or hvc1 MP4 sample is one access unit. Require progressive pictures, a single
         # description and an unshifted contiguous DTS=PTS timeline all the way to EOF.
         # Reject edit-list preroll/discards and midstream parameter changes.
         count = 0
@@ -166,6 +336,9 @@ def read_index(path):
         raise ValueError("Invalid timestamp index")
     pts = array("q")
     pts.frombytes(data)
+    scale = Fraction(scale)
+    if scale <= 0 or not pts:
+        raise ValueError("Invalid timestamp index time base or frame count")
     if sys.byteorder == "big":
         pts.byteswap()
     for i in range(1, len(pts)):

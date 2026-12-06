@@ -2,11 +2,18 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 import device_import
 import server
+
+
+@pytest.fixture(autouse=True)
+def temporary_import_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("MINIMAX_DESIGN_IMPORT_HOME", str(tmp_path / "import-jobs"))
+    monkeypatch.setenv("MINIMAX_SOURCE_CACHE", str(tmp_path / "source-cache"))
 
 
 def _write(path, data):
@@ -26,7 +33,8 @@ def _call(source, destination, **options):
     return response["structuredContent"]
 
 
-def test_import_reuses_existing_and_same_batch_duplicates_with_real_copies(tmp_path):
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_import_reuses_existing_and_same_batch_duplicates_with_real_copies(tmp_path, pipeline):
     device = tmp_path / "camera" / "DCIM"
     local = tmp_path / "project" / "originals"
     common = b"x" * device_import.PREFIX_SIZE
@@ -37,7 +45,7 @@ def test_import_reuses_existing_and_same_batch_duplicates_with_real_copies(tmp_p
     same_batch = _write(device / "101MEDIA" / "DJI_0002.MP4", second.read_bytes())
     proxy = _write(device / "101MEDIA" / "DJI_0002.LRF", b"preview")
 
-    initial = _call(device, local)
+    initial = _call(device, local, pipeline=pipeline)
     assert (initial["copied"], initial["duplicates"], initial["errors"]) == (2, 2, 0), initial
     items = {Path(item["source"]): item for item in initial["items"]}
     a = local / "DJI_0001.MP4"
@@ -48,7 +56,7 @@ def test_import_reuses_existing_and_same_batch_duplicates_with_real_copies(tmp_p
     assert Path(items[same_batch]["destination"]) == b
     assert proxy.is_file() and not (local / proxy.name).exists()
 
-    repeated = _call(device, local)
+    repeated = _call(device, local, pipeline=pipeline)
     assert (repeated["copied"], repeated["duplicates"], repeated["errors"]) == (0, 4, 0)
     assert repeated["bytes_copied"] == 0
     assert repeated["bytes_not_written"] == 4 * (len(common) + 4)
@@ -158,3 +166,69 @@ def test_filtered_import_rejects_empty_or_invalid_selection_before_copy(tmp_path
     with pytest.raises(ValueError, match="device label"):
         device_import.import_device_media(str(media), str(target), device="CON")
     assert not target.exists()
+
+
+def test_pipeline_overlaps_read_with_durability_barrier_and_keeps_progress_order(tmp_path, monkeypatch):
+    source, target = tmp_path / "card", tmp_path / "originals"
+    incoming = [_write(source / f"{i}.mov", b"x" * (i + 1)) for i in range(8)]
+    next_batch_is_staging = Event()
+    sync, stage, publish = device_import._sync_copy, device_import._stage_copy, device_import._publish
+    synced = set()
+    completed = []
+
+    def stage_next(stream, path, *args, **kwargs):
+        if path == incoming[4]:
+            next_batch_is_staging.set()
+        return stage(stream, path, *args, **kwargs)
+
+    def sync_batch(staged):
+        if staged.source == incoming[0]:
+            assert next_batch_is_staging.wait(timeout=5), "reader was blocked by writer"
+        sync(staged)
+        synced.add(staged.source)
+
+    def check_publication(temp, directory, name):
+        batch_start = 0 if name < "4.mov" else 4
+        assert set(incoming[batch_start:batch_start + 4]) <= synced
+        return publish(temp, directory, name)
+
+    monkeypatch.setattr(device_import, "_stage_copy", stage_next)
+    monkeypatch.setattr(device_import, "_sync_copy", sync_batch)
+    monkeypatch.setattr(device_import, "_publish", check_publication)
+    result = device_import.import_device_media(
+        str(source), str(target), pipeline=True,
+        on_item=lambda item, report: completed.append((item["source"], report["copied"])),
+    )
+    assert result["copied"] == len(incoming)
+    assert completed == [(str(path), i) for i, path in enumerate(incoming, 1)]
+
+
+def test_pipeline_failed_flush_and_source_mutation_do_not_publish(tmp_path, monkeypatch):
+    source, target = tmp_path / "card", tmp_path / "originals"
+    failed_flush = _write(source / "a.mov", b"x")
+    mutated = _write(source / "b.mov", b"xy")
+    good = _write(source / "c.mov", b"xyz")
+    sync = device_import._sync_copy
+
+    def fail_or_mutate(staged):
+        if staged.source == failed_flush:
+            raise OSError("synthetic sync failure")
+        sync(staged)
+        if staged.source == mutated:
+            mutated.write_bytes(b"changed while its staged copy was being flushed")
+
+    monkeypatch.setattr(device_import, "_sync_copy", fail_or_mutate)
+    result = _call(source, target, pipeline=True)
+    assert (result["copied"], result["errors"]) == (1, 2), result
+    assert [p.name for p in target.iterdir() if p.is_file() and p.suffix != ".lock"] == [good.name]
+    assert (target / good.name).read_bytes() == good.read_bytes()
+
+
+def test_mcp_allowed_paths_selects_only_explicit_originals(tmp_path):
+    source, target = tmp_path / "card", tmp_path / "originals"
+    excluded = _write(source / "a.mov", b"original")
+    selected = _write(source / "b.mov", b"selected")
+    result = _call(source, target, allowed_paths=[str(selected)])
+    assert [item["source"] for item in result["items"]] == [str(selected)]
+    assert not (target / excluded.name).exists()
+    assert (target / selected.name).read_bytes() == selected.read_bytes()

@@ -13,9 +13,9 @@ from types import SimpleNamespace
 import av
 from PIL import Image, ImageDraw, ImageOps
 
-from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, snapshot, stage_lut
+from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, stage_lut
 from fast_media import decoded_index, frames, transcode
-from media_index import digest
+from media_index import FINGERPRINTS, PROJECT_INDEX, cached_capture, digest, source_cache, source_stamp
 
 
 def absolute(value):
@@ -82,7 +82,8 @@ def _contact_sheets(review, windows):
     return sheets
 
 
-def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True):
+def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True,
+            fingerprint="trusted-local"):
     source = absolute(source)
     edit = absolute(edit_directory)
     if not source.is_file() or source.is_relative_to(edit):
@@ -93,13 +94,15 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
     edit.mkdir(parents=True, exist_ok=True)
     review = Path(tempfile.mkdtemp(prefix="rough-cut-", dir=edit))
     try:
-        original = snapshot(source)
-        sha = digest(source)
-        with tempfile.TemporaryDirectory(dir=review) as scratch:
+        original = source_stamp(source)
+        cache = edit / PROJECT_INDEX
+        sha = digest(source, cache, fingerprint)
+        capture = cached_capture(source, source_cache(source), sha)
+        with tempfile.TemporaryDirectory(prefix=".r-", dir=edit) as scratch:
             scratch = Path(scratch)
-            capture, lut, color_action = prepare_lut(source, scratch, dlog_lut, auto_dlog)
-            cache = scratch / "index"
-            index = decoded_index(source, cache, scratch, "strict", source_sha256=sha)
+            capture, lut, color_action = prepare_lut(source, scratch, dlog_lut, auto_dlog, capture=capture)
+            index = decoded_index(source, cache, scratch, fingerprint,
+                                  source_sha256=sha, source_identity=original)
             _, unit, pts = index
             terminal = terminal_time(source, unit, pts)
             if end > ((terminal if terminal is not None else pts[-1] * unit) - pts[0] * unit):
@@ -110,11 +113,11 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
             }
             indices = sorted({entry["frame"] for window in windows.values() for entry in window})
             exported = frames(SimpleNamespace(
-                source=source, directory=review / "frames", frame=indices,
+                source=source, directory=review / "frames", frame=indices, work_dir=edit,
                 width=width, index=cache, index_data=index,
                 image_filter=LUT_FILTER if lut else None, filter_cwd=scratch if lut else None,
             ))
-        if snapshot(source) != original:
+        if source_stamp(source) != original:
             raise OSError("Original changed during frame review")
         images = dict(zip(exported["frame_indices"], exported["files"]))
         for window in windows.values():
@@ -123,7 +126,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
         receipt = review / "frame-review.json"
         details = {
             "format": "minimax-rough-cut-v1", "receipt": str(receipt),
-            "source": str(source), "sha256": sha, "origin_pts": str(pts[0] * unit),
+            "source": str(source), "sha256": sha, "fingerprint": fingerprint, "origin_pts": str(pts[0] * unit),
             "requested": {"start": float(start), "end": float(end), "radius": float(radius)},
             "windows": windows, "contact_sheets": _contact_sheets(review, windows),
             "out_point": "last retained frame, inclusive",
@@ -224,7 +227,7 @@ def _cleanup_review(review, details):
     return report
 
 
-def confirm(receipt, start_frame, end_frame, user_request):
+def confirm(receipt, start_frame, end_frame, user_request, fingerprint=None):
     receipt = absolute(receipt)
     details = json.loads(receipt.read_bytes())
     if details["format"] != "minimax-rough-cut-v1" or receipt != absolute(details["receipt"]):
@@ -240,13 +243,14 @@ def confirm(receipt, start_frame, end_frame, user_request):
     start, stop = Fraction(first["source_pts"]), Fraction(last["following_pts"])
     if stop <= start:
         raise ValueError("The reviewed source interval is invalid")
-    original = snapshot(source)
-    if digest(source) != details["sha256"] or snapshot(source) != original:
+    original = source_stamp(source)
+    policy = fingerprint or details.get("fingerprint", "strict")
+    if digest(source, receipt.parent.parent / PROJECT_INDEX, policy) != details["sha256"] or source_stamp(source) != original:
         raise ValueError("Original changed since frame review; review the current file first")
     finished = receipt.parent / "confirmed"
     if os.path.lexists(finished):
         raise FileExistsError("This review already has a cut; make a fresh review for a revision")
-    with tempfile.TemporaryDirectory(dir=receipt.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".r-", dir=receipt.parent.parent) as temporary:
         temporary = Path(temporary)
         stage = temporary / "cut"
         stage.mkdir()
@@ -255,7 +259,7 @@ def confirm(receipt, start_frame, end_frame, user_request):
             lut = stage_lut(lut["path"], temporary, expected=lut["sha256"])
         video, audio = _render(source, stage / "rough-cut.mp4", first, last, start, stop,
                                lut_dir=temporary if lut else None)
-        if snapshot(source) != original:
+        if source_stamp(source) != original:
             raise OSError("Original changed while rendering")
         span = {"source": "camera", "in": float(start - origin), "out": float(stop - origin),
                 "at": 0, "link": "camera-rough-cut"}
@@ -306,11 +310,13 @@ def main():
     inspect.add_argument("--dlog-lut")
     inspect.add_argument("--no-auto-dlog", dest="auto_dlog", action="store_false",
                          help="Keep the recorded color unless a LUT is explicitly provided")
+    inspect.add_argument("--fingerprint", choices=FINGERPRINTS, default="trusted-local")
     apply = commands.add_parser("confirm")
     apply.add_argument("receipt")
     apply.add_argument("start_frame", type=int)
     apply.add_argument("end_frame", type=int)
     apply.add_argument("--user-request", required=True)
+    apply.add_argument("--fingerprint", choices=FINGERPRINTS)
     args = vars(parser.parse_args())
     action = args.pop("action")
     result = preview(**args) if action == "preview" else confirm(**args)

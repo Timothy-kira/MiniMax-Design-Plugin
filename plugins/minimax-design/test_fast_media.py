@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -605,6 +606,82 @@ class FastMediaTests(unittest.TestCase):
                     (codec.format.name, codec.colorspace, codec.color_primaries, codec.color_trc, codec.color_range),
                     ("yuv420p", 1, 1, 1, 1),
                 )
+
+    def test_segment_cache_hit_verifies_lut_but_does_not_stage_it(self):
+        lut = self.base / "blue.cube"
+        lut_bytes = b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8
+        lut.write_bytes(lut_bytes)
+        args = SimpleNamespace(
+            source=self.video, output=self.base / "segment.mp4", start=0.0,
+            duration=0.4, encoder="libx264", cache=self.base / "cache",
+            cues=None, fps=None, ass=None, dlog_lut=lut,
+        )
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ, {"FFMPEG_BINARY": FFMPEG}),
+        ):
+            import fast_media
+
+            first = fast_media.segment(args)
+            self.assertEqual(first["cache"], "stored")
+            rendered = args.output.read_bytes()
+
+            with patch.object(shutil, "copyfile", wraps=shutil.copyfile) as copy:
+                hit = fast_media.segment(args)
+            self.assertEqual((hit["cache"], hit["dlog_lut"]), ("hit", first["dlog_lut"]))
+            self.assertEqual([Path(call.args[1]).suffix for call in copy.call_args_list], [".mp4"])
+
+            lut.unlink()
+            with self.assertRaisesRegex(ValueError, "existing absolute .cube file"):
+                fast_media.segment(args)
+            self.assertEqual(args.output.read_bytes(), rendered)
+
+            lut.write_bytes(lut_bytes)
+            copyfile = shutil.copyfile
+
+            def change_source_after_copy(cached, target):
+                copyfile(cached, target)
+                with args.source.open("ab") as stream:
+                    stream.write(b"original changed")
+
+            with patch.object(shutil, "copyfile", side_effect=change_source_after_copy):
+                with self.assertRaisesRegex(ValueError, "Source changed"):
+                    fast_media.segment(args)
+            self.assertEqual(args.output.read_bytes(), rendered)
+
+    def test_segment_rejects_overlay_changed_during_render(self):
+        graphic = self.base / "red.png"
+        self.ff(
+            "-f", "lavfi", "-i", "color=red:s=20x20",
+            "-frames:v", "1", "-threads", "1", graphic,
+        )
+        cues = self.base / "cues.json"
+        cues.write_text(json.dumps([{"path": graphic.name, "start": 0, "end": 0.4}]), encoding="utf8")
+        args = SimpleNamespace(
+            source=self.video, output=self.base / "segment.mp4", start=0.0,
+            duration=0.4, encoder="libx264", cache=self.base / "cache",
+            cues=cues, fps="24", ass=None,
+        )
+        args.output.write_bytes(b"previous export")
+
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ, {"FFMPEG_BINARY": FFMPEG}),
+        ):
+            import fast_media
+
+            transcode = fast_media.transcode
+
+            def change_graphic_after_render(options, cwd):
+                transcode(options, cwd)
+                with graphic.open("ab") as stream:
+                    stream.write(b"overlay changed")
+
+            with patch.object(fast_media, "transcode", side_effect=change_graphic_after_render):
+                with self.assertRaisesRegex(ValueError, "Segment input changed"):
+                    fast_media.segment(args)
+        self.assertEqual(args.output.read_bytes(), b"previous export")
+        self.assertEqual(list(args.cache.glob("*.mp4")), [])
 
     def test_ass_revisions_burn_at_their_own_times(self):
         ass = self.base / "replace captions.ass"

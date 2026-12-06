@@ -11,6 +11,8 @@ description: 从已挂载的相机、存储卡或本地文件夹批量导入去�
 
 - 先用 `scan_device_media` 扫描用户指定的已挂载设备、读卡器或本地素材目录。列出各日段数、容量和日期依据。用户已经指定日期时直接使用；需要选择时，用宿主提问工具列出实际扫描到的日期，不让用户手抄文件名。大疆相机通常选择盘符内的 `DCIM`。
 - 用 `import_device_media` 传入 `source` 和 `destination` 的绝对路径，并通过 `dates` 传已选 `YYYY-MM-DD` 日期列表。需要跨批去重时复用同一个目标目录。命令行使用同一实现。在插件根目录运行 `python -X utf8 -B device_import.py scan "<设备素材目录>"`；导入执行 `python -X utf8 -B device_import.py import "<设备素材目录>" "<本地素材总目录>" --device "<设备名称>" --date YYYY-MM-DD`。多选时重复 `--date`。
+- 只导入扫描结果里的指定文件时，将其绝对路径填入 `allowed_paths`。短批次用 `import_device_media`，支持 MCP 进度通知。较长批次用 `start_device_import`，拿到 `job_id` 后检查 `device_import_status`。传上次的 `next_cursor` 为 `since` 可取新增事件。暂停本地复制用 `cancel_device_import`，卡重新挂载到原路径后用 `resume_device_import` 从已保存的清单与逐文件回执继续。终止后可用 `remove_device_import_job` 删除任务记录，已归档素材留在本地。
+- 后台导入默认让数据读写和落盘重叠。短批次可给 `import_device_media` 传 `pipeline=true`。不能并行读写的设备使用 `pipeline=false`。复制完成的文件逐个同步到存储后才按批发布。后台监控会落盘记录进度、停滞和失败，并发送系统本地通知。查看持久记录可在插件根目录运行 `python -B device_import_jobs.py status "<job_id>"`。
 - 按设备和日期归档时，`destination` 传素材总目录（例如 Windows 的「视频」），另传 `device="Pocket 4"`（命令行加 `--device "Pocket 4"`）。原片进入 `Pocket 4/原片/YYYY-MM-DD`，剪辑单独存入 `Pocket 4/剪辑`。如大疆标准文件名包含拍摄日期，使用该日期；其他文件按最后修改日期归类，并在结果中标出依据。去重覆盖该设备的所有日期目录。
 - 工具递归读取常见视频、照片和音频原片，按字节内容核对同批及目标目录中的重复项。真正重复的素材返回已有本地路径；同名但不同内容的素材加序号保存。相机和卡内原片保留在原位。大文件确认重复时仍需读取设备上的候选原片，节省的是重复写入及之后的传输。
 - 检查返回的 `copied`、`duplicates`、`errors`，向用户说明已复制、已复用及失败的数量。剪辑工程用每项的本地 `destination` 登记素材，同一本地路径只登记一次。设备断开后可重连并用相同目标重试，已完成项会被复用。
@@ -25,6 +27,7 @@ description: 从已挂载的相机、存储卡或本地文件夹批量导入去�
 ## 逐帧选点与粗剪工作流
 
 - 用户给出大致入点和出点时，调用 `preview_rough_cut`，传已导入的原片和独立剪辑目录的绝对路径。按设备和日期管理素材时，例如用 `Pocket 4/原片/2026-12-06` 保存原片，剪辑目录用 `Pocket 4/剪辑/2026-12-06`。工具按原片的实际呈现时间在入点和出点前后各 0.2 秒逐帧导图，也可用 `radius` 调整秒数。
+- 粗剪默认使用 `trusted-local`，在受支持的本地文件系统上复用同一原片的 SHA-256 与帧表。网络或无法确认文件身份的磁盘使用完整哈希。确认导出沿用预览的指纹策略，也可在预览或确认时传 `fingerprint="strict"` 强制完整重读。每轮联络表和帧图独立保存。
 - 分开给用户看入点和出点的编号总览图及单帧链接。让用户选第一帧和**最后一帧要保留的画面**。收到用户选择才调用 `confirm_rough_cut`，带对应预览回执路径、两个帧号和用户原话。它会校验原片哈希，另存含原声的粗剪 MP4 和 `edit-project.json`。工程登记原片路径、原片哈希、视频轨和音轨以及确切帧号；内部出点是最后一帧保留画面的下一帧时间。粗剪修改仍从原片取材。
 - 粗剪和工程都写入成功后，自动清理这一轮预览的单帧图和总览图。保留原片、最终粗剪、剪辑工程和选帧清单。还在选帧或导出失败时，保留预览供重试。
 - 宿主未加载工具时，在技能目录运行 `python -X utf8 -B scripts/rough_cut.py preview "<原片>" "<剪辑目录>" 1.5 4.0`，得到用户选帧后再运行 `python -X utf8 -B scripts/rough_cut.py confirm "<frame-review.json>" 36 96 --user-request "从第 36 帧开始，保留到第 96 帧"`。
@@ -76,7 +79,7 @@ python scripts/episode_cleanup.py "<上一集工程>/edit-project.json" --final 
 python scripts/episode_cleanup.py "<上一集工程>/edit-project.json" --final "exports/edit-B.mp4" --apply --expect-preview "<preview_id>"
 ```
 
-前两条只读。最后一条按确认的选择删除已登记文件，将确认状态写入该集的 `.episode-cleanup.json`。即使成片在工程外，已登记的 `output.path` 也可作为终版保留。待删文件仅来自本集目录中显式登记的 `exports` 或 `intermediates`。
+前两条只读。最后一条按确认的选择删除已登记文件，将确认状态写入该集的 `.episode-cleanup.json`。即使成片在工程外，已登记的 `output.path` 也可作为终版保留。预览范围包括本集目录中登记的 `exports` 或 `intermediates`，以及本集 `.mm-index` 中可重建的时间戳记录。
 
 ## 时间线
 

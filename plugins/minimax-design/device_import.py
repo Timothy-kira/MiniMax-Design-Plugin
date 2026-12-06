@@ -2,6 +2,8 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
 import json
@@ -13,7 +15,7 @@ import stat
 import sys
 import tempfile
 
-from controller import exclusive_file_lock
+import controller
 
 
 MEDIA = frozenset("""
@@ -23,6 +25,7 @@ MEDIA = frozenset("""
 """.split())
 BLOCK_SIZE = 1024 * 1024
 PREFIX_SIZE = 64 * 1024
+PIPELINE_BATCH_SIZE = 4
 DJI_DATE = re.compile(r"^DJI_(\d{8})\d{6}(?:_|\.)", re.IGNORECASE)
 
 
@@ -42,10 +45,11 @@ def _check(path, info):
         raise OSError(f"Media changed during import: {path}")
 
 
-def _media_files(root):
+def _media_files(root, cancelled=None):
     with os.scandir(root) as entries:
         files = sorted(entries, key=lambda entry: (entry.name.casefold(), entry.name))
     for entry in files:
+        _check_cancel(cancelled)
         if entry.name.startswith("."):
             continue
         if not entry.is_dir(follow_symlinks=False) and Path(entry.name).suffix.lower() not in MEDIA:
@@ -57,7 +61,7 @@ def _media_files(root):
                              getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_SYSTEM):
             continue
         if stat.S_ISDIR(info.st_mode):
-            yield from _media_files(path)
+            yield from _media_files(path, cancelled)
         elif stat.S_ISREG(info.st_mode):
             yield path, info
 
@@ -90,7 +94,7 @@ def _local_signature(path, info, signatures, *, full=False):
     return prefix, digest
 
 
-def _duplicate(source, originals, signatures):
+def _duplicate(source, originals, signatures, digest_source=None):
     if not originals:
         return None
     prefix = hashlib.sha256(source.read(PREFIX_SIZE)).digest()
@@ -105,7 +109,10 @@ def _duplicate(source, originals, signatures):
             # A missing or unreadable local copy cannot prove a duplicate.
             continue
         if digest is None:
-            digest = prefix if info.st_size <= PREFIX_SIZE else _digest(source)
+            if info.st_size <= PREFIX_SIZE:
+                digest = prefix
+            else:
+                digest = digest_source() if digest_source is not None else _digest(source)
         if digest == known_digest:
             try:
                 _check(path, info)
@@ -134,23 +141,91 @@ def _publish(temp, directory, name):
             index += 1
 
 
-def _copy(stream, path, info, directory):
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".ingest-", suffix=".part", delete=False) as output:
+class ImportCancelled(Exception):
+    """A local import stopped at a safe checkpoint."""
+
+
+def _check_cancel(cancelled):
+    if cancelled is not None and cancelled():
+        raise ImportCancelled
+
+
+@dataclass
+class StagedCopy:
+    temporary: Path
+    stage_stat: os.stat_result
+    source: Path
+    source_stat: os.stat_result
+    digest: bytes | None
+
+
+def _stage_copy(stream, path, info, directory, temporary_prefix, cancelled, *, hash_copy=False, sync_now=False):
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=temporary_prefix, suffix=".part", delete=False) as output:
         temporary = Path(output.name)
         try:
             stream.seek(0)
-            shutil.copyfileobj(stream, output, length=BLOCK_SIZE)
+            hasher = hashlib.sha256() if hash_copy else None
+            if hasher is None and cancelled is None:
+                shutil.copyfileobj(stream, output, length=BLOCK_SIZE)
+            else:
+                while block := stream.read(BLOCK_SIZE):
+                    _check_cancel(cancelled)
+                    output.write(block)
+                    if hasher is not None:
+                        hasher.update(block)
             output.flush()
             if output.tell() != info.st_size:
                 raise OSError(f"Incomplete media transfer: {path}")
             _check(path, info)
-            os.fsync(output.fileno())
+            if sync_now:
+                os.fsync(output.fileno())
+            written = os.fstat(output.fileno())
             output.close()
-            os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
-            return _publish(temporary, directory, path.name)
-        finally:
+            staged = temporary.lstat()
+            if _linked(staged) or _identity(written)[:3] != _identity(staged)[:3]:
+                raise OSError(f"Staged media changed during import: {path}")
+            return StagedCopy(temporary, staged, path, info, hasher.digest() if hasher is not None else None)
+        except BaseException:
             output.close()
             temporary.unlink(missing_ok=True)
+            raise
+
+
+def _sync_copy(staged):
+    _check(staged.temporary, staged.stage_stat)
+    with staged.temporary.open("r+b") as output:
+        info = os.fstat(output.fileno())
+        if _identity(info)[:4] != _identity(staged.stage_stat)[:4]:
+            raise OSError(f"Staged media changed during import: {staged.source}")
+        os.fsync(output.fileno())
+    _check(staged.temporary, staged.stage_stat)
+
+
+def _publish_copy(staged):
+    _check(staged.source, staged.source_stat)
+    _check(staged.temporary, staged.stage_stat)
+    _check_directory(staged.temporary.parent)
+    info = staged.source_stat
+    times = (info.st_atime_ns, info.st_mtime_ns)
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(staged.temporary, ns=times, follow_symlinks=False)
+    else:
+        os.utime(staged.temporary, ns=times)
+    before = staged.temporary.lstat()
+    if _linked(before) or _identity(before)[:3] != _identity(staged.stage_stat)[:3]:
+        raise OSError(f"Staged media changed during import: {staged.source}")
+    _check(staged.source, staged.source_stat)
+    target = _publish(staged.temporary, staged.temporary.parent, staged.source.name)
+    if staged.digest is not None:
+        try:
+            from media_tools import prime_import_digest
+
+            published = target.lstat()
+            if _identity(before)[:4] == _identity(published)[:4]:
+                prime_import_digest(target, staged.digest.hex(), expected_stat=published)
+        except (ImportError, OSError):
+            pass  # The original is already durable. A cache write is optional.
+    return target
 
 
 def _recording_date(path, info):
@@ -189,10 +264,10 @@ def _date_selection(dates):
     return selected
 
 
-def _selected_media(source, selected_dates, allowed_paths=None):
+def _selected_media(source, selected_dates, allowed_paths=None, cancelled=None):
     allowed = {Path(path) for path in allowed_paths} if allowed_paths is not None else None
     files = []
-    for path, info in _media_files(source):
+    for path, info in _media_files(source, cancelled):
         if allowed is not None and path not in allowed:
             continue
         day, basis = _recording_date(path, info)
@@ -223,27 +298,202 @@ def scan_device_media(source, dates=None):
     }
 
 
-def import_device_media(source, destination, device=None, *, allowed_paths=None, on_item=None, dates=None):
-    """Import supported originals; every skipped file has a verified local copy."""
+def import_paths(source, destination, device):
     incoming = _source_directory(source)
     project = Path(destination).expanduser()
     if not project.is_absolute():
         raise ValueError("Provide an absolute destination path")
-    selected_dates = _date_selection(dates)
+    edits = None
     if device is not None:
-        if (not device or device != device.strip(" .") or len(device) > 80
+        if (not isinstance(device, str) or not device or device != device.strip(" .") or len(device) > 80
                 or re.search(r'[<>:"/\\|?*\x00-\x1f]', device)
                 or PureWindowsPath(device).is_reserved()):
             raise ValueError("Provide a device label, not a path")
         device_folder = project / device
         project = device_folder / "原片"
+        edits = (device_folder / "剪辑").resolve()
+        if edits.is_relative_to(incoming):
+            raise ValueError("The edits folder must be outside the source device")
     project = project.resolve()
-    # A device root may also be a mounted folder on the same physical drive.
     if project.is_relative_to(incoming) or incoming.is_relative_to(project):
         raise ValueError("Source and destination must be separate directory trees")
-    files = _selected_media(incoming, selected_dates, allowed_paths)
+    return incoming, project, edits
+
+
+def _validate_allowed_paths(allowed_paths):
+    if allowed_paths is not None and (
+        not isinstance(allowed_paths, (list, tuple))
+        or any(not isinstance(path, (str, os.PathLike)) or not Path(path).is_absolute() for path in allowed_paths)
+    ):
+        raise ValueError("Provide an array of absolute allowed_paths")
+
+
+def selected_originals(incoming, dates, allowed_paths, cancelled=None):
+    selected_dates = _date_selection(dates)
+    _validate_allowed_paths(allowed_paths)
+    files = _selected_media(incoming, selected_dates, allowed_paths, cancelled)
     if selected_dates is not None and not files:
         raise ValueError("No supported originals match the requested recording dates")
+    return [(path, _identity(info), day, basis) for path, info, day, basis in files]
+
+
+def import_root():
+    override = os.environ.get("MINIMAX_DESIGN_IMPORT_HOME")
+    return Path(override).expanduser().resolve() if override else controller.ROOT / "device-import"
+
+
+def import_lock():
+    root = import_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return controller.exclusive_file_lock(root / "device-import.lock", "Another device import is running")
+
+
+def _check_directory(path):
+    if _linked(path.lstat()) or path.resolve() != path:
+        raise OSError(f"Destination directory is linked or changed: {path}")
+
+
+def _prepare_item(original, project, grouped, dated, by_size, signatures, temporary_prefix, cancelled, pipeline):
+    path, expected, day, basis = original
+    size = expected[2]
+    item = {"source": str(path), "bytes": size}
+    staged = None
+    try:
+        if size == 0:
+            raise OSError("Empty media file")
+        if grouped or dated:
+            item.update(recording_date=day, date_basis=basis)
+        info = path.lstat()
+        if _linked(info) or _identity(info) != expected:
+            raise OSError(f"Media changed during import: {path}")
+
+        def stage(hash_copy=False):
+            directory = project / day if grouped else project
+            _check_directory(project)
+            directory.mkdir(exist_ok=True)
+            if grouped:
+                _check_directory(directory)
+            return _stage_copy(stream, path, info, directory, temporary_prefix, cancelled,
+                               hash_copy=hash_copy, sync_now=not pipeline)
+
+        def digest_source():
+            nonlocal staged
+            try:
+                staged = stage(hash_copy=True)
+            except OSError:
+                # A full destination can still prove that a source is already present.
+                return _digest(stream)
+            return staged.digest
+
+        with _open_checked(path, info) as stream:
+            duplicate = _duplicate(stream, by_size[size], signatures, digest_source if pipeline else None)
+            _check(path, info)
+            if duplicate is not None:
+                duplicate_stat = next(candidate_stat for candidate, candidate_stat in by_size[size] if candidate == duplicate)
+                item.update(status="duplicate", destination=str(duplicate),
+                            _source_stat=info, _destination_identity=_identity(duplicate_stat),
+                            _original=original)
+                return item, None
+            if staged is None:
+                staged = stage()
+            prepared, staged = staged, None
+            return item, prepared
+    except OSError as error:
+        item.update(status="error", error=str(error))
+        return item, None
+    finally:
+        if staged is not None:
+            staged.temporary.unlink(missing_ok=True)
+
+
+def _commit_batch(batch, cancelled, *, sync_staged=True):
+    try:
+        # File data must reach storage before any name in the batch becomes visible.
+        for item, staged in batch:
+            if staged is not None and sync_staged:
+                try:
+                    _check_cancel(cancelled)
+                    _sync_copy(staged)
+                except OSError as error:
+                    item.update(status="error", error=str(error))
+        _check_cancel(cancelled)
+        # A cancellation received during publication takes effect at the next batch.
+        for item, staged in batch:
+            try:
+                if item.get("status") == "duplicate":
+                    _check(Path(item["source"]), item.pop("_source_stat"))
+                    local = Path(item["destination"])
+                    try:
+                        current = local.lstat()
+                        unchanged = not _linked(current) and _identity(current) == item["_destination_identity"]
+                    except OSError:
+                        unchanged = False
+                    if not unchanged:
+                        item.update(status="retry")
+                    else:
+                        item.pop("_original", None)
+                elif staged is not None and "status" not in item:
+                    target = _publish_copy(staged)
+                    item.update(status="copied", destination=str(target))
+                    try:
+                        item["_destination_identity"] = _identity(target.lstat())
+                    except OSError:
+                        pass
+            except OSError as error:
+                item.pop("destination", None)
+                item.pop("_destination_identity", None)
+                item.pop("_original", None)
+                item.update(status="error", error=str(error))
+        return [item for item, _ in batch]
+    finally:
+        for _, staged in batch:
+            if staged is not None:
+                staged.temporary.unlink(missing_ok=True)
+
+
+def _pipeline(files, prepare, record, cancelled):
+    batch = []
+    sizes = set()
+    pending = None
+    pending_sizes = set()
+
+    def drain():
+        nonlocal pending
+        if pending is not None:
+            completed, pending = pending, None
+            record(completed.result())
+            pending_sizes.clear()
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="device-import-writer") as writer:
+        try:
+            for original in files:
+                _check_cancel(cancelled)
+                size = original[1][2]
+                if size in sizes or len(batch) == PIPELINE_BATCH_SIZE:
+                    drain()
+                    pending = writer.submit(_commit_batch, batch, cancelled)
+                    pending_sizes.update(sizes)
+                    batch, sizes = [], set()
+                if size in pending_sizes:
+                    # Duplicates must see a prior same-sized original's actual publication.
+                    drain()
+                batch.append(prepare(original))
+                sizes.add(size)
+            drain()
+            record(_commit_batch(batch, cancelled))
+        finally:
+            for _, staged in batch:
+                if staged is not None:
+                    staged.temporary.unlink(missing_ok=True)
+            if pending is not None:
+                try:
+                    drain()
+                except ImportCancelled:
+                    pass
+
+
+def transfer_originals(incoming, project, edits, files, *, dated, pipeline, on_item=None, on_batch=None,
+                       cancelled=None, temporary_prefix=".ingest-"):
     result = {
         "source": str(incoming), "destination": str(project),
         "copied": 0, "duplicates": 0, "errors": 0,
@@ -251,54 +501,71 @@ def import_device_media(source, destination, device=None, *, allowed_paths=None,
     }
     if not files:
         return result
-
     project.mkdir(parents=True, exist_ok=True)
-    if device is not None:
-        edits = device_folder / "剪辑"
-        if edits.resolve().is_relative_to(incoming):
-            raise ValueError("The edits folder must be outside the source device")
-        edits.mkdir(exist_ok=True)
-        result["edits_directory"] = str(edits.resolve())
-    with exclusive_file_lock(project / ".device-import.lock", "An import is already using this destination"):
+    _check_directory(project)
+    if edits is not None:
+        edits.mkdir(parents=True, exist_ok=True)
+        _check_directory(edits)
+        result["edits_directory"] = str(edits)
+    with controller.exclusive_file_lock(project / ".device-import.lock", "An import is already using this destination"):
         by_size = defaultdict(list)
-        for path, info in _media_files(project):
+        for path, info in _media_files(project, cancelled):
             by_size[info.st_size].append((path, info))
         signatures = {}
-        for path, info, day, basis in files:
-            item = {"source": str(path), "bytes": info.st_size}
-            result["items"].append(item)
-            try:
-                if info.st_size == 0:
-                    raise OSError("Empty media file")
-                if device is not None or selected_dates is not None:
-                    item.update(recording_date=day, date_basis=basis)
-                with _open_checked(path, info) as stream:
-                    candidates = by_size[info.st_size]
-                    duplicate = _duplicate(stream, candidates, signatures)
-                    _check(path, info)
-                    if duplicate is not None:
-                        item.update(status="duplicate", destination=str(duplicate))
-                        result["duplicates"] += 1
-                        result["bytes_not_written"] += info.st_size
-                        continue
-                    target_dir = project
-                    if device is not None:
-                        target_dir = project / day
-                        target_dir.mkdir(exist_ok=True)
-                        if _linked(target_dir.lstat()):
-                            raise OSError(f"Date directory is linked: {target_dir}")
-                    copied = _copy(stream, path, info, target_dir)
-                candidates.append((copied, copied.stat()))
-                item.update(status="copied", destination=str(copied))
-                result["copied"] += 1
-                result["bytes_copied"] += info.st_size
-            except OSError as error:
-                item.update(status="error", error=str(error))
-                result["errors"] += 1
-            finally:
+
+        def prepare(original, *, use_pipeline=pipeline):
+            return _prepare_item(original, project, edits is not None, dated, by_size, signatures,
+                                 temporary_prefix, cancelled, use_pipeline)
+
+        def record(items):
+            destination_identities = []
+            for index, item in enumerate(items):
+                if item["status"] == "retry":
+                    original = item["_original"]
+                    retry = prepare(original, use_pipeline=False)
+                    item = _commit_batch([retry], cancelled, sync_staged=False)[0]
+                    if item["status"] == "retry":
+                        item.pop("_original")
+                        item.pop("destination")
+                        item.update(status="error", error="Local duplicate changed during strict import retry")
+                    items[index] = item
+                destination_identities.append(item.pop("_destination_identity", None))
+                status = item["status"]
+                if status == "copied":
+                    target = Path(item["destination"])
+                    try:
+                        by_size[item["bytes"]].append((target, target.lstat()))
+                    except OSError:
+                        pass
+                    result["copied"] += 1
+                    result["bytes_copied"] += item["bytes"]
+                elif status == "duplicate":
+                    result["duplicates"] += 1
+                    result["bytes_not_written"] += item["bytes"]
+                else:
+                    result["errors"] += 1
+                result["items"].append(item)
                 if on_item is not None:
                     on_item(item, result)
+            if items and on_batch is not None:
+                on_batch(items, destination_identities)
+
+        if pipeline:
+            _pipeline(files, prepare, record, cancelled)
+        else:
+            for original in files:
+                _check_cancel(cancelled)
+                record(_commit_batch([prepare(original)], cancelled, sync_staged=False))
     return result
+
+
+def import_device_media(source, destination, device=None, *, allowed_paths=None, on_item=None, dates=None, pipeline=False):
+    """Import supported originals; every skipped file has a verified local copy."""
+    incoming, project, edits = import_paths(source, destination, device)
+    with import_lock():
+        files = selected_originals(incoming, dates, allowed_paths)
+        return transfer_originals(incoming, project, edits, files, dated=dates is not None,
+                                  pipeline=pipeline, on_item=on_item)
 
 
 def main(argv=None):
@@ -316,12 +583,16 @@ def main(argv=None):
                              help="Include this recording date; repeat to include more dates")
     transfer.add_argument("destination")
     transfer.add_argument("--device", help="Group the originals by device and date under the destination")
+    transfer.add_argument("--pipeline", action="store_true", help="Overlap staging with destination batch sync")
+    transfer.add_argument("--allow-path", dest="allowed_paths", action="append",
+                          help="Import only this exact path from the scan; repeat for more originals")
     opts = parser.parse_args(args)
     try:
         if opts.operation == "scan":
             report = scan_device_media(opts.source, opts.dates)
         else:
-            report = import_device_media(opts.source, opts.destination, opts.device, dates=opts.dates)
+            report = import_device_media(opts.source, opts.destination, opts.device, dates=opts.dates,
+                                         allowed_paths=opts.allowed_paths, pipeline=opts.pipeline)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(json.dumps(report, ensure_ascii=False))

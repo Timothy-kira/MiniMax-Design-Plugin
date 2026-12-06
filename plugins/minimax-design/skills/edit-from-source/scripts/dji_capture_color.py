@@ -80,6 +80,9 @@ def _at(blob, *path):
     return bytes(value)
 
 
+_PACKET_READ_FAILED = object()
+
+
 def _read_packets(source):
     import av
 
@@ -105,13 +108,16 @@ def _read_packets(source):
                 if count >= _MAX_PACKETS:
                     break
     except (OSError, av.error.FFmpegError):
-        return None
+        return _PACKET_READ_FAILED
     return None
 
 
 def _classify(source, packets):
     evidence = {"method": _METHOD, "signature": None, "capture_config": None, "reason": "missing_camera_tracks"}
     report = {"source": str(source), "profile": "unknown", "model": None, "firmware": None, "evidence": evidence}
+    if packets is _PACKET_READ_FAILED:
+        evidence["reason"] = "packet_read_failed"
+        return report
     if packets is None:
         return report
     meta, debug = packets
@@ -170,9 +176,14 @@ def detect_capture_color(source):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source")
+    parser.add_argument("--source-cache", action="store_true")
     args = parser.parse_args(argv)
     try:
-        report = detect_capture_color(args.source)
+        if args.source_cache:
+            from media_index import cached_capture, source_cache
+            report = cached_capture(args.source, source_cache(args.source))
+        else:
+            report = detect_capture_color(args.source)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(report, ensure_ascii=False))

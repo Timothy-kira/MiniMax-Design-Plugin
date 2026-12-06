@@ -4,9 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PureWindowsPath
 import stat
 import tempfile
+
+
+from media_index import PROJECT_INDEX
 
 
 RECEIPT = ".episode-cleanup.json"
@@ -210,6 +214,21 @@ def save_choice(path, receipt):
         tmp.unlink(missing_ok=True)
 
 
+def generated_indexes(root):
+    """Only include names written by the frame index in this episode's own cache."""
+    cache = root / PROJECT_INDEX
+    try:
+        info = cache.lstat()
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return set()
+    return {path for path in cache.iterdir() if re.fullmatch(
+        r"(?:f-[a-f0-9]{24}\.pts\.z|frames-[a-f0-9]{64}\.(?:pts\.z|json)|source-[a-f0-9]{64}\.json)",
+        path.name,
+    ) and path.is_file() and not path.is_symlink()}
+
+
 def run(project, final, apply, expect_preview=None, intermediates_only=False, series_index=None):
     project = project.absolute()
     if project.is_dir():
@@ -228,7 +247,7 @@ def run(project, final, apply, expect_preview=None, intermediates_only=False, se
     doc, keep, watched, selected_index = protection(project, apply, series_index)
     settings = doc.get("cleanup", {})
     exports = {owned(root, p) for p in paths(settings, "exports")}
-    intermediates = {owned(root, p) for p in paths(settings, "intermediates")}
+    intermediates = {owned(root, p) for p in paths(settings, "intermediates")} | generated_indexes(root)
     registered = intermediates if intermediates_only else exports | intermediates
     choices = set(exports)
     if doc.get("output"):

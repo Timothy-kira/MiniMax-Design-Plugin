@@ -7,6 +7,7 @@ import cleanup_tools
 import colab_workflow
 import controller
 import device_import
+import device_import_jobs
 import editorial_tools
 import episode_index
 import h3_posts
@@ -51,6 +52,7 @@ MUSIC_ICON = {
 CLI_TRANSPORT = {"type": "string", "enum": list(controller.CLI_TRANSPORTS)}
 QUEUE_HOOK = {"type": "string", "enum": list(controller.QUEUE_HOOK_MODES)}
 TEXT_LIST = {"type": "array", "items": STR}
+FINGERPRINT = {"enum": ["strict", "trusted-local"]}
 OBJECT_LIST = {"type": "array", "items": DICT}
 WATCH_PHASES = {"type": "array", "minItems": 1, "uniqueItems": True,
                 "items": {"type": "string", "enum": list(controller.WATCH_PHASES)}}
@@ -214,7 +216,7 @@ expose("preview_rough_cut", media_tools.preview_rough_cut,
        {"source": STR, "edit_directory": STR, "start": NUM, "end": NUM,
         "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
         "width": {"type": "integer", "minimum": 64, "maximum": 1920},
-        "dlog_lut": STR, "auto_dlog": BOOL}, ["source", "edit_directory", "start", "end"])
+        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT}, ["source", "edit_directory", "start", "end"])
 expose("probe_edit_color", media_tools.probe_edit_color,
        "Read the original file's capture color mode. Recognizes verified DJI Pocket 4 firmware and its metadata "
        "signatures; unverified files return unknown. Does not edit or export media.",
@@ -225,12 +227,12 @@ expose("render_edit_segment", media_tools.render_edit_segment,
        "and previously rendered sources keep their color. Set auto_dlog=false to preserve the recording color "
        "or pass an explicit matching .cube for other confirmed Log sources. Mix the original audio separately.",
        {"source": STR, "output": STR, "start": NUM, "duration": NUM, "cache": STR, "encoder": STR,
-        "dlog_lut": STR, "auto_dlog": BOOL}, ["source", "output"])
+        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT}, ["source", "output"])
 expose("confirm_rough_cut", media_tools.confirm_rough_cut,
        "After the user selects frame numbers from both rough-cut review windows, record their exact request "
        "and render a new local MP4 with the original audio. Both selected frames are retained. "
        "Writes an edit project bound to the original SHA-256.",
-       {"receipt": STR, "start_frame": INT, "end_frame": INT, "user_request": STR},
+       {"receipt": STR, "start_frame": INT, "end_frame": INT, "user_request": STR, "fingerprint": FINGERPRINT},
        ["receipt", "start_frame", "end_frame", "user_request"])
 expose("upsert_audio_assets", audio_library.upsert_audio_assets,
        "Register existing local BGM and sound effects in an edit-audio-library.json file. "
@@ -323,8 +325,28 @@ expose("import_device_media", device_import.import_device_media,
        "Specify a device label to group under destination/device/原片/YYYY-MM-DD and create a sibling 剪辑 directory. "
        "Uses the DJI filename recording date when available and last modified date otherwise. "
        "Supply dates in YYYY-MM-DD format to copy only the chosen dates. "
-       "Returns local paths, keeps different clips with the same name, and leaves source media intact.",
-       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST}, ["source", "destination"])
+       "Pass allowed_paths from the scan result to import an exact selection. Set pipeline=true to overlap I/O. "
+       "Use an MCP progress token to receive per-file updates. Returns local paths and leaves originals intact.",
+       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
+        "pipeline": BOOL}, ["source", "destination"])
+expose("start_device_import", device_import_jobs.start_device_import,
+       "Start a detached, resumable local copy from a mounted camera, card or media directory. "
+       "Returns a job ID immediately. Defaults to a bounded transfer pipeline. "
+       "Use device_import_status for progress; the job survives the MCP connection ending.",
+       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
+        "pipeline": BOOL}, ["source", "destination"])
+expose("device_import_status", device_import_jobs.device_import_status,
+       "Read a local import's durable progress and events. Pass the previous next_cursor as since to read newer events.",
+       {"job_id": STR, "since": {"type": "integer", "minimum": 0}}, ["job_id"])
+expose("cancel_device_import", device_import_jobs.cancel_device_import,
+       "Request a local device import to stop. Verified files already published are kept for resume.",
+       {"job_id": STR}, ["job_id"])
+expose("resume_device_import", device_import_jobs.resume_device_import,
+       "Continue a cancelled, failed or interrupted local import using its saved selection and verified file receipts.",
+       {"job_id": STR}, ["job_id"])
+expose("remove_device_import_job", device_import_jobs.remove_device_import_job,
+       "Remove the local control state of a terminal device import. Published media is kept.",
+       {"job_id": STR}, ["job_id"])
 expose("find_local_assets", local_assets.search,
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
        "Use scanned_at/refresh_recommended to assess freshness. Raise scan budgets for large roots or select a subfolder. "

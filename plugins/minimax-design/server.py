@@ -5,13 +5,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import os
+from pathlib import Path
 from read_tools import LOCAL_READS, DESIGN_READS
 
 with open(os.path.join(os.path.dirname(__file__), "plugin.json"), encoding="utf-8") as manifest:
     PLUGIN_VERSION = json.load(manifest)["version"]
 
 
-def dispatch(packet):
+def dispatch(packet, *, progress=None):
     method = packet.get("method")
     params = packet.get("params", {})
     if method == "initialize":
@@ -32,6 +33,8 @@ def dispatch(packet):
         args = params.get("arguments", {})
         if not valid_arguments(schema, args):
             raise ValueError("Invalid tool arguments")
+        if params["name"] == "import_device_media" and progress is not None:
+            args = {**args, "on_item": progress}
         result = tool(**args)
         structured = result if isinstance(result, dict) else {"items": result}
         return {"structuredContent": structured,
@@ -71,7 +74,24 @@ def main():
 
     def respond(packet):
         try:
-            reply = {"jsonrpc": "2.0", "id": packet["id"], "result": dispatch(packet)}
+            params = packet.get("params")
+            meta = params.get("_meta") if isinstance(params, dict) else None
+            token = meta.get("progressToken") if (isinstance(meta, dict)
+                                                    and params.get("name") == "import_device_media") else None
+            if isinstance(token, str) or type(token) is int:
+                completed = 0
+
+                def progress(item, result):
+                    nonlocal completed
+                    completed += 1
+                    write({"jsonrpc": "2.0", "method": "notifications/progress",
+                           "params": {"progressToken": token, "progress": completed,
+                                      "message": json.dumps(item, ensure_ascii=False)}})
+
+                result = dispatch(packet, progress=progress)
+            else:
+                result = dispatch(packet)
+            reply = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
         except NotImplementedError as error:
             reply = {"jsonrpc": "2.0", "id": packet["id"], "error": {"code": -32601, "message": str(error)}}
         except (TypeError, ValueError, AttributeError) as error:
@@ -83,11 +103,31 @@ def main():
             sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=True).encode() + b"\n")
             sys.stdout.buffer.flush()
 
+    writes = [threading.Lock() for _ in range(32)]
+    legacy_edit = threading.Lock()
+
+    def respond_edit(packet):
+        params = packet["params"]
+        args = params.get("arguments") or {}
+        key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt"}.get(params["name"])
+        if key and isinstance(args, dict) and isinstance(args.get(key), str):
+            try:
+                identity = os.path.normcase(str(Path(args[key]).resolve()))
+            except (OSError, ValueError):
+                identity = args[key]
+            with writes[hash(identity) % len(writes)]:
+                respond(packet)
+        elif params["name"] in {"preview_rough_cut", "render_edit_segment", "confirm_rough_cut"}:
+            respond(packet)
+        else:
+            with legacy_edit:
+                respond(packet)
+
     with (ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as job_controls,
           ThreadPoolExecutor(max_workers=1) as design_reads,
           ThreadPoolExecutor(max_workers=1) as batches,
           ThreadPoolExecutor(max_workers=3) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
-          ThreadPoolExecutor(max_workers=1) as media_edits, ThreadPoolExecutor(max_workers=1) as imports):
+          ThreadPoolExecutor(max_workers=2) as media_edits, ThreadPoolExecutor(max_workers=1) as imports):
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -115,7 +155,7 @@ def main():
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
                 "preview_rough_cut", "confirm_rough_cut", "render_edit_segment",
             }:
-                media_edits.submit(respond, packet)
+                media_edits.submit(respond_edit, packet)
             elif is_local_read(packet):
                 local_reads.submit(respond, packet)
             elif is_design_read(packet):
@@ -123,6 +163,7 @@ def main():
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "start_video", "cancel_video", "resume_video", "review_runtime", "retry_cleanup",
                 "prepare_video_watch", "authorize_video_watch", "deliver_video_to_design", "reconcile_video_claim",
+                "start_device_import", "cancel_device_import", "resume_device_import", "remove_device_import_job",
             }:
                 # Existing jobs have frozen plans; start/cancel/review retain FIFO ordering.
                 job_controls.submit(respond, packet)

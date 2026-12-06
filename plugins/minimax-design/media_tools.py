@@ -10,6 +10,8 @@ import sys
 
 
 SCRIPTS = Path(__file__).parent / "skills" / "edit-from-source" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.append(str(SCRIPTS))
 
 
 @lru_cache(maxsize=8)
@@ -39,6 +41,7 @@ def media_python(required):
             found = (
                 subprocess.run(
                     [command, "-c", check, *required],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     timeout=5,
@@ -102,6 +105,7 @@ def python_for(script, action=None):
 def run_media_tool(script, args, timeout=55):
     process = subprocess.run(
         [python_for(script, args[0] if args else None), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -122,16 +126,37 @@ def probe_edit_media(source):
 
 
 def probe_edit_color(source):
-    if not Path(source).is_absolute():
-        raise ValueError("source must be an absolute local file path")
-    return run_media_tool("dji_capture_color.py", [source])
+    from media_index import cached_capture, source_cache
+
+    path = Path(source)
+    result = cached_capture(path, source_cache(path))
+    if result["evidence"]["reason"] != "pyav_unavailable":
+        return result
+    # The uv-managed MCP interpreter can lack extensions available in the local
+    # editing Python; keep that working without probing subprocesses on native hosts.
+    try:
+        python_for("dji_capture_color.py")
+    except ValueError:
+        return result
+    return run_media_tool("dji_capture_color.py", [source, "--source-cache"])
+
+
+def prime_import_digest(path, digest, *, expected_stat):
+    from media_index import prime_digest
+
+    try:
+        prime_digest(path, digest, expected_stat=expected_stat)
+    except OSError:
+        pass  # Optional local cache, after verified publication.
+
 
 
 def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
-                        dlog_lut=None, auto_dlog=True):
+                        dlog_lut=None, auto_dlog=True, fingerprint="strict"):
     if not (Path(source).is_absolute() and Path(output).is_absolute()):
         raise ValueError("Provide absolute source and output paths")
-    args = ["segment", source, output, "--start", str(start), "--encoder", encoder]
+    args = ["segment", source, output, "--start", str(start), "--encoder", encoder,
+            "--fingerprint", fingerprint]
     if duration is not None:
         args += ["--duration", str(duration)]
     if cache is not None:
@@ -207,9 +232,11 @@ def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
 
 
-def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True):
+def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None,
+                      auto_dlog=True, fingerprint="trusted-local"):
     args = [
         "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
+        "--fingerprint", fingerprint,
     ]
     if dlog_lut is not None:
         args += ["--dlog-lut", dlog_lut]
@@ -218,10 +245,11 @@ def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640,
     return run_media_tool("rough_cut.py", args, timeout=240)
 
 
-def confirm_rough_cut(receipt, start_frame, end_frame, user_request):
-    return run_media_tool("rough_cut.py", [
-        "confirm", receipt, str(start_frame), str(end_frame), f"--user-request={user_request}",
-    ], timeout=600)
+def confirm_rough_cut(receipt, start_frame, end_frame, user_request, fingerprint=None):
+    args = ["confirm", receipt, str(start_frame), str(end_frame), f"--user-request={user_request}"]
+    if fingerprint is not None:
+        args += ["--fingerprint", fingerprint]
+    return run_media_tool("rough_cut.py", args, timeout=600)
 
 
 def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None, music_icon=None):
