@@ -73,7 +73,7 @@ def _contact_sheets(review, windows):
 
 
 def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True,
-            fingerprint="trusted-local"):
+            fingerprint="trusted-local", accurate_preview=False):
     source = absolute(source)
     edit = absolute(edit_directory)
     if not source.is_file() or source.is_relative_to(edit):
@@ -108,6 +108,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
                 image_filter=LUT_FILTER if lut else None, filter_cwd=scratch if lut else None,
                 source_identity=original, source_sha256=sha,
                 lut_sha256=lut["sha256"] if lut else None,
+                quick_color=lut is not None and not accurate_preview,
             )
         if source_stamp(source) != original:
             raise OSError("Original changed during frame review")
@@ -127,6 +128,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
         }
         if lut is not None:
             details["dlog_lut"] = lut
+            details["preview_color_order"] = "lut-then-resize" if accurate_preview else "resize-then-lut"
         write_json(receipt, details)
         return details
     except BaseException:
@@ -304,6 +306,8 @@ def main():
     inspect.add_argument("--no-auto-dlog", dest="auto_dlog", action="store_false",
                          help="Keep the recorded color unless a LUT is explicitly provided")
     inspect.add_argument("--fingerprint", choices=FINGERPRINTS, default="trusted-local")
+    inspect.add_argument("--accurate-preview", action="store_true",
+                         help="apply LUT before downsizing the frame-review images")
     apply = commands.add_parser("confirm")
     apply.add_argument("receipt")
     apply.add_argument("start_frame", type=int)

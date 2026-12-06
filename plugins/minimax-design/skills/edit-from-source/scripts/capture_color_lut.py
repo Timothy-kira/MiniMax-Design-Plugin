@@ -10,6 +10,8 @@ from media_index import digest
 
 LUT_NAME = "source-to-rec709.cube"
 LUT_FILTER = f"scale=out_range=full,format=gbrp16le,lut3d=file={LUT_NAME}"
+SEGMENT_LUT_FILTER = f"{LUT_FILTER},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+REC709_FRAME_FILTER = "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 REC709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709",
                "-color_trc", "bt709", "-color_range", "tv"]
 _POCKET4_NAME = "DJI OSMO Pocket 4 D-Log to Rec.709 V1.0.cube"

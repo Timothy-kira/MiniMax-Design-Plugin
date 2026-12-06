@@ -211,3 +211,30 @@ def test_candidate_near_edges_and_precise_frame(screenshot_media, tmp_path):
     assert all(p["bit_depth"] == 8 for p in preview["screenshots"])
     result = _result(_screenshot(source, tmp_path / "output", frames=[1]))
     assert result["frame_indices"] == [1] and len(result["files"]) == 1
+
+def test_dlog_candidate_uses_separate_quick_and_accurate_cache(screenshot_media, tmp_path):
+    _, encode = screenshot_media
+    source = encode("colored.mp4", "testsrc2=s=480x270:r=12:d=1", "yuv420p10le")
+    lut = tmp_path / "nonlinear.cube"
+    rows = [f"{r * g} {g * b} {b * r}" for b in range(2) for g in range(2) for r in range(2)]
+    lut.write_text("LUT_3D_SIZE 2\n" + "\n".join(rows) + "\n", encoding="ascii")
+    args = {"times": [0.5], "dlog_lut": str(lut), "preview_width": 144, "bit_depth": 16}
+    review = tmp_path / "review"
+    quick = _result(_screenshot(source, review, **args))
+    accurate = _result(_screenshot(source, review, **args, accurate_preview=True))
+    warmed = _result(_screenshot(source, review, **args))
+    assert quick["preview_color_order"] == "resize-then-lut"
+    assert accurate["preview_color_order"] == "lut-then-resize"
+    assert quick["frame_indices"] == accurate["frame_indices"] == warmed["frame_indices"]
+    assert quick["dlog_lut"] == accurate["dlog_lut"]
+    assert quick["cached_frames"] == accurate["cached_frames"] == 0
+    assert warmed["cached_frames"] == len(quick["frame_indices"])
+    assert all(_png_layout(Path(path)) == (144, 81, 16) for path in quick["files"])
+    assert all(_png_cicp(Path(path)) == bytes((1, 1, 0, 1)) for path in warmed["files"])
+    quick_png = [Path(path).read_bytes() for path in quick["files"]]
+    assert quick_png == [Path(path).read_bytes() for path in warmed["files"]]
+    assert quick_png != [Path(path).read_bytes() for path in accurate["files"]]
+    final = _result(_screenshot(source, tmp_path / "final", frames=[quick["frame_indices"][0]],
+                               dlog_lut=str(lut), bit_depth=16))
+    assert _png_layout(Path(final["files"][0])) == (480, 270, 16)
+    assert final["dlog_lut"] == accurate["dlog_lut"]

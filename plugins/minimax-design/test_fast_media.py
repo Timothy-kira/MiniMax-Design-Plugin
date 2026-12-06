@@ -220,6 +220,78 @@ class FastMediaTests(unittest.TestCase):
             mark_route_failed(cpu, second, RuntimeError("No capable devices found"))
             self.assertEqual(calibrate()[1]["status"], "cached")
 
+    @unittest.skipUnless(av, "PyAV needed to check the encoded calibration sample")
+    def test_calibration_profiles_time_verified_lut_and_output_layout(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ, {"MINIMAX_MEDIA_CACHE": str(self.base / "profiles")}),
+        ):
+            from capture_color_lut import resolve_lut
+            from fast_media import ENCODERS
+            from media_acceleration import build_routes, calibrated_routes
+
+            source = self.base / "Ten-bit calibration.mp4"
+            self.ff(
+                "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=1.1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p10le", source,
+            )
+            with av.open(str(source)) as container:
+                self.assertEqual(container.streams.video[0].codec_context.format.name, "yuv420p10le")
+            stream = {
+                "index": 0, "width": 160, "height": 96,
+                "codec_name": "h264", "pix_fmt": "yuv420p10le",
+            }
+            routes = build_routes("libx264", "picture", ENCODERS, 1)
+            lut_file = self.base / "Explicit look's space.cube"
+            lut_file.write_bytes(b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8)
+            lut, _ = resolve_lut({"profile": "unknown"}, str(lut_file))
+            samples = []
+            run = subprocess.run
+
+            def inspect_sample(command, **options):
+                result = run(command, **options)
+                if command[-1] != "sample.mp4" or result.returncode:
+                    return result
+                sample_path = options["cwd"] / "sample.mp4"
+                data = sample_path.read_bytes()
+                with av.open(str(sample_path)) as container:
+                    context = container.streams.video[0].codec_context
+                    frame = next(container.decode(video=0)).reformat(format="rgb24")
+                    plane = frame.planes[0]
+                    rows = bytes(plane)
+                    rgb = b"".join(
+                        rows[y * plane.line_size:y * plane.line_size + 3 * frame.width]
+                        for y in range(frame.height)
+                    )
+                    tags = (context.colorspace, context.color_primaries, context.color_trc, context.color_range)
+                means = [sum(rgb[index::3]) / (frame.width * frame.height) for index in range(3)]
+                samples.append((means, tags, data.index(b"moov") < data.index(b"mdat")))
+                return result
+
+            def measure(**options):
+                return calibrated_routes(
+                    FFMPEG, source, routes, stream, "picture", 1, 0, 0.8, **options,
+                )[1]
+
+            with patch("media_acceleration.subprocess.run", side_effect=inspect_sample):
+                plain = measure()
+                graded = measure(lut=lut)
+                mdat_first = measure(lut=lut, faststart=False)
+                self.assertEqual(measure(lut=lut)["status"], "cached")
+                lut_file.write_bytes(b"LUT_3D_SIZE 2\n" + b"1 0 0\n" * 8)
+                changed_lut, _ = resolve_lut({"profile": "unknown"}, str(lut_file))
+                changed = measure(lut=changed_lut)
+            profiles = [plain, graded, mdat_first, changed]
+            self.assertTrue(all(profile["status"] == "measured" for profile in profiles))
+            self.assertEqual(len({profile["profile_id"] for profile in profiles}), 4)
+            self.assertEqual(graded["lut_sha256"], lut["sha256"])
+            self.assertEqual(len(samples), 4)
+            self.assertTrue(samples[1][0][2] > 245 and max(samples[1][0][:2]) < 8)
+            self.assertTrue(samples[3][0][0] > 245 and max(samples[3][0][1:]) < 8)
+            self.assertEqual(samples[1][1], (1, 1, 1, 1))
+            self.assertEqual(samples[2][1], (1, 1, 1, 1))
+            self.assertEqual([sample[2] for sample in samples], [True, True, False, True])
+
     def test_windows_auto_omits_qsv_only_for_known_non_intel_devices(self):
         with (
             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
@@ -236,7 +308,7 @@ class FastMediaTests(unittest.TestCase):
             self.assertEqual([r.name for r in explicit], ["h264_qsv", "libx264"])
             stream = {"index": 0, "width": 160, "height": 96, "codec_name": "h264"}
 
-            def measure(_ffmpeg, _source, candidates, *_):
+            def measure(_ffmpeg, _source, candidates, *_, **_options):
                 return [{"id": r.id, "seconds": 1.0} for r in candidates]
 
             cases = [

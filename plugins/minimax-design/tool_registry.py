@@ -212,23 +212,26 @@ expose("export_video_screenshots", media_tools.export_video_screenshots,
        "frame numbers or seconds from the first displayed picture. Frames export directly; times return neighboring "
        "candidates with original frame numbers and presentation times for visual review; select a frame and call again. "
        "Default 8-bit PNG is lossless after quantization; 16-bit is available on request. Verified D-Log uses its Rec.709 LUT by default; "
-       "set auto_dlog=false to keep recorded color, or supply a matching absolute dlog_lut.",
+       "set auto_dlog=false to keep recorded color, or supply a matching absolute dlog_lut. "
+       "Set accurate_preview=true to apply the LUT at original resolution before resizing candidates.",
        {"source": STR, "directory": STR,
         "frames": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
         "times": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
         "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT,
-        "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840},
+        "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840}, "accurate_preview": BOOL,
         "bit_depth": {"type": "integer", "enum": [8, 16]}}, ["source", "directory"])
 expose("preview_rough_cut", media_tools.preview_rough_cut,
        "Export every original presentation frame in two windows around approximate cut points in seconds. "
        "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "
        "to a separate local edit directory. Show the frames to the user for selection. Verified DJI Pocket 4 D-Log "
        "uses the installed official LUT automatically. The optional dlog_lut specifies a matching LUT explicitly; "
-       "the confirmed export reuses the exact LUT bound during preview. Set auto_dlog=false to retain recorded color.",
+       "the confirmed export reuses the exact LUT bound during preview. Set accurate_preview=true to grade "
+       "before resizing the preview frames, or auto_dlog=false to retain recorded color.",
        {"source": STR, "edit_directory": STR, "start": NUM, "end": NUM,
         "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
         "width": {"type": "integer", "minimum": 64, "maximum": 1920},
-        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT}, ["source", "edit_directory", "start", "end"])
+        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT, "accurate_preview": BOOL},
+       ["source", "edit_directory", "start", "end"])
 expose("probe_edit_color", media_tools.probe_edit_color,
        "Read the original file's capture color mode. Recognizes verified DJI Pocket 4 firmware and its metadata "
        "signatures; unverified files return unknown. Does not edit or export media.",

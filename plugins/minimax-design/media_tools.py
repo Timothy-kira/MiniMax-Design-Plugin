@@ -234,7 +234,8 @@ def match_clip(source, clip, receipt):
 
 
 def export_video_screenshots(source, directory, frames=None, times=None, dlog_lut=None,
-                             auto_dlog=True, fingerprint="trusted-local", preview_width=1920, bit_depth=8):
+                             auto_dlog=True, fingerprint="trusted-local", preview_width=1920, bit_depth=8,
+                             accurate_preview=False):
     if not all(Path(path).is_absolute() for path in (source, directory)):
         raise ValueError("Provide absolute source and screenshot directory paths")
     if (frames is None) == (times is None):
@@ -257,11 +258,13 @@ def export_video_screenshots(source, directory, frames=None, times=None, dlog_lu
         args += ["--dlog-lut", dlog_lut]
     if not auto_dlog:
         args.append("--no-auto-dlog")
+    if accurate_preview:
+        args.append("--accurate-preview")
     return run_media_tool("fast_media.py", args, timeout=300)
 
 
 def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None,
-                      auto_dlog=True, fingerprint="trusted-local"):
+                      auto_dlog=True, fingerprint="trusted-local", accurate_preview=False):
     args = [
         "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
         "--fingerprint", fingerprint,
@@ -270,6 +273,8 @@ def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640,
         args += ["--dlog-lut", dlog_lut]
     if not auto_dlog:
         args.append("--no-auto-dlog")
+    if accurate_preview:
+        args.append("--accurate-preview")
     return run_media_tool("rough_cut.py", args, timeout=240)
 
 

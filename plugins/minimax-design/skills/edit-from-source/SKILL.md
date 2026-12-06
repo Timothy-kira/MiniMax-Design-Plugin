@@ -42,11 +42,11 @@ description: 从已挂载的相机、存储卡或本地文件夹批量导入去�
 
 ## 本地剪辑与导出速度
 
-- 粗剪预览和独立抽帧都先核对录制色彩，再生成预览图。针对确认的 D-Log，工具定位需要的原片帧，在原分辨率上应用核验过的 Rec.709 LUT，然后缩图、写出 PNG。确认导出复用预览绑定的 LUT，并从原片裁剪。
+- 粗剪预览和按时间挑截图时，先定位原片所选帧。带 LUT 的候选图默认先缩图再应用已核验的 Rec.709 LUT。混合像素的颜色会随顺序略有变化，精看颜色时传 `accurate_preview=true`，按原尺寸还原后再缩图。最终截图、确认导出和独立抽帧使用原尺寸画面套 LUT。
 - 用 `probe_edit_color` 核对录制色彩。自动识别限于已验证的 Osmo Pocket 4 拍摄固件 `01.03.10.05`，要求大疆私有模式标记与伽马记录一致；普通色彩及 `unknown` 保留原色。不能用文件名后缀、10-bit 或通用 BT.709 标签推断 D-Log。
 - `preview_rough_cut` 识别到该固件的 D-Log 时，自动使用官方标准 V1.0 LUT。将官网下载的 `DJI OSMO Pocket 4 D-Log to Rec.709 V1.0.cube` 放在 `~/.minimax-design/luts`，或用 `MINIMAX_DESIGN_LUT_DIR` 指定 LUT 目录。插件校验该官方 LUT 的指纹，文件缺失或内容不同会在预览结果中提示，保持原色。需要输出原录制色彩时传 `auto_dlog=false`（CLI 用 `--no-auto-dlog`）。
 - 其他已明确核实为 D-Log 的原片，可在粗剪传 `dlog_lut`，或在独立抽帧 `fast_media.py frames` 加 `--dlog-lut`，指定匹配相机、录制模式及拍摄时固件的本地 Rec.709 `.cube`。预览和确认导出沿用同一 LUT，工程记录色彩识别依据和 LUT 指纹。Pocket 4 所拍素材固件 `v01.04.12.08` 及以后使用[标准 V2.0 LUT](https://www.dji.com/cn/downloads/softwares/osmo-pocket-4-dlog-to-rec709-lut-2)，早期固件用 V1.0。
-- 多原片混剪时，用 `render_edit_segment`（CLI 为 `fast_media.py segment`）从各原片渲染要用的画面区间，工具在拼接前逐段判断并还原已验证的 D-Log。普通色彩、模式未知或已渲染的剪辑片段直接沿用原色。检查每段的 `capture_color`、`color_action` 和 LUT 指纹，拼接已处理的画面，再按工程合成原声和配乐。已还原的片段不重复套 LUT。
+- 多原片混剪时，用 `render_edit_segment`（CLI 为 `fast_media.py segment`）从各原片渲染要用的画面区间，工具在拼接前逐段判断并还原已验证的 D-Log。普通色彩、模式未知或已渲染的剪辑片段直接沿用原色。检查每段的 `capture_color`、`color_action` 和 LUT 指纹，拼接已处理的画面，再按工程合成原声和配乐。自动选编码路线时，用同一份 LUT 和实际全尺寸调色链做短测。已还原的片段不重复套 LUT。
 
 - 找剪点或核对成片规格时，优先调用 `probe_edit_media`，将原片或成片的绝对路径传给 `source`。宿主没有这个 MCP 工具时，在本技能目录运行 `python -X utf8 -B scripts/fast_media.py metadata "<素材绝对路径>"`。两种入口在找不到 ffprobe 时都会使用 PyAV。用 `frames` 一次传入同一原片上待比较的所有帧号，按顺序解码，默认缩至 640 像素宽。精看嘴形、手指、字边时按原片宽度提取。长片先用 `overview` 查看时间轴缩略图；反复核对相距很远的准确帧号时，为 `frames` 指定同一 `--index` 目录，复用已核验的呈现时间戳。对于受控本地磁盘的大素材，按媒体工具说明选择指纹模式。
 - 剪切、烧录字幕和叠加图标可以按发生改动的源区间调用 `segment`。时间相对各区间起点。对白、译文和歌词可一起写入 ASS，在最终画幅上以两倍尺寸绘字再缩回，平滑所有文字层的边缘。已审定样式的歌词和图标也可用带透明度的静态 PNG，每张只解码一次。H.264 SDR 画面可选本集的分段缓存，记录原片、资源、剪点和编码选项，把实际生成且可重建的缓存文件登记在 `cleanup.intermediates`。

@@ -189,7 +189,7 @@ def codec_args(name):
 
 
 def encoder_routes(
-    requested, source, workload, duration=None, video_index=None, start=0, media=None
+    requested, source, workload, duration=None, video_index=None, start=0, media=None, *, lut=None, faststart=True
 ):
     threads = cpu_threads()
     routes = build_routes(requested, workload, ENCODERS, threads)
@@ -221,7 +221,7 @@ def encoder_routes(
     except (OSError, RuntimeError, ValueError, KeyError, StopIteration) as error:
         return routes[:1], {"status": "calibration unavailable", "detail": str(error)}
     return calibrated_routes(
-        exe, source, routes, stream, workload, threads, start, duration
+        exe, source, routes, stream, workload, threads, start, duration, lut=lut, faststart=faststart
     )
 
 
@@ -404,10 +404,15 @@ def _graded_cache_directory(path):
     return candidate
 
 
-def graded_frame_key(source_sha256, lut_sha256, width):
+def graded_frame_key(source_sha256, lut_sha256, width, *, quick=False, png_format=None):
     binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
     build = binary.stat()
-    return json.dumps([1, source_sha256, lut_sha256, width, str(binary), build.st_size, build.st_mtime_ns])
+    key = [1, source_sha256, lut_sha256, width, str(binary), build.st_size, build.st_mtime_ns]
+    if quick:
+        key.append("resize-before-lut")
+    if png_format is not None:
+        key.append(["png", png_format])
+    return json.dumps(key)
 
 
 def _read_graded_frame(path, destination):
@@ -486,7 +491,7 @@ def _tag_png_color(path, codes):
 
 
 def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
-           source_sha256=None, lut_sha256=None, png_format=None, png_color=None):
+           source_sha256=None, lut_sha256=None, png_format=None, png_color=None, quick_color=False):
     wanted = sorted(set(args.frame))
     if not wanted or wanted[0] < 0 or (args.width is not None and args.width < 1):
         raise ValueError("Frame indices must be nonnegative and width positive")
@@ -496,14 +501,21 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     targets = [parent / f"frame-{n:08}.png" for n in wanted]
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
+    output_width = args.width
+    if quick_color:
+        from capture_color_lut import LUT_NAME
+
+        pixel = "gbrap16le" if png_format in {"rgba64be", "rgba"} else "gbrp16le"
+        image_filter = f"scale=w='min(iw,{args.width})':h=-1:out_range=full,format={pixel},lut3d=file={LUT_NAME}"
+        output_width = None  # The first scale both sets the preview size and converts to full range.
     frame_options = {"image_filter": image_filter, "filter_cwd": filter_cwd, "png_format": png_format}
     keys = {}
     graded_cache = None
-    if args.width is not None and png_format is None and cache is not None and source_sha256 and lut_sha256:
+    if args.width is not None and cache is not None and source_sha256 and lut_sha256:
         try:
             graded_cache = _graded_cache_directory(cache)
             if graded_cache is not None:
-                key = graded_frame_key(source_sha256, lut_sha256, args.width)
+                key = graded_frame_key(source_sha256, lut_sha256, args.width, quick=quick_color, png_format=png_format)
                 keys = {
                     n: graded_cache / ("g-" + hashlib.sha256(f"{key}/{n}".encode()).hexdigest()[:24] + ".pngc")
                     for n in wanted
@@ -523,7 +535,7 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
         if missing and cache is not None:
             try:
                 route, files = seek_frames(
-                    args.source.resolve(strict=True), stage, missing, args.width, cache,
+                    args.source.resolve(strict=True), stage, missing, output_width, cache,
                     getattr(args, "fingerprint", "strict"),
                     index_data=getattr(args, "index_data", None),
                     source_sha256=source_sha256, source_identity=source_identity,
@@ -535,7 +547,7 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
         if missing and files is None:
             expr = "+".join(f"eq(n,{n})" for n in missing)
             write_frames(args.source, stage / "%08d.png", f"select='{expr}'",
-                         args.width, len(missing), **frame_options)
+                         output_width, len(missing), **frame_options)
             files = sorted(stage.glob("[0-9]*.png"))
         files = files or []
         if len(files) != len(missing):
@@ -578,14 +590,14 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     }
 
 
-def extract_frames(args, *, source_identity=None):
+def extract_frames(args, *, source_identity=None, source_sha256=None):
     """Resolve the capture profile before writing the selected frames."""
     from capture_color_lut import LUT_FILTER, prepare_lut
     from media_index import cached_capture
 
     source = args.source.resolve(strict=True)
     original = source_stamp(source) if source_identity is None else source_identity
-    capture = cached_capture(source, source_cache(source))
+    capture = cached_capture(source, source_cache(source), source_sha256)
     with tempfile.TemporaryDirectory(prefix="minimax-lut-") as temporary:
         stage = Path(temporary)
         _, lut, action = prepare_lut(
@@ -593,16 +605,21 @@ def extract_frames(args, *, source_identity=None):
         )
         native = args.width is None
         screenshot = getattr(args, "screenshot", False)
-        source_sha = digest(source, args.index, args.fingerprint) if lut and args.index is not None and not native else None
+        if source_sha256 is None and lut is not None and args.index is not None and not native:
+            source_sha256 = digest(source, args.index, args.fingerprint)
         png_format, png_color = original_png_settings(source, graded=lut is not None, output_8bit=screenshot and args.bit_depth == 8, force_16bit=screenshot and args.bit_depth == 16) if native or screenshot else (None, None)
         image_filter = LUT_FILTER if lut else None
         if lut and png_format in {"rgba64be", "rgba"}:
             image_filter = LUT_FILTER.replace("format=gbrp16le", "format=gbrap16le")
+        quick_color = lut is not None and screenshot and not native and not getattr(args, "accurate_preview", False)
         result = frames(
             args, image_filter=image_filter, filter_cwd=stage if lut else None,
-            source_identity=original, source_sha256=source_sha,
+            source_identity=original, source_sha256=source_sha256,
             lut_sha256=lut["sha256"] if lut else None, png_format=png_format, png_color=png_color,
+            quick_color=quick_color,
         )
+    if lut is not None and not native:
+        result["preview_color_order"] = "resize-then-lut" if quick_color else "lut-then-resize"
     return {**result, "capture_color": capture, "color_action": action, "dlog_lut": lut}
 
 
@@ -643,12 +660,14 @@ def export_screenshots(args):
     args.width = None if args.times is None else args.preview_width
     args.screenshot = True
     selections = []
+    sha = None
     with tempfile.TemporaryDirectory(prefix="minimax-shot-") as temporary:
         if args.times is not None:
             stage = Path(temporary)
             args.index = args.index or source_cache(source) or stage / "index"
+            sha = digest(source, args.index, args.fingerprint)
             args.index_data = decoded_index(source, args.index, stage, args.fingerprint,
-                                            source_identity=original)
+                                            source_sha256=sha, source_identity=original)
             _, unit, pts = args.index_data
             if not pts:
                 raise ValueError("Source does not contain a decoded picture")
@@ -666,7 +685,7 @@ def export_screenshots(args):
             args.frame = sorted({n for selection in selections for n in selection["frames"]})
             args.directory.mkdir(parents=True, exist_ok=True)
             args.directory = Path(tempfile.mkdtemp(prefix="screenshot-candidates-", dir=args.directory))
-        result = extract_frames(args, source_identity=original)
+        result = extract_frames(args, source_identity=original, source_sha256=sha)
     pictures = []
     for number, filename in zip(result["frame_indices"], result["files"]):
         with Path(filename).open("rb") as stream:
@@ -836,7 +855,7 @@ def segment_cache_paths(args, routes, dependencies, target, faststart, lut):
 
 
 def segment(args):
-    from capture_color_lut import LUT_FILTER, REC709_TAGS, resolve_lut, stage_lut
+    from capture_color_lut import (REC709_FRAME_FILTER, REC709_TAGS, SEGMENT_LUT_FILTER, resolve_lut, stage_lut)
     from media_index import cached_capture, source_cache, source_stamp
 
     if not math.isfinite(args.start) or args.start < 0:
@@ -902,7 +921,7 @@ def segment(args):
             )
         color = {"capture_color": capture, "color_action": action, "dlog_lut": lut}
         routes, calibration = encoder_routes(
-            args.encoder, source, workload, duration=args.duration, start=args.start
+            args.encoder, source, workload, duration=args.duration, start=args.start, lut=lut, faststart=faststart
         )
         cache_paths = segment_cache_paths(args, routes, dependencies, target, faststart, lut)
         result = stage / "render.mp4"
@@ -928,10 +947,7 @@ def segment(args):
             stage_lut(lut["path"], stage, expected=lut["sha256"])
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
-        grade = (
-            f",{LUT_FILTER},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
-            if lut is not None else ""
-        )
+        grade = "," + SEGMENT_LUT_FILTER if lut is not None else ""
         vf = (
             "[0:v:0]setpts=PTS-STARTPTS"
             + grade
@@ -945,10 +961,7 @@ def segment(args):
         for i, route in enumerate(routes):
             graph = [vf, *steps]
             output_label = label
-            frame_metadata = (
-                ",setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-                if lut is not None else ""
-            )
+            frame_metadata = "," + REC709_FRAME_FILTER if lut is not None else ""
             route_filters = frame_metadata + route.video_filter
             if route_filters:
                 graph.append(f"[{label}]{route_filters[1:]}[encoded]")
@@ -1200,6 +1213,8 @@ def main():
                         help="seconds from the first displayed picture")
     screenshots.add_argument("--bit-depth", type=int, choices=(8, 16), default=8)
     screenshots.add_argument("--preview-width", type=int, default=1920, choices=range(64, 3841), metavar="64..3840", help="maximum width of candidate previews")
+    screenshots.add_argument("--accurate-preview", action="store_true",
+                             help="apply LUT before downsizing time-based candidates")
     screenshots.add_argument("--index", type=Path, help="reuse a local timestamp index")
     screenshots.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
     screenshots.add_argument("--no-auto-dlog", action="store_true", help="keep the recorded color")

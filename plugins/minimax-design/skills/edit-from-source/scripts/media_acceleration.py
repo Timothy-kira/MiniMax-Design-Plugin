@@ -15,6 +15,8 @@ import sys
 import tempfile
 from time import perf_counter
 
+from capture_color_lut import REC709_FRAME_FILTER, REC709_TAGS, SEGMENT_LUT_FILTER, stage_lut
+
 SCHEMA = 1
 SAMPLE_TIMEOUT = 7
 PROFILE_TIMEOUT = 24
@@ -373,7 +375,8 @@ def _advertised(ffmpeg):
 
 
 def _measure(
-    ffmpeg, source, routes, video_index, workload, start, duration, length, root
+    ffmpeg, source, routes, video_index, workload, start, duration, length, root,
+    *, lut=None, faststart=True,
 ):
     available = _advertised(ffmpeg)
     wanted, max_seconds = {"short": (16, 1.0), "medium": (72, 3.0), "long": (144, 6.0)}[
@@ -397,6 +400,9 @@ def _measure(
         filters = ["setpts=PTS-STARTPTS"]
         if workload == "proxy":
             filters.append(PROXY_SCALE)
+        if lut is not None:
+            stage_lut(lut["path"], stage, expected=lut["sha256"])
+            filters.append(SEGMENT_LUT_FILTER)
         if workload in SUBTITLE_WORKLOADS:
             (stage / "sample.ass").write_text(SAMPLE_ASS, encoding="utf-8")
             filters.append(subtitle_filter("sample.ass"))
@@ -423,6 +429,8 @@ def _measure(
             dst.unlink(missing_ok=True)
             graph = f"[0:{video_index}]" + ",".join(filters)
             graph += "[sample];[sample][1:v]overlay=x=0:y=0" if inputs else ""
+            if lut is not None:
+                graph += "," + REC709_FRAME_FILTER
             graph += route.video_filter + "[encoded]"
             begin = perf_counter()
             try:
@@ -456,8 +464,8 @@ def _measure(
                         "-t",
                         str(time_limit),
                         *route.output_args,
-                        "-movflags",
-                        "+faststart",
+                        *(REC709_TAGS if lut is not None else ()),
+                        *(["-movflags", "+faststart"] if faststart else ()),
                         dst.name,
                     ],
                     cwd=stage,
@@ -497,7 +505,7 @@ def _selected(routes, profile):
 
 
 def calibrated_routes(
-    ffmpeg, source, routes, stream, workload, threads, start, duration
+    ffmpeg, source, routes, stream, workload, threads, start, duration, *, lut=None, faststart=True
 ):
     """Calibrate at first relevant use, then reuse the compatible timed routes."""
     try:
@@ -540,6 +548,12 @@ def calibrated_routes(
         ]
         if workload in SUBTITLE_WORKLOADS:
             key.append(subtitle_filter("sample.ass"))
+        if lut is not None:
+            key.append([
+                "rec709-lut", lut["sha256"], SEGMENT_LUT_FILTER, REC709_FRAME_FILTER, REC709_TAGS,
+            ])
+        if not faststart:
+            key.append("mdat-first")
         profile_id = hashlib.sha256(
             json.dumps(key, sort_keys=True).encode()
         ).hexdigest()
@@ -575,6 +589,8 @@ def calibrated_routes(
                 duration,
                 length,
                 root,
+                lut=lut,
+                faststart=faststart,
             )
             profile = {
                 "schema": SCHEMA,
@@ -585,6 +601,8 @@ def calibrated_routes(
                 "calibration_seconds": round(perf_counter() - begin, 3),
                 "sample_class": length,
             }
+            if lut is not None:
+                profile["lut_sha256"] = lut["sha256"]
             status = "measured"
             if any("seconds" in row for row in results):
                 # An unwritable cache must not discard a successful ranking.

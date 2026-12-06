@@ -129,6 +129,7 @@ def test_dlog_lut_changes_preview_and_binds_ten_bit_rec709_export(tmp_path):
     assert "dlog_lut" not in plain
     expected = {"path": str(lut), "sha256": sha256(payload).hexdigest()}
     assert graded["dlog_lut"] == expected
+    assert graded["preview_color_order"] == "resize-then-lut"
     assert json.loads(Path(graded["receipt"]).read_bytes())["dlog_lut"] == expected
     for edge in ("start", "end"):
         assert [item["frame"] for item in plain["windows"][edge]] == [
@@ -175,6 +176,8 @@ def test_dlog_lut_changes_preview_and_binds_ten_bit_rec709_export(tmp_path):
     corrupt.write_bytes(b"not a PNG cache record")
     recovered = media_tools.preview_rough_cut(**windows, dlog_lut=str(lut))
     assert recovered["cached_frames"] == len(unique) - 1
+    accurate = media_tools.preview_rough_cut(**windows, dlog_lut=str(lut), accurate_preview=True)
+    assert accurate["preview_color_order"] == "lut-then-resize" and accurate["cached_frames"] == 0
 
     altered = tmp_path / "different.cube"
     altered.write_bytes(b"LUT_3D_SIZE 2\n" + b"1 0 0\n" * 8)
