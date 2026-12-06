@@ -56,20 +56,22 @@ def media_python(required):
     )
 
 
-def python_for(script):
+def python_for(script, action=None):
     modules = ()
+    if script == "dji_capture_color.py":
+        return media_python(("av",))
     if script in {"burn_subtitles.py", "fast_media.py"}:
         ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
         ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
-        if script == "fast_media.py":
+        if script == "fast_media.py" and action != "segment":
             # The MCP caller uses only the metadata subcommand, which can use PyAV alone.
             return media_python(()) if ffprobe else media_python(("av",))
         if not ffmpeg:
             modules = ("imageio_ffmpeg",)
-        if not ffprobe:
+        if not ffprobe or script == "fast_media.py":
             modules += ("av",)
     elif script == "transcribe_dialogue.py":
         modules = ("faster_whisper", "numpy")
@@ -99,7 +101,7 @@ def python_for(script):
 
 def run_media_tool(script, args, timeout=55):
     process = subprocess.run(
-        [python_for(script), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
+        [python_for(script, args[0] if args else None), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -117,6 +119,28 @@ def probe_edit_media(source):
     if not Path(source).is_absolute():
         raise ValueError("source must be an absolute local file path")
     return run_media_tool("fast_media.py", ["metadata", source])
+
+
+def probe_edit_color(source):
+    if not Path(source).is_absolute():
+        raise ValueError("source must be an absolute local file path")
+    return run_media_tool("dji_capture_color.py", [source])
+
+
+def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
+                        dlog_lut=None, auto_dlog=True):
+    if not (Path(source).is_absolute() and Path(output).is_absolute()):
+        raise ValueError("Provide absolute source and output paths")
+    args = ["segment", source, output, "--start", str(start), "--encoder", encoder]
+    if duration is not None:
+        args += ["--duration", str(duration)]
+    if cache is not None:
+        args += ["--cache", cache]
+    if dlog_lut is not None:
+        args += ["--dlog-lut", dlog_lut]
+    if not auto_dlog:
+        args.append("--no-auto-dlog")
+    return run_media_tool("fast_media.py", args, timeout=600)
 
 
 def align_timeline(
@@ -183,12 +207,14 @@ def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
 
 
-def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None):
+def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True):
     args = [
         "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
     ]
     if dlog_lut is not None:
         args += ["--dlog-lut", dlog_lut]
+    if not auto_dlog:
+        args.append("--no-auto-dlog")
     return run_media_tool("rough_cut.py", args, timeout=240)
 
 

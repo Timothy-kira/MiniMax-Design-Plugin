@@ -533,7 +533,44 @@ def output_path(path, sources, suffix=".mp4"):
     return target
 
 
+def segment_cache_paths(args, routes, deps, target, faststart, lut):
+    # Source pixels, cue files, encoder settings and the local software build define a clean segment.
+    # Styled text can depend on installed fonts, so it is deliberately outside this cache.
+    cache_paths = {}
+    if args.cache and not args.ass:
+        args.cache.mkdir(parents=True, exist_ok=True)
+        stat = Path(shutil.which(ffmpeg()) or ffmpeg()).stat()
+        payload = [
+            2,
+            [
+                (str(p), digest(p, args.cache, getattr(args, "fingerprint", "strict")))
+                for p in deps
+            ],
+            args.start,
+            args.duration,
+            args.fps,
+            ffmpeg(),
+            stat.st_size,
+            stat.st_mtime_ns,
+        ]
+        if not faststart:
+            payload.append("mdat-first")
+        if lut is not None:
+            payload.append(["dlog-to-rec709-8bit", lut["sha256"]])
+        for route in routes:
+            encoding = [*payload, list(route.output_args)]
+            if route.input_args or route.video_filter:
+                encoding.extend([route.input_args, route.video_filter])
+            key = hashlib.sha256(json.dumps(encoding).encode()).hexdigest()
+            cache_paths[route] = args.cache / (key + ".mp4")
+        if any(path.resolve() == target for path in cache_paths.values()):
+            raise ValueError("Output must be outside the cache entry")
+    return cache_paths
+
+
 def segment(args):
+    from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut
+
     if not math.isfinite(args.start) or args.start < 0:
         raise ValueError("--start must be finite and nonnegative")
     if args.duration is not None and (
@@ -561,40 +598,23 @@ def segment(args):
         if args.ass and args.cues
         else ("subtitle" if args.ass else "overlay" if args.cues else "picture")
     )
-    routes, calibration = encoder_routes(
-        args.encoder, source, workload, duration=args.duration, start=args.start
-    )
-    # Source pixels, cue files, encoder settings and the local software build define a clean segment.
-    # Styled text can depend on installed fonts, so it is deliberately outside this cache.
-    cache_paths = {}
-    if args.cache and not args.ass:
-        args.cache.mkdir(parents=True, exist_ok=True)
-        stat = Path(shutil.which(ffmpeg()) or ffmpeg()).stat()
-        payload = [
-            2,
-            [
-                (str(p), digest(p, args.cache, getattr(args, "fingerprint", "strict")))
-                for p in deps
-            ],
-            args.start,
-            args.duration,
-            args.fps,
-            ffmpeg(),
-            stat.st_size,
-            stat.st_mtime_ns,
-        ]
-        if not faststart:
-            payload.append("mdat-first")
-        for route in routes:
-            encoding = [*payload, list(route.output_args)]
-            if route.input_args or route.video_filter:
-                encoding.extend([route.input_args, route.video_filter])
-            key = hashlib.sha256(json.dumps(encoding).encode()).hexdigest()
-            cache_paths[route] = args.cache / (key + ".mp4")
-        if any(path.resolve() == target for path in cache_paths.values()):
-            raise ValueError("Output must be outside the cache entry")
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         stage = Path(stage)
+        auto_dlog = not getattr(args, "no_auto_dlog", False)
+        capture, lut, action = prepare_lut(
+            source, stage, explicit=getattr(args, "dlog_lut", None),
+            enabled=auto_dlog,
+        )
+        if auto_dlog and capture["profile"] == "d-log" and lut is None:
+            raise ValueError(
+                f"Confirmed D-Log source cannot be rendered without a verified Rec.709 LUT ({action}): {source}. "
+                "Provide the matching official LUT with --dlog-lut."
+            )
+        color = {"capture_color": capture, "color_action": action, "dlog_lut": lut}
+        routes, calibration = encoder_routes(
+            args.encoder, source, workload, duration=args.duration, start=args.start
+        )
+        cache_paths = segment_cache_paths(args, routes, deps, target, faststart, lut)
         result = stage / "render.mp4"
         for route, cached in cache_paths.items():
             if cached.is_file() and cached.stat().st_size:
@@ -607,11 +627,17 @@ def segment(args):
                     "cache": "hit",
                     "attempts": [],
                     "calibration": calibration,
+                    **color,
                 }
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
+        grade = (
+            f",{LUT_FILTER},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+            if lut is not None else ""
+        )
         vf = (
             "[0:v:0]setpts=PTS-STARTPTS"
+            + grade
             + ("," + subtitle_filter("subtitle.ass") if args.ass else "")
             + "[base]"
         )
@@ -622,8 +648,13 @@ def segment(args):
         for i, route in enumerate(routes):
             graph = [vf, *steps]
             output_label = label
-            if route.video_filter:
-                graph.append(f"[{label}]{route.video_filter[1:]}[encoded]")
+            frame_metadata = (
+                ",setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+                if lut is not None else ""
+            )
+            route_filters = frame_metadata + route.video_filter
+            if route_filters:
+                graph.append(f"[{label}]{route_filters[1:]}[encoded]")
                 output_label = "encoded"
             try:
                 transcode(
@@ -643,6 +674,7 @@ def segment(args):
                             else []
                         ),
                         *route.output_args,
+                        *(REC709_TAGS if lut is not None else []),
                         *(["-movflags", "+faststart"] if faststart else []),
                         str(result),
                     ],
@@ -679,6 +711,7 @@ def segment(args):
         "cache": "stored" if cached else "off",
         "attempts": attempts,
         "calibration": calibration,
+        **color,
     }
 
 
@@ -866,6 +899,10 @@ def main():
     render.add_argument("output", type=Path)
     render.add_argument("--start", type=float, default=0)
     render.add_argument("--duration", type=float)
+    render.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
+    render.add_argument(
+        "--no-auto-dlog", action="store_true", help="turn off automatic source D-Log conversion",
+    )
     render.add_argument("--ass", type=Path)
     render.add_argument("--cues", type=Path)
     render.add_argument("--fps", help="overlay frame rate, such as 24000/1001")

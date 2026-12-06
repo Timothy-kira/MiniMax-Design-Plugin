@@ -1,0 +1,61 @@
+"""Use the verified capture profile to select and stage a local LUT."""
+
+import os
+from pathlib import Path
+import shutil
+
+from dji_capture_color import detect_capture_color
+from media_index import digest
+
+
+LUT_NAME = "source-to-rec709.cube"
+LUT_FILTER = f"scale=out_range=full,format=gbrp16le,lut3d=file={LUT_NAME}"
+REC709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709",
+               "-color_trc", "bt709", "-color_range", "tv"]
+_POCKET4_NAME = "DJI OSMO Pocket 4 D-Log to Rec.709 V1.0.cube"
+_POCKET4_SHA256 = "ca8bc7d3bf382512ed9501137c8b88d1829ae9b22a84965d7d2e1339f615de72"
+
+
+def snapshot(source):
+    info = source.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def stage_lut(value, directory, expected=None):
+    lut = Path(value).expanduser()
+    if not lut.is_absolute() or not lut.is_file() or lut.suffix.lower() != ".cube":
+        raise ValueError("The D-Log LUT must be an existing absolute .cube file")
+    lut = lut.resolve(strict=True)
+    frozen = snapshot(lut)
+    staged = directory / LUT_NAME
+    shutil.copyfile(lut, staged)
+    sha = digest(staged)
+    if snapshot(lut) != frozen or (expected is not None and sha != expected):
+        raise ValueError("D-Log LUT changed since frame review; review the current LUT first")
+    return {"path": str(lut), "sha256": sha}
+
+
+def prepare_lut(source, stage, explicit=None, enabled=True):
+    try:
+        capture = detect_capture_color(source)
+    except ModuleNotFoundError as error:
+        if error.name != "av":
+            raise
+        capture = {"source": str(source), "profile": "unknown", "model": None, "firmware": None,
+                   "evidence": {"reason": "pyav_unavailable"}}
+    if explicit is not None:
+        return capture, stage_lut(explicit, stage), "explicit"
+    if not enabled:
+        return capture, None, "disabled"
+    if capture["profile"] != "d-log":
+        return capture, None, "unchanged"
+    if (capture["model"], capture["firmware"]) != ("Osmo Pocket 4", "01.03.10.05"):
+        return capture, None, "unsupported_official_lut"
+    default = Path.home() / ".minimax-design" / "luts"
+    official = Path(os.environ.get("MINIMAX_DESIGN_LUT_DIR") or default).expanduser().resolve() / _POCKET4_NAME
+    if not official.is_file():
+        return capture, None, "official_lut_missing"
+    staged = stage_lut(official, stage)
+    if staged["sha256"] != _POCKET4_SHA256:
+        return capture, None, "official_lut_hash_mismatch"
+    return capture, staged, "automatic"

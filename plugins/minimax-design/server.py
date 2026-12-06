@@ -113,7 +113,7 @@ def main():
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
                 "concat_segments", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
-                "preview_rough_cut", "confirm_rough_cut",
+                "preview_rough_cut", "confirm_rough_cut", "render_edit_segment",
             }:
                 media_edits.submit(respond, packet)
             elif is_local_read(packet):

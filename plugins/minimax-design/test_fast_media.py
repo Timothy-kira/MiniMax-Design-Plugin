@@ -541,6 +541,71 @@ class FastMediaTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), previous)
         self.cli("segment", self.video, self.video, ok=False)
 
+    def test_segment_grades_source_before_overlay_and_keys_cache_by_lut_content(self):
+        output = self.base / "segment.mp4"
+        cache = self.base / "cache"
+        lut = self.base / "测试 look's (blue).cube"
+        blue_lut = b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8
+        lut.write_bytes(blue_lut)
+
+        def render(*options):
+            return self.cli(
+                "segment", self.video, output, "--encoder", "libx264",
+                "--duration", "0.4", "--cache", cache, *options,
+            )
+
+        def rgb(x, y):
+            samples = self.ff(
+                "-i", output, "-vf", f"crop=4:4:{x}:{y}", "-frames:v", "1",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            )
+            return tuple(sum(samples[i::3]) // 16 for i in range(3))
+
+        normal = render()
+        self.assertEqual((normal["cache"], normal["color_action"], normal["dlog_lut"]),
+                         ("stored", "unchanged", None))
+        ungraded_bytes = output.read_bytes()
+        self.assertEqual(render("--no-auto-dlog")["cache"], "hit")
+        self.assertEqual(output.read_bytes(), ungraded_bytes)
+        first = render("--dlog-lut", lut)
+        self.assertEqual((first["cache"], first["color_action"]), ("stored", "explicit"))
+        self.assertNotEqual(output.read_bytes(), ungraded_bytes)
+        r, g, b = rgb(40, 40)
+        self.assertLess(max(r, g), 12)
+        self.assertGreater(b, 245)
+        hit = render("--dlog-lut", lut)
+        self.assertEqual(hit["cache"], "hit")
+        for key in ("capture_color", "color_action", "dlog_lut"):
+            self.assertEqual(hit[key], first[key])
+
+        lut.write_bytes(b"LUT_3D_SIZE 2\n" + b"0 1 0\n" * 8)
+        changed = render("--dlog-lut", lut)
+        self.assertEqual(changed["cache"], "stored")
+        self.assertNotEqual(changed["dlog_lut"]["sha256"], first["dlog_lut"]["sha256"])
+        r, g, b = rgb(40, 40)
+        self.assertLess(max(r, b), 12)
+        self.assertGreater(g, 245)
+
+        lut.write_bytes(blue_lut)
+        graphic = self.base / "red.png"
+        self.ff("-f", "lavfi", "-i", "color=red:s=20x20", "-frames:v", "1", "-threads", "1", graphic)
+        cues = self.base / "cues.json"
+        cues.write_text(json.dumps([{"path": graphic.name, "start": 0, "end": 0.4}]), encoding="utf8")
+        render("--dlog-lut", lut, "--cues", cues, "--fps", "24")
+        r, g, b = rgb(8, 8)
+        self.assertGreater(r, 220)
+        self.assertLess(max(g, b), 30)
+        r, g, b = rgb(40, 40)
+        self.assertLess(max(r, g), 12)
+        self.assertGreater(b, 245)
+        if av is not None:
+            with av.open(str(output)) as media:
+                codec = media.streams.video[0].codec_context
+                self.assertEqual(
+                    (codec.format.name, codec.colorspace, codec.color_primaries, codec.color_trc, codec.color_range),
+                    ("yuv420p", 1, 1, 1, 1),
+                )
+
     def test_ass_revisions_burn_at_their_own_times(self):
         ass = self.base / "replace captions.ass"
         output = self.base / "captioned.mp4"
