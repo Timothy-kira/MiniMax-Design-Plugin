@@ -13,14 +13,9 @@ from types import SimpleNamespace
 import av
 from PIL import Image, ImageDraw, ImageOps
 
+from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, snapshot, stage_lut
 from fast_media import decoded_index, frames, transcode
 from media_index import digest
-
-
-LUT_NAME = "source-to-rec709.cube"
-LUT_FILTER = f"scale=out_range=full,format=gbrp16le,lut3d=file={LUT_NAME}"
-REC709_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709",
-               "-color_trc", "bt709", "-color_range", "tv"]
 
 
 def absolute(value):
@@ -28,24 +23,6 @@ def absolute(value):
     if not path.is_absolute():
         raise ValueError("Use absolute paths for the original and edit folders")
     return path.resolve()
-
-
-def snapshot(source):
-    info = source.stat()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def _stage_lut(value, directory, expected=None):
-    lut = absolute(value)
-    if not lut.is_file() or lut.suffix.lower() != ".cube":
-        raise ValueError("The D-Log LUT must be an existing absolute .cube file")
-    frozen = snapshot(lut)
-    staged = directory / LUT_NAME
-    shutil.copyfile(lut, staged)
-    sha = digest(staged)
-    if snapshot(lut) != frozen or (expected is not None and sha != expected):
-        raise ValueError("D-Log LUT changed since frame review; review the current LUT first")
-    return {"path": str(lut), "sha256": sha}
 
 
 def write_json(path, value):
@@ -105,7 +82,7 @@ def _contact_sheets(review, windows):
     return sheets
 
 
-def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None):
+def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True):
     source = absolute(source)
     edit = absolute(edit_directory)
     if not source.is_file() or source.is_relative_to(edit):
@@ -120,7 +97,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
         sha = digest(source)
         with tempfile.TemporaryDirectory(dir=review) as scratch:
             scratch = Path(scratch)
-            lut = _stage_lut(dlog_lut, scratch) if dlog_lut is not None else None
+            capture, lut, color_action = prepare_lut(source, scratch, dlog_lut, auto_dlog)
             cache = scratch / "index"
             index = decoded_index(source, cache, scratch, "strict", source_sha256=sha)
             _, unit, pts = index
@@ -150,6 +127,7 @@ def preview(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=
             "requested": {"start": float(start), "end": float(end), "radius": float(radius)},
             "windows": windows, "contact_sheets": _contact_sheets(review, windows),
             "out_point": "last retained frame, inclusive",
+            "capture_color": capture, "color_action": color_action,
         }
         if lut is not None:
             details["dlog_lut"] = lut
@@ -274,7 +252,7 @@ def confirm(receipt, start_frame, end_frame, user_request):
         stage.mkdir()
         lut = details.get("dlog_lut")
         if lut is not None:
-            lut = _stage_lut(lut["path"], temporary, expected=lut["sha256"])
+            lut = stage_lut(lut["path"], temporary, expected=lut["sha256"])
         video, audio = _render(source, stage / "rough-cut.mp4", first, last, start, stop,
                                lut_dir=temporary if lut else None)
         if snapshot(source) != original:
@@ -297,6 +275,9 @@ def confirm(receipt, start_frame, end_frame, user_request):
         }
         if lut is not None:
             project["rough_cut"]["dlog_lut"] = lut
+        if "capture_color" in details:
+            project["rough_cut"]["capture_color"] = details["capture_color"]
+            project["rough_cut"]["color_action"] = details["color_action"]
         write_json(stage / "edit-project.json", project)
         stage.rename(finished)
     cleanup = _cleanup_review(receipt.parent, details)
@@ -306,6 +287,9 @@ def confirm(receipt, start_frame, end_frame, user_request):
               "in_seconds": span["in"], "out_seconds_exclusive": span["out"], "cleanup": cleanup}
     if lut is not None:
         result["dlog_lut"] = lut
+    if "capture_color" in details:
+        result["capture_color"] = details["capture_color"]
+        result["color_action"] = details["color_action"]
     return result
 
 
@@ -320,6 +304,8 @@ def main():
     inspect.add_argument("--radius", type=float, default=0.2)
     inspect.add_argument("--width", type=int, default=640)
     inspect.add_argument("--dlog-lut")
+    inspect.add_argument("--no-auto-dlog", dest="auto_dlog", action="store_false",
+                         help="Keep the recorded color unless a LUT is explicitly provided")
     apply = commands.add_parser("confirm")
     apply.add_argument("receipt")
     apply.add_argument("start_frame", type=int)

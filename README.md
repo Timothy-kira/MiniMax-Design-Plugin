@@ -2,6 +2,8 @@
 
 面向 **Antigravity**、**Codex** 与 **MiniMax Code** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。
 
+本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
+
 
 ## 0.1.41 的读取与剪辑
 
@@ -16,6 +18,7 @@
 - 用 `align_edit_timeline` 将已确认的对白与 BGM 时间对齐到新版剪点。同一首歌连续拼接时移除接缝处的分段淡化。字幕可一次烧录并直拷原音轨，再批量抽取字幕边界供验收。[本地媒体工具用法](plugins/minimax-design/skills/edit-from-source/references/fast-media.md)
 - 按日期导入原片时，用 `scan_device_media` 查看已挂载的相机、读卡器或素材目录各天的素材，再用 `import_device_media` 导入已选日期。指定设备名称时，按「设备/原片/日期」归档，并在「设备/剪辑」保存后续剪辑。重复内容复用已有文件，同名的不同片段分别保存。
 - 粗剪时用 `preview_rough_cut` 给出大致入点和出点，每个点默认前后各取 0.2 秒的所有呈现帧。用户选定帧号后，用 `confirm_rough_cut` 输出本地 MP4 和绑定原片的剪辑工程，并清理本次选帧图片。已确认的 D-Log 原片可在预览时指定匹配的本地 LUT，导出自动沿用同一份 LUT。
+- 用 `probe_edit_color` 核对已验证的 Pocket 4 录制模式。识别到指定固件的 D-Log 且本地官方 LUT 可用时，粗剪和 `render_edit_segment` 会自动还原至 Rec.709。混剪时先逐段渲染，再拼接并合入音轨。其他模式保持原色；已确认的其他对数录制模式可手动指定匹配 LUT。
 - 本地加字幕时，`export_edit_subtitles` 读取已编校的 ASS，生成带字幕的新文件。需要记录用户对确切字幕字节的审核时，使用 `approve_subtitle_export` 和 `burn_approved_subtitles`。
 - 分镜修改可用 `sync_markdown_storyboard` 核对母稿和现行分段的对应镜头，预览指定镜头的修改并同步写回。各段沿用自己的时间码和素材编号。
 

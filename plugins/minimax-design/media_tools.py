@@ -58,9 +58,11 @@ def media_python(required):
 
 def python_for(script):
     modules = ()
+    if script == "dji_capture_color.py":
+        return media_python(("av",))
     if script == "transcribe_dialogue.py":
         modules = ("faster_whisper", "numpy")
-    elif script == "burn_subtitles.py":
+    elif script in {"burn_subtitles.py", "fast_media.py"}:
         ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
         ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
         if not ffmpeg:
@@ -68,7 +70,7 @@ def python_for(script):
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
-        if not ffprobe:
+        if not ffprobe or script == "fast_media.py":
             modules += ("av",)
     elif script == "h3_edit_cli.py":
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
@@ -109,6 +111,28 @@ def run_media_tool(script, args, timeout=55):
             message[-1] if message else f"Local media tool exited {process.returncode}"
         )
     return json.loads(process.stdout)
+
+
+def probe_edit_color(source):
+    if not Path(source).is_absolute():
+        raise ValueError("source must be an absolute local file path")
+    return run_media_tool("dji_capture_color.py", [source])
+
+
+def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
+                        dlog_lut=None, auto_dlog=True):
+    if not (Path(source).is_absolute() and Path(output).is_absolute()):
+        raise ValueError("Provide absolute source and output paths")
+    args = ["segment", source, output, "--start", str(start), "--encoder", encoder]
+    if duration is not None:
+        args += ["--duration", str(duration)]
+    if cache is not None:
+        args += ["--cache", cache]
+    if dlog_lut is not None:
+        args += ["--dlog-lut", dlog_lut]
+    if not auto_dlog:
+        args.append("--no-auto-dlog")
+    return run_media_tool("fast_media.py", args, timeout=600)
 
 
 def align_timeline(
@@ -175,12 +199,14 @@ def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
 
 
-def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None):
+def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None, auto_dlog=True):
     args = [
         "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
     ]
     if dlog_lut is not None:
         args += ["--dlog-lut", dlog_lut]
+    if not auto_dlog:
+        args.append("--no-auto-dlog")
     return run_media_tool("rough_cut.py", args, timeout=240)
 
 

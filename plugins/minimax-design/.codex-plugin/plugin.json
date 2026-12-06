@@ -1,7 +1,7 @@
 {
   "name": "minimax-design",
   "version": "0.1.58",
-  "description": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。",
+  "description": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。 支持按设备和日期去重导入、绑定原片逐帧粗剪，并在混剪拼接前自动识别和还原已验证的 Pocket 4 D-Log 素材。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
@@ -9,7 +9,7 @@
     "category": "Productivity",
     "logo": "./design-icon.png",
     "composerIcon": "./design-icon.png",
-    "shortDescription": "短剧剧本与分镜提示词、角色与场景参考、Colab 视频生成和本地剪辑",
-    "longDescription": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。"
+    "shortDescription": "短剧剧本与分镜提示词、角色与场景参考、Colab 视频生成和本地剪辑、设备素材归档与 D-Log 还原",
+    "longDescription": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。 支持按设备和日期去重导入、绑定原片逐帧粗剪，并在混剪拼接前自动识别和还原已验证的 Pocket 4 D-Log 素材。"
   }
 }

@@ -173,12 +173,24 @@ expose("match_edit_clip", media_tools.match_clip,
 expose("preview_rough_cut", media_tools.preview_rough_cut,
        "Export every original presentation frame in two windows around approximate cut points in seconds. "
        "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "
-       "to a separate local edit directory. Show the frames to the user for selection. For confirmed D-Log footage, "
-       "pass the matching local Rec.709 .cube LUT once; the confirmed export will reuse the same LUT.",
+       "to a separate local edit directory. Show the frames to the user for selection. Verified DJI Pocket 4 D-Log "
+       "uses the installed official LUT automatically. The optional dlog_lut specifies a matching LUT explicitly; "
+       "the confirmed export reuses the exact LUT bound during preview. Set auto_dlog=false to retain recorded color.",
        {"source": STR, "edit_directory": STR, "start": NUM, "end": NUM,
         "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
         "width": {"type": "integer", "minimum": 64, "maximum": 1920},
-        "dlog_lut": STR}, ["source", "edit_directory", "start", "end"])
+        "dlog_lut": STR, "auto_dlog": BOOL}, ["source", "edit_directory", "start", "end"])
+expose("probe_edit_color", media_tools.probe_edit_color,
+       "Read the original file's capture color mode. Recognizes verified DJI Pocket 4 firmware and its metadata "
+       "signatures; unverified files return unknown. Does not edit or export media.",
+       {"source": STR}, ["source"])
+expose("render_edit_segment", media_tools.render_edit_segment,
+       "Render one silent picture segment from an original before assembling a mixed edit. "
+       "Automatically restore verified D-Log with the matched local LUT before encoding; normal, unknown, "
+       "and previously rendered sources keep their color. Set auto_dlog=false to preserve the recording color "
+       "or pass an explicit matching .cube for other confirmed Log sources. Mix the original audio separately.",
+       {"source": STR, "output": STR, "start": NUM, "duration": NUM, "cache": STR, "encoder": STR,
+        "dlog_lut": STR, "auto_dlog": BOOL}, ["source", "output"])
 expose("confirm_rough_cut", media_tools.confirm_rough_cut,
        "After the user selects frame numbers from both rough-cut review windows, record their exact request "
        "and render a new local MP4 with the original audio. Both selected frames are retained. "
