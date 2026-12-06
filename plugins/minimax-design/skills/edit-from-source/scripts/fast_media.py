@@ -216,14 +216,14 @@ def encoder_routes(
     )
 
 
-def decoded_index(source, cache, stage, fingerprint):
+def decoded_index(source, cache, stage, fingerprint, *, source_sha256=None):
     # Presentations with B frames, edit lists or VFR cannot be indexed by packet ordinal.
     binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
     stat = binary.stat()
     key = json.dumps(
         [
             1,
-            digest(source, cache, fingerprint),
+            source_sha256 if source_sha256 is not None else digest(source, cache, fingerprint),
             str(binary),
             stat.st_size,
             stat.st_mtime_ns,
@@ -296,7 +296,8 @@ def decoded_index(source, cache, stage, fingerprint):
     return "decoded-index", Fraction(scale), stamps
 
 
-def write_frames(source, pattern, select, width, count, before=()):
+def write_frames(source, pattern, select, width, count, before=(), *, image_filter=None, filter_cwd=None):
+    graph = ",".join(item for item in (select, image_filter, f"scale='min(iw,{width})':-1") if item)
     transcode(
         [
             *before,
@@ -305,7 +306,7 @@ def write_frames(source, pattern, select, width, count, before=()):
             "-map",
             "0:v:0",
             "-vf",
-            f"{select},scale='min(iw,{width})':-1",
+            graph,
             "-an",
             "-fps_mode",
             "vfr",
@@ -314,12 +315,13 @@ def write_frames(source, pattern, select, width, count, before=()):
             "-threads",
             str(min(count, cpu_threads())),
             str(pattern),
-        ]
+        ],
+        cwd=filter_cwd,
     )
 
 
-def seek_frames(source, stage, wanted, width, cache, fingerprint):
-    route, unit, pts = decoded_index(source, cache, stage, fingerprint)
+def seek_frames(source, stage, wanted, width, cache, fingerprint, *, index_data=None, frame_options=None):
+    route, unit, pts = index_data if index_data is not None else decoded_index(source, cache, stage, fingerprint)
     if wanted[-1] >= len(pts):
         return route, []
     groups = []
@@ -343,6 +345,7 @@ def seek_frames(source, stage, wanted, width, cache, fingerprint):
             width,
             len(group),
             before,
+            **(frame_options or {}),
         )
         batch = sorted(stage.glob(f"seek-{i}-*.png"))
         if len(batch) != len(group):
@@ -361,6 +364,10 @@ def frames(args):
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
     route = "sequential"
+    frame_options = {
+        "image_filter": getattr(args, "image_filter", None),
+        "filter_cwd": getattr(args, "filter_cwd", None),
+    }
     with tempfile.TemporaryDirectory(dir=parent) as work:
         stage = Path(work)
         files = None
@@ -373,6 +380,8 @@ def frames(args):
                     args.width,
                     args.index,
                     getattr(args, "fingerprint", "strict"),
+                    index_data=getattr(args, "index_data", None),
+                    frame_options=frame_options,
                 )
             except (RuntimeError, ValueError):
                 # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
@@ -385,6 +394,7 @@ def frames(args):
                 f"select='{expr}'",
                 args.width,
                 len(wanted),
+                **frame_options,
             )
             files = sorted(stage.glob("[0-9]*.png"))
         if len(files) != len(wanted):
