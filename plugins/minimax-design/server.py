@@ -87,7 +87,7 @@ def main():
           ThreadPoolExecutor(max_workers=1) as design_reads,
           ThreadPoolExecutor(max_workers=1) as batches,
           ThreadPoolExecutor(max_workers=3) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
-          ThreadPoolExecutor(max_workers=1) as media_edits):
+          ThreadPoolExecutor(max_workers=1) as media_edits, ThreadPoolExecutor(max_workers=1) as imports):
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -102,15 +102,18 @@ def main():
             if packet.get("method") != "tools/call":
                 respond(packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
-                "find_local_assets", "clear_local_asset_index", "upsert_audio_assets"
+                "find_local_assets", "clear_local_asset_index", "upsert_audio_assets", "scan_device_media"
             }:
                 asset_reads.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":
                 batches.submit(respond, packet)
+            elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "import_device_media":
+                imports.submit(respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
                 "concat_segments", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
+                "preview_rough_cut", "confirm_rough_cut",
             }:
                 media_edits.submit(respond, packet)
             elif is_local_read(packet):

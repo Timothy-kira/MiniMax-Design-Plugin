@@ -6,6 +6,7 @@ import audio_library
 import cleanup_tools
 import colab_workflow
 import controller
+import device_import
 import editorial_tools
 import episode_index
 import h3_posts
@@ -204,6 +205,21 @@ expose("match_edit_clip", media_tools.match_clip,
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
        {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
+expose("preview_rough_cut", media_tools.preview_rough_cut,
+       "Export every original presentation frame in two windows around approximate cut points in seconds. "
+       "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "
+       "to a separate local edit directory. Show the frames to the user for selection. For confirmed D-Log footage, "
+       "pass the matching local Rec.709 .cube LUT once; the confirmed export will reuse the same LUT.",
+       {"source": STR, "edit_directory": STR, "start": NUM, "end": NUM,
+        "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
+        "width": {"type": "integer", "minimum": 64, "maximum": 1920},
+        "dlog_lut": STR}, ["source", "edit_directory", "start", "end"])
+expose("confirm_rough_cut", media_tools.confirm_rough_cut,
+       "After the user selects frame numbers from both rough-cut review windows, record their exact request "
+       "and render a new local MP4 with the original audio. Both selected frames are retained. "
+       "Writes an edit project bound to the original SHA-256.",
+       {"receipt": STR, "start_frame": INT, "end_frame": INT, "user_request": STR},
+       ["receipt", "start_frame", "end_frame", "user_request"])
 expose("upsert_audio_assets", audio_library.upsert_audio_assets,
        "Register existing local BGM and sound effects in an edit-audio-library.json file. "
        "Each asset needs an absolute path and kind (bgm or sfx), with optional title, artist, origin, tags and absolute stream index. "
@@ -284,6 +300,19 @@ expose("export_edit_subtitles", media_tools.export_subtitles,
         "music_icon": MUSIC_ICON},
        ["source", "ass", "output", "user_request"])
 
+expose("scan_device_media", device_import.scan_device_media,
+       "Read an explicit mounted camera, card or media directory. List supported originals, sizes, "
+       "and date totals before choosing what to import. Pass dates as YYYY-MM-DD to narrow results. "
+       "Does not copy or modify media.",
+       {"source": STR, "dates": TEXT_LIST}, ["source"])
+expose("import_device_media", device_import.import_device_media,
+       "Copy original media from an explicit mounted camera, card or media folder to a local project folder. "
+       "Recursively find media and skip exact copies already in the destination or imported earlier in the batch. "
+       "Specify a device label to group under destination/device/原片/YYYY-MM-DD and create a sibling 剪辑 directory. "
+       "Uses the DJI filename recording date when available and last modified date otherwise. "
+       "Supply dates in YYYY-MM-DD format to copy only the chosen dates. "
+       "Returns local paths, keeps different clips with the same name, and leaves source media intact.",
+       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST}, ["source", "destination"])
 expose("find_local_assets", local_assets.search,
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
        "Use scanned_at/refresh_recommended to assess freshness. Raise scan budgets for large roots or select a subfolder. "

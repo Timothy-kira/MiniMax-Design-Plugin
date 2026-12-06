@@ -78,6 +78,8 @@ def python_for(script):
             modules = ("av",)
         if not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
             modules += ("imageio_ffmpeg",)
+    elif script == "rough_cut.py":
+        modules = ("av", "PIL")
     elif script == "locate_source_clip.py":
         modules = ("numpy",)
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
@@ -179,6 +181,21 @@ def align_timeline(
 
 def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
+
+
+def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None):
+    args = [
+        "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
+    ]
+    if dlog_lut is not None:
+        args += ["--dlog-lut", dlog_lut]
+    return run_media_tool("rough_cut.py", args, timeout=240)
+
+
+def confirm_rough_cut(receipt, start_frame, end_frame, user_request):
+    return run_media_tool("rough_cut.py", [
+        "confirm", receipt, str(start_frame), str(end_frame), f"--user-request={user_request}",
+    ], timeout=600)
 
 
 def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None, music_icon=None):
