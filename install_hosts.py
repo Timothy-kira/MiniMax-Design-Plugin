@@ -123,7 +123,17 @@ def merge_host_file(name, base, release, local):
     if actual == old:
         result = new
     elif name.endswith(".json"):
-        merged = merge_json(json.loads(old), json.loads(new), json.loads(actual))
+        previous_manifest, release_manifest, local_manifest = map(json.loads, (old, new, actual))
+        if name == ".minimax-plugin/plugin.json":
+            previous_skills = previous_manifest.get("skills")
+            release_skills = release_manifest.get("skills")
+            local_skills = local_manifest.get("skills")
+            if all(isinstance(skills, list) for skills in (previous_skills, release_skills, local_skills)):
+                removed = [skill for skill in previous_skills if skill not in release_skills]
+                if removed and [skill for skill in previous_skills if skill not in removed] == release_skills:
+                    local_manifest["skills"] = [skill for skill in local_skills if skill not in removed]
+                    previous_manifest["skills"] = release_skills
+        merged = merge_json(previous_manifest, release_manifest, local_manifest)
         result = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode()
     elif name.endswith((".md", ".py")) and shutil.which("git"):
         with tempfile.TemporaryDirectory(prefix="minimax-design-merge-") as folder:

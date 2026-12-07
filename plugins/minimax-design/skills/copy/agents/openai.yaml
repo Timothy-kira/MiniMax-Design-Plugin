@@ -1,4 +1,0 @@
-interface:
-  display_name: "分镜复刻"
-  short_description: "逐镜看原片，拆解光色、运镜、剪点与声音，写成可直接使用的复刻分镜"
-  default_prompt: "用 $copy 看这段视频，按原片顺序拆镜，把我要复刻的手法写成一版可独立使用的分镜提示词。"

@@ -95,6 +95,25 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(set(warm["changed_files"].values()), {0})
         self.assertEqual(len(calls), 1)
 
+    def test_release_skill_removal_preserves_local_skill_list_edits(self):
+        name = ".minimax-plugin/plugin.json"
+        base_skills = ["skills/copy/SKILL.md", "skills/star-entrance/SKILL.md", "skills/camera-movement/SKILL.md"]
+        local_skills = ["skills/local/SKILL.md", base_skills[0], base_skills[2]]
+        for path, skills in (
+            (self.previous / installers.PLUGIN / name, base_skills),
+            (self.release / installers.PLUGIN / name, base_skills[1:]),
+            *((target / name, local_skills) for target in self.targets),
+        ):
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["skills"] = skills
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        self.deploy(lambda *_: None)
+        for target in self.targets:
+            manifest = json.loads((target / name).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["skills"], ["skills/local/SKILL.md", base_skills[2]])
+            self.assertEqual(manifest["version"], "0.1.46")
+
     def test_failed_codex_registration_rolls_back_three_hosts(self):
         prior = [installers.read_package(target) for target in self.targets]
 
