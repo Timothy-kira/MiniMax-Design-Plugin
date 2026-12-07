@@ -114,6 +114,17 @@ class HostInstallTests(unittest.TestCase):
             self.assertEqual(manifest["skills"], ["skills/local/SKILL.md", base_skills[2]])
             self.assertEqual(manifest["version"], "0.1.46")
 
+    def test_appended_release_skills_preserve_host_selection(self):
+        name = ".minimax-plugin/plugin.json"
+        def manifest(skills):
+            return json.dumps({"skills": skills}).encode()
+
+        merged = installers.merge_host_file(
+            name, manifest(["star", "camera"]), manifest(["star", "camera", "fight", "audio"]),
+            manifest(["local", "camera", "audio"]),
+        )
+        self.assertEqual(json.loads(merged)["skills"], ["local", "camera", "audio", "fight"])
+
     def test_failed_codex_registration_rolls_back_three_hosts(self):
         prior = [installers.read_package(target) for target in self.targets]
 

@@ -133,6 +133,10 @@ def merge_host_file(name, base, release, local):
                 if removed and [skill for skill in previous_skills if skill not in removed] == release_skills:
                     local_manifest["skills"] = [skill for skill in local_skills if skill not in removed]
                     previous_manifest["skills"] = release_skills
+                elif release_skills[:len(previous_skills)] == previous_skills:
+                    appended = release_skills[len(previous_skills):]
+                    local_manifest["skills"] = local_skills + [skill for skill in appended if skill not in local_skills]
+                    previous_manifest["skills"] = release_skills
         merged = merge_json(previous_manifest, release_manifest, local_manifest)
         result = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode()
     elif name.endswith((".md", ".py")) and shutil.which("git"):
