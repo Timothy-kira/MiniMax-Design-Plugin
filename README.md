@@ -107,6 +107,8 @@ return (cards.data?.items ?? JSON.parse(cards.output)).map(card => card.id)
 
 原生 H3 默认每个片段生成三个不同 seed 的候选，使用同一台 GPU。用 `takes: 1` 或 `takes: 2` 可覆盖本次。设置 `continuation: "previous_tail"` 时，每个候选只接自己的上一段。状态里的 `segments` 按 `id` 与下载结果匹配，并记录原 `segment_id` 和候选 `take`。
 
+完整 30 秒横屏 H3 参考生视频默认提交一项 Colab 作业，包含两个各 15 秒的独立提示词。此时省略 `continuation` 会使用 `previous_tail`，也可以显式选 `independent`。接续计划用 `concat_segments` 合并同一 take 的两个原片，按每段 360 帧导出，共 720 帧、30 秒（24 fps）。单段模型卡的时长限制仍适用。
+
 在一次 `plan_video` 调用里用 `segments` 提交 2–8 段。各段独立设置提示词、秒数和可选种子，共享模型卡、LoRA、参考素材、画幅和采样设置。
 
 ```json

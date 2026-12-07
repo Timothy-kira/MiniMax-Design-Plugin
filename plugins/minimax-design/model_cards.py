@@ -424,12 +424,7 @@ def make_plan(root, args, settings):
         raise ValueError("Takes must be an integer from 1 to 3")
     if takes != 1 and (preflight or not card.get("native_h3")):
         raise ValueError("Multiple takes require a native H3 generation")
-    continuation = args.get("continuation", "independent")
-    if continuation not in ("independent", "previous_tail"):
-        raise ValueError("continuation must be independent or previous_tail")
-    if continuation == "previous_tail" and not (
-            is_batch and card.get("native_h3") and card["mode"] in H3_REFERENCE_MODES):
-        raise ValueError("previous_tail requires a batch on the native H3 reference-to-video card")
+    native_reference = card.get("native_h3") and card["mode"] in H3_REFERENCE_MODES
     if is_batch:
         if {"prompt", "seconds"}.intersection(args):
             raise ValueError("Use segment prompts and durations for a batch")
@@ -440,6 +435,13 @@ def make_plan(root, args, settings):
             raise ValueError("A video batch must contain 2 to 8 segments")
     else:
         entries = [{"prompt": args.get("prompt", ""), "seconds": args.get("seconds", 5)}]
+    thirty_second_film = (native_reference and width > height and len(entries) == 2
+                          and all(isinstance(entry, dict) and entry.get("seconds") == 15 for entry in entries))
+    continuation = args.get("continuation", "previous_tail" if thirty_second_film else "independent")
+    if continuation not in ("independent", "previous_tail"):
+        raise ValueError("continuation must be independent or previous_tail")
+    if continuation == "previous_tail" and not (is_batch and native_reference):
+        raise ValueError("previous_tail requires a batch on the native H3 reference-to-video card")
     shots = []
     segment_ids = set()
     for index, entry in enumerate(entries):
@@ -453,6 +455,8 @@ def make_plan(root, args, settings):
             segment_ids.add(segment_id.lower())
         seconds = entry.get("seconds")
         if type(seconds) not in (int, float) or not 1 <= seconds <= ranges["max_seconds"]:
+            if not is_batch and native_reference and width > height and seconds == 30 and ranges["max_seconds"] == 15:
+                raise ValueError("For a 30-second H3 film, submit two 15-second prompts in segments in one Colab plan")
             raise ValueError("Duration or resolution exceeds the selected card's limits")
         seed = entry.get("seed", args.get("seed", 1))
         if type(seed) is not int or not 0 <= seed < 2**64:
@@ -606,6 +610,8 @@ def make_plan(root, args, settings):
             "comfy_revision": card.get("comfy_revision", REVISION), "seconds": frame_count / 24,
             "width": width, "height": height, "candidates": candidates,
             "audio_mode": audio_mode, "continuation": continuation, "takes": takes}
+    if thirty_second_film and continuation == "previous_tail":
+        plan["preserve_edit_duration"] = True
     if is_batch:
         plan["segments"] = [{"id": shot["id"], "frames": shot["frames"], "seconds": shot["frames"] / 24,
                              "edit_frames": shot["edit_frames"],

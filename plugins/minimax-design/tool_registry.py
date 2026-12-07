@@ -103,6 +103,8 @@ expose("plan_video", controller.plan_video,
        "Freeze a local plan with assets, LoRAs and GPU candidates. Choose h3-r2v-1080 for experimental native "
        "1920x1080 landscape delivery with image_1 through image_9 and optional audio_1 through audio_3 references. "
        "Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. "
+       "For a complete 30-second landscape H3 reference film, submit two 15-second segments with separate prompts "
+       "in the same plan. Their default continuation is previous_tail. Join each chosen take with concat_segments. "
        "Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. "
        "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,

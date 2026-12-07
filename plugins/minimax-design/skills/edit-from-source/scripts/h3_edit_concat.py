@@ -32,7 +32,7 @@ def decode_frames(source, probe, indexes):
     return {index: raw[offset * size:(offset + 1) * size] for offset, index in enumerate(indexes)}
 
 
-def inspect_seams(segments, probes):
+def inspect_seams(segments, probes, *, preserve_duration=False):
     pictures = []
     for index, (segment, probe) in enumerate(zip(segments, probes)):
         end = segment["edit_frames"]
@@ -51,7 +51,7 @@ def inspect_seams(segments, probes):
         exact = last == first
         # An exact match surrounded by movement is a single shared seam frame.
         # Retain matches in a still hold, or where the neighbours are unknown.
-        remove = int(exact and end >= 2 and right["edit_frames"] >= 2
+        remove = int(not preserve_duration and exact and end >= 2 and right["edit_frames"] >= 2
                      and a[end - 2] != last and b[1] != first)
         starts.append(remove)
         joins.append({
@@ -179,7 +179,7 @@ def measure_audio_seams(output, joins, total_frames, channels):
         }
 
 
-def concat_segments(segments, output, *, crossfade_ms=0):
+def concat_segments(segments, output, *, crossfade_ms=0, preserve_duration=False):
     """Render a single take directly from its original downloads into a fresh staging file."""
     if len(segments) < 2 or len({segment["take"] for segment in segments}) != 1:
         raise ValueError("Join at least two ordered H3 segments of the same take")
@@ -203,7 +203,7 @@ def concat_segments(segments, output, *, crossfade_ms=0):
     if channels > 2:
         raise ValueError("H3 joins support native mono or stereo audio")
     layout = "mono" if channels == 1 else "stereo"
-    starts, joins = inspect_seams(segments, probes)
+    starts, joins = inspect_seams(segments, probes, preserve_duration=preserve_duration)
     crossfades = select_crossfade(segments, probes, starts, joins, crossfade_ms, layout, channels)
 
     filters, spans = [], []

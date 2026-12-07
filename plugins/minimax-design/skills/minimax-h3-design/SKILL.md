@@ -9,6 +9,8 @@ description: "依据 MiniMax H3 与 MiniMax Design 使用手册，编写视频�
 
 撰写或优化 H3 分镜提示词时，先读取官方 [sd25-pe](../sd25-pe/SKILL.md) 组织镜头、动作、对白和衔接。完成 H3 自检后，按[共用微表情复核流程](../micro-expression-video-generator/SKILL.md#sd25-review)复核人物表演。素材标记、时长和输入规格以 H3 的实际入口为准。参数查询和画布操作沿用各自流程。已有定稿要求直接生成时沿用用户原文。
 
+通过 Colab 生成完整 30 秒横屏 H3 成片时，按[同一 Colab 作业的 30 秒接续流程](../minimax-design-colab/SKILL.md)处理。默认在 15 秒接点组织两份提示词，完成后合成一条 30 秒成片。使用已确认的分镜和素材，保留动作顺序和对白，单独交代后段的接点状态。
+
 ## 按任务读取参考
 
 - 写 H3 提示词、参考素材、首尾帧、声音或视频编辑：[h3-guide.md](references/h3-guide.md)。

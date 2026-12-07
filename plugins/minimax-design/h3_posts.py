@@ -70,7 +70,7 @@ def publish_new(staged, destination):
         os.link(staged, destination)
 
 
-def render_edit(job, digest, operation, segments, output, *, crossfade_ms=0):
+def render_edit(job, digest, operation, segments, output, *, crossfade_ms=0, preserve_duration=False):
     target = Path(output)
     if not target.is_absolute() or target.suffix.lower() != ".mp4":
         raise ValueError("Supply an absolute output path ending in .mp4")
@@ -82,8 +82,10 @@ def render_edit(job, digest, operation, segments, output, *, crossfade_ms=0):
         staged = Path(work) / "output.mp4"
         request = staged.with_suffix(".input.json")
         request.write_text(json.dumps(segments), encoding="utf-8")
-        report = media_tools.run_media_tool("h3_edit_cli.py", [operation, str(request), str(staged),
-                                                             str(crossfade_ms)], timeout=110)
+        arguments = [operation, str(request), str(staged), str(crossfade_ms)]
+        if preserve_duration:
+            arguments.append("--preserve-duration")
+        report = media_tools.run_media_tool("h3_edit_cli.py", arguments, timeout=110)
         for segment in segments:
             check_source(segment)
         if approved_plan(job)[1] != digest:
@@ -115,11 +117,11 @@ def _selection(job_id, take):
     by_id = {entry["id"]: entry for entry in receipts}
     if len(by_id) != len(receipts):
         raise ValueError("Duplicate segment download receipt")
-    return job, digest, take, entries, by_id
+    return job, plan, digest, take, entries, by_id
 
 
 def trim_segment_to_edit_frames(job_id, segment_id, output, take=None):
-    job, digest, take, entries, receipts = _selection(job_id, take)
+    job, _, digest, take, entries, receipts = _selection(job_id, take)
     matches = [item for item in entries if segment_id in (item["id"], item.get("segment_id"))]
     if len(matches) != 1:
         raise ValueError("Select one segment from the chosen take")
@@ -127,7 +129,7 @@ def trim_segment_to_edit_frames(job_id, segment_id, output, take=None):
 
 
 def concat_segments(job_id, output, take=None, order=None, crossfade_ms=0):
-    job, digest, take, entries, receipts = _selection(job_id, take)
+    job, plan, digest, take, entries, receipts = _selection(job_id, take)
     if order is not None:
         aliases = {item.get("segment_id", item["id"]): item for item in entries}
         aliases.update({item["id"]: item for item in entries})
@@ -139,4 +141,5 @@ def concat_segments(job_id, output, take=None, order=None, crossfade_ms=0):
     if type(crossfade_ms) is not int or not 0 <= crossfade_ms <= 100:
         raise ValueError("Choose an optional crossfade from 0 to 100 ms")
     segments = [verified_segment(job, item, receipts, take) for item in entries]
-    return render_edit(job, digest, "concat", segments, output, crossfade_ms=crossfade_ms)
+    return render_edit(job, digest, "concat", segments, output, crossfade_ms=crossfade_ms,
+                       preserve_duration=plan.get("preserve_edit_duration", False))

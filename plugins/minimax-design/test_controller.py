@@ -281,6 +281,30 @@ class ControllerTests(unittest.TestCase):
         for segment in (first, second):
             self.assertFalse(any(node["class_type"] == "VAEDecodeAudio" for node in segment["graph"].values()))
 
+    def test_30_second_reference_plan_defaults_to_continuation_only_in_landscape(self):
+        ref = self.root / "ref.png"
+        ref.write_bytes(b"reference upload")
+        arguments = {"card": "h3-r2v", "width": 864, "height": 480, "takes": 1,
+                     "references": {"image_1": str(ref)}}
+        segments = [{"id": "opening", "prompt": "Open the door", "seconds": 15},
+                    {"id": "ending", "prompt": "Walk forward", "seconds": 15}]
+
+        plan = self.plan(**arguments, segments=segments)
+        self.assertEqual(plan["continuation"], "previous_tail")
+        self.assertTrue(plan["preserve_edit_duration"])
+        self.assertEqual([item["edit_frames"] for item in plan["segments"]], [360, 360])
+        first, second = plan["candidates"][0]["segments"]
+        self.assertNotIn("previous_tail", first)
+        self.assertEqual(second["previous_tail"]["end_frame"], 360)
+        self.assertEqual(sum(item["edit_frames"] for item in plan["segments"]), 720)
+        independent = self.plan(**arguments, segments=segments, continuation="independent")
+        self.assertEqual(independent["continuation"], "independent")
+        self.assertNotIn("preserve_edit_duration", independent)
+        portrait = self.plan(**(arguments | {"width": 480, "height": 864}), segments=segments)
+        self.assertEqual(portrait["continuation"], "independent")
+        with self.assertRaisesRegex(ValueError, "two 15-second prompts in segments"):
+            self.plan(**arguments, prompt="Entire film", seconds=30)
+
     def test_h3_1080_crops_output_and_binds_voice_references_in_continuous_takes(self):
         references = {}
         for name, extension in (("audio_2", "wav"), ("image_1", "png"), ("audio_1", "wav")):

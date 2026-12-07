@@ -11,6 +11,7 @@ def main():
     parser.add_argument("request", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("crossfade_ms", type=int)
+    parser.add_argument("--preserve-duration", action="store_true")
     args = parser.parse_args()
     try:
         segments = json.loads(args.request.read_text(encoding="utf-8"))
@@ -21,7 +22,8 @@ def main():
         else:
             from h3_edit_concat import concat_segments
 
-            result = concat_segments(segments, args.output, crossfade_ms=args.crossfade_ms)
+            result = concat_segments(segments, args.output, crossfade_ms=args.crossfade_ms,
+                                     preserve_duration=args.preserve_duration)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, str(error) + "\n")
     print(json.dumps(result, ensure_ascii=False))

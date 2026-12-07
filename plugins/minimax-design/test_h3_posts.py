@@ -58,6 +58,25 @@ def test_two_takes_never_mix_and_both_output_and_receipt_are_new(job, tmp_path, 
     assert calls == [["t2-B", "t2-A"]]
 
 
+def test_join_passes_the_approved_duration_to_the_media_renderer(job, tmp_path, monkeypatch):
+    plan_path = job / "plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    plan["preserve_edit_duration"] = True
+    raw = json.dumps(plan).encode()
+    plan_path.write_bytes(raw)
+    (job / "started").write_text(sha256(raw).hexdigest(), encoding="utf-8")
+
+    def render(_, args, timeout):
+        operation, _, output, crossfade, mode = args
+        assert (operation, crossfade, mode) == ("concat", "0", "--preserve-duration")
+        Path(output).write_bytes(b"verified staged video")
+        return {"frames": 720, "fps": 24}
+
+    monkeypatch.setattr(h3_posts.media_tools, "run_media_tool", render)
+    result = h3_posts.concat_segments(job.name, str(tmp_path / "exact.mp4"), take=1)
+    assert result["frames"] == 720
+
+
 def test_refuses_changed_source_and_unapproved_timing(job, tmp_path, monkeypatch):
     def fail_if_rendered(*args, **options):
         pytest.fail("Unapproved footage reached rendering")

@@ -61,6 +61,19 @@ def test_join_uses_frozen_frame_windows_and_drops_one_exact_moving_duplicate(tmp
         assert sha256(Path(row["source"]).read_bytes()).hexdigest() == row["source_sha256"]
 
 
+def test_join_keeps_exact_30_seconds_when_the_seam_frame_matches(tmp_path):
+    a = source(tmp_path, "A", [BLUE] * 359 + [RED, GREEN, GREEN], 360)
+    b = source(tmp_path, "B", [RED] + [GREEN] * 361, 360)
+    result = concat_segments([a, b], tmp_path / "exact.mp4", preserve_duration=True)
+
+    assert result["frames"] == 720
+    assert result["fps"] == 24
+    assert result["seams"][0]["exact_rgb_match"] is True
+    assert result["seams"][0]["removed_incoming_frames"] == 0
+    assert result["seams"][0]["at_frame"] == 360
+    assert [row["frames_used"] for row in result["segments"]] == [360, 360]
+
+
 def test_join_keeps_distinct_images_and_fades_only_verified_quiet_padding(tmp_path):
     a = source(tmp_path, "A", [BLUE] * 8, 6, 0.001)
     b = source(tmp_path, "B", [GREEN] * 8, 6, 0.001)
