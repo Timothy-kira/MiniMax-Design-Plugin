@@ -18,12 +18,12 @@ from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
 
 
-REQUIRED_VERSION = "1.39.12"
+REQUIRED_VERSION = "1.39.13"
 PACKAGE_URL = (
     "https://github.com/Timothy-kira/relax-agent/releases/download/"
     f"v{REQUIRED_VERSION}/relax-agent-v{REQUIRED_VERSION}.zip"
 )
-PACKAGE_SHA256 = "71507bfec2cb2875497e11db23dc30425aa08f3f8850099063b3ec85b134044c"
+PACKAGE_SHA256 = "280b6dde3cd9614a6d98c6a3a42cc035fae9dbf7eee9e8aea00e8b0eac27ed05"
 MARKETPLACE = "relax-agent-companion"
 COLAB_MODULES = ("colab_accounts.py", "colab_transport.py", "resource_pool.py")
 WATCH_ADAPTERS = {
