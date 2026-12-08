@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -60,6 +61,89 @@ class HostInstallTests(unittest.TestCase):
             installers.deploy(self.release, self.marketplace, "uvw", self.args, activate, **options)
         return json.loads(output.getvalue())
 
+    def write_doubao_release(self, root, prompt):
+        plugin = root / installers.PLUGIN
+        entry = plugin / "doubao_design_server.py"
+        entry.write_text("CONNECTOR = 'minimax-design'\n", encoding="utf-8")
+        skill = plugin / "skills/camera-movement/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(prompt, encoding="utf-8")
+        return skill.parent
+
+    def test_doubao_dry_run_prepares_receipt_without_writing(self):
+        skills = self.home / "豆包 profile" / ".user_skills"
+        skills.mkdir(parents=True)
+        self.write_doubao_release(self.release, "Camera directions\n")
+        self.args.dry_run = True
+
+        plan = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=skills, doubao_only=True)
+
+        self.assertFalse(plan["codex_registration"])
+        self.assertEqual(set(plan["changed_files"]), {"Doubao Work", "Doubao Work skills"})
+        self.assertEqual(plan["changed_files"]["Doubao Work skills"], 1)
+        self.assertEqual(plan["doubao_work"]["skills_dir"], str(skills.resolve()))
+        self.assertEqual(list(skills.iterdir()), [])
+        self.assertFalse(self.storage.exists())
+
+    def test_doubao_only_installs_stable_connectors_and_managed_skills(self):
+        skills = self.home / "豆包 profile" / ".user_skills"
+        self.write_doubao_release(self.release, "Camera directions\n")
+        personal = skills / "private-skill/SKILL.md"
+        personal.parent.mkdir(parents=True)
+        personal.write_bytes(b"private skill\n")
+        local = skills / "camera-movement/notes.md"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"private notes\n")
+        prior = [installers.read_package(target) for target in self.targets]
+
+        result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=skills, doubao_only=True)
+
+        state = self.storage / "MiniMaxDesign/installer"
+        connectors = {entry["name"]: entry for entry in result["doubao_work"]["connectors"]}
+        self.assertEqual(set(connectors), {"minimax-design", "minimax-design-compute"})
+        for name, entrypoint in (("minimax-design", "doubao_design_server.py"),
+                                 ("minimax-design-compute", "server.py")):
+            with self.subTest(connector=name):
+                entry = connectors[name]
+                self.assertEqual(Path(entry["command"]), Path(sys.executable).resolve())
+                self.assertTrue(Path(entry["command"]).is_file())
+                self.assertEqual(entry["args"], ["-B", str(state / "doubao-work" / entrypoint)])
+                self.assertTrue(Path(entry["args"][1]).is_file())
+                self.assertEqual(entry["env"]["PYTHONIOENCODING"], "utf-8")
+                self.assertNotIn("RELAX_AGENT_HOST", entry["env"])
+        self.assertEqual(connectors["minimax-design-compute"]["env"]["MINIMAX_DESIGN_LOCAL_NOTIFICATIONS"], "1")
+        self.assertEqual(json.loads((state / "doubao-work-connectors.json").read_bytes()), result["doubao_work"])
+        self.assertEqual((state / "doubao-skills.txt").read_text(encoding="utf-8").strip(), str(skills.resolve()))
+        self.assertEqual((skills / "camera-movement/SKILL.md").read_text(encoding="utf-8"), "Camera directions\n")
+        self.assertEqual(personal.read_bytes(), b"private skill\n")
+        self.assertEqual(local.read_bytes(), b"private notes\n")
+        self.assertEqual([installers.read_package(target) for target in self.targets], prior)
+
+    def test_all_host_update_reuses_registered_doubao_profile(self):
+        skills = self.home / "豆包 profile" / ".user_skills"
+        skills.mkdir(parents=True)
+        old_skill = self.write_doubao_release(self.release, "Camera directions v1\n")
+        (old_skill / "obsolete.md").write_bytes(b"old managed file\n")
+        initial = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=skills, doubao_only=True)
+        local = skills / "camera-movement/notes.md"
+        local.write_bytes(b"private notes\n")
+        self.release = self.root / "next-release"
+        self.write_release(self.release, "0.1.47")
+        next_skill = self.write_doubao_release(self.release, "Camera directions v2\n")
+        (next_skill / "example.md").write_bytes(b"new managed file\n")
+        activations = []
+
+        update = self.deploy(lambda path, existing: activations.append((path, existing)))
+
+        self.assertEqual(activations, [(self.marketplace, self.marketplace)])
+        self.assertEqual(update["doubao_work"], initial["doubao_work"])
+        self.assertEqual((skills / "camera-movement/SKILL.md").read_text(encoding="utf-8"), "Camera directions v2\n")
+        self.assertEqual((skills / "camera-movement/example.md").read_bytes(), b"new managed file\n")
+        self.assertFalse((skills / "camera-movement/obsolete.md").exists())
+        self.assertEqual(local.read_bytes(), b"private notes\n")
+        for target in self.targets:
+            self.assertEqual(installers.version(installers.read_package(target)), "0.1.47")
+
     def test_unpacked_release_updates_existing_marketplace_and_keeps_host_config(self):
         local = b'{"command": "private launch path"}\n'
         configuration = self.targets[1] / "mcp_config.json"
@@ -94,6 +178,33 @@ class HostInstallTests(unittest.TestCase):
         self.assertFalse(warm["codex_registration"])
         self.assertEqual(set(warm["changed_files"].values()), {0})
         self.assertEqual(len(calls), 1)
+
+    def test_repacked_baseline_adopts_same_text_with_different_line_endings(self):
+        name = "skills/camera-movement/references/shot.md"
+        release = self.release / installers.PLUGIN / name
+        release.parent.mkdir(parents=True)
+        release.write_bytes(b"# Shot\n")
+        already_installed = self.targets[1] / name
+        already_installed.parent.mkdir(parents=True)
+        already_installed.write_bytes(b"# Shot\r\n")
+
+        self.deploy(lambda *_: None)
+
+        self.assertEqual(already_installed.read_bytes(), b"# Shot\r\n")
+        self.assertEqual((self.targets[2] / name).read_bytes(), b"# Shot\n")
+
+    def test_missing_saved_doubao_profile_does_not_block_other_hosts(self):
+        preference = self.storage / "MiniMaxDesign/installer/doubao-skills.txt"
+        missing = self.home / "removed-profile/.user_skills"
+        preference.parent.mkdir(parents=True)
+        preference.write_text(str(missing) + "\n", encoding="utf-8")
+        receipt = self.deploy(lambda *_: None)
+        self.assertEqual(receipt["doubao_work"], {"status": "skills_directory_missing",
+                                                  "skills_dir": str(missing)})
+        self.assertEqual(receipt["version"], "0.1.46")
+        for target in self.targets:
+            self.assertEqual(installers.version(installers.read_package(target)), "0.1.46")
+        self.assertEqual(preference.read_text(encoding="utf-8").strip(), str(missing))
 
     def test_release_skill_removal_preserves_local_skill_list_edits(self):
         name = ".minimax-plugin/plugin.json"

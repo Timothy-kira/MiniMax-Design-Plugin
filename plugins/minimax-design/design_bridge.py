@@ -82,14 +82,14 @@ def wake_design():
 
 
 @contextmanager
-def connect(wake=True, timeout=25):
+def connect(wake=True, timeout=25, *, raw=False):
     if wake:
         wake_design()
     opener = local_opener()
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     index = 0
 
-    def rpc(method, params, notification=False):
+    def rpc(method, params, notification=False, *, raw_response=False):
         nonlocal index
         index += 1
         packet = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -111,6 +111,8 @@ def connect(wake=True, timeout=25):
                     raise ConnectionError("Design MCP closed before its response")
             else:
                 result = json.load(response)
+        if raw_response:
+            return result
         if "error" in result:
             raise RuntimeError(str(result["error"]))
         return result["result"]
@@ -129,7 +131,13 @@ def connect(wake=True, timeout=25):
                                   "clientInfo": {"name": "minimax-design-compute", "version": PLUGIN_VERSION}})
         headers["MCP-Protocol-Version"] = init["protocolVersion"]
         rpc("notifications/initialized", {}, notification=True)
-        yield call
+        if raw:
+            def forward(method, params):
+                return rpc(method, params, raw_response=True)
+
+            yield init, forward
+        else:
+            yield call
     finally:
         if "Mcp-Session-Id" in headers:
             try:

@@ -3,6 +3,8 @@ name: minimax-design-colab
 description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 ComfyUI 视频工作流，管理自定义模型卡与 LoRA，自动下载成片并释放当前任务专属算力。
 ---
 
+在豆包工作中，从当前连接器的工具列表选取本文所用的工具。若客户端展示带命名空间的工具名，按末尾的工具名匹配，例如 `list_cards`、`plan_video` 或 `video_status`。
+
 首次配置 Colab 或使用新版 Design 时先调用 `setup_relax_dependency`，由脚本检查本机并按需升级。仅当结果要求首次安装授权时，用当前宿主的问卷工具给出「同意安装」和「暂不安装」。MiniMax Code 有 `AskUserQuestion` 时使用它。当前宿主缺少问卷时，在聊天中等待明确答复。收到同意后再调用 `setup_relax_dependency(authorized=true)`，看安装回执后继续 Colab 任务。
 
 开工先用 `colab_overview` 一次读取本地账号验证状态、模型卡、LoRA、缓存设置和近期交接。要实测提供商连接时用 `doctor(live=true)`。账号由 `colab_accounts` 管理。用 `plan_video` 冻结候选显卡、时长和素材，生成任务排除导演白模及其截帧。
@@ -85,7 +87,9 @@ ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的�
 
 需要立即复查 CLI 版本时调用 `check_colab_cli_update`，自动启动检查会复用最近 24 小时的成功回执。连接中断后，恢复检查先核对计划中的分段是否出齐，出齐后再读取视频计算 SHA-256。
 
-用户明确授权当前会话接收视频作业事件后，调用 `authorize_video_watch`，传入原话、授权来源（`user_message` 或 `questionnaire`）、同一宿主的确切会话 ID、作业 ID、监控 ID 和所选阶段。MiniMax Code 还需要原工作区。工具生成并冻结授权回执；已有正式回执仍可用 `prepare_video_watch`。工具仅准备配置，启用监控继续用宿主的 Relax Agent。
+豆包工作中的 Colab 作业由本机独立监控负责。提交后给出作业 ID，用 `video_status` 查进度、日志路径和本地状态，用 `job_report` 核对交付与释放。需要排队结束的系统通知时可为本次计划设置 `queue_hook="notify"`。作业终态及待审核事件也会写入持久日志，并由监控尝试发送系统通知。向原豆包对话投递事件和唤醒模型仍待验证。
+
+宿主支持原生会话通知时，用户明确授权当前会话接收视频作业事件后，调用 `authorize_video_watch`，传入原话、授权来源（`user_message` 或 `questionnaire`）、同一宿主的确切会话 ID、作业 ID、监控 ID 和所选阶段。MiniMax Code 还需要原工作区。工具生成并冻结授权回执；已有正式回执仍可用 `prepare_video_watch`。工具仅准备配置，启用监控继续用宿主的 Relax Agent。
 
 核对返回的 `delivery_host`、`watch_id` 和冻结配置哈希，通过同一宿主的 Relax Agent `kaggle_stage_watch` 执行 `start`、`status` 或 `stop`。Codex 使用 App 当前对话，Antigravity 使用该会话授权的 Sidecar，MiniMax Code 使用绑定的原生会话。按 Relax Agent 的 `log-monitor` 用独立 canary 核对该会话的实际投递回执。失败或结果不明时保留事件和回执供排查。
 

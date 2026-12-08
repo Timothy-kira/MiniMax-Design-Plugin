@@ -12,6 +12,9 @@ with open(os.path.join(os.path.dirname(__file__), "plugin.json"), encoding="utf-
     PLUGIN_VERSION = json.load(manifest)["version"]
 
 
+NATIVE_CHAT_TOOLS = {"authorize_video_watch", "prepare_video_watch"}
+
+
 def dispatch(packet, *, progress=None):
     method = packet.get("method")
     params = packet.get("params", {})
@@ -24,12 +27,17 @@ def dispatch(packet, *, progress=None):
     if method == "ping":
         return {}
     from tool_registry import TOOLS, valid_arguments
+    local_notifications = os.environ.get("MINIMAX_DESIGN_LOCAL_NOTIFICATIONS") == "1"
     if method == "tools/list":
-        return {"tools": [schema for _, schema in TOOLS.values()]}
+        return {"tools": [schema for name, (_, schema) in TOOLS.items()
+                          if not local_notifications or name not in NATIVE_CHAT_TOOLS]}
     if method != "tools/call":
         raise NotImplementedError(method)
     try:
-        tool, schema = TOOLS[params["name"]]
+        name = params["name"]
+        if local_notifications and name in NATIVE_CHAT_TOOLS:
+            raise ValueError("This connector uses local job notifications. Use video_status or job_report.")
+        tool, schema = TOOLS[name]
         args = params.get("arguments", {})
         if not valid_arguments(schema, args):
             raise ValueError("Invalid tool arguments")

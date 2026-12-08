@@ -1,0 +1,142 @@
+"""Expose the local Design MCP to a Doubao Work STDIO connector."""
+from contextlib import ExitStack
+from http.client import IncompleteRead
+import json
+import sys
+
+from design_bridge import connect
+
+
+GLOBAL_TOOLS = {"list_projects", "create_project", "open_project"}
+PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+
+
+def rpc_error(code, message):
+    return {"error": {"code": code, "message": message}}
+
+
+def failed(reply):
+    return "error" in reply or reply["result"].get("isError", False)
+
+
+def project_schema(tool):
+    if tool["name"] in GLOBAL_TOOLS:
+        return tool
+    schema = tool["inputSchema"]
+    project = {"type": "string", "minLength": 1,
+               "description": "The intended Design project ID from list_projects or create_project."}
+    properties = {**schema.get("properties", {}), "projectId": project}
+    return {**tool, "inputSchema": {**schema, "properties": properties,
+                                    "required": [*schema.get("required", []), "projectId"]}}
+
+
+class DesignConnector:
+    """Run one native session per process and serialize selection with tool calls."""
+
+    def __init__(self):
+        self.session = ExitStack()
+        self.forward = self.initialization = None
+        self.project = None
+        self.projects_listed = False
+
+    def close(self):
+        self.forward = self.initialization = self.project = None
+        self.projects_listed = False
+        self.session.close()
+
+    def call(self, params):
+        name, arguments = params.get("name"), params.get("arguments", {})
+        if not isinstance(name, str) or not isinstance(arguments, dict):
+            return rpc_error(-32602, "Provide a tool name and an arguments object.")
+
+        project = arguments.get("projectId")
+        if name not in {"list_projects", "create_project"} and (
+                not isinstance(project, str) or not project.strip()):
+            return rpc_error(-32602, "Provide the intended projectId from list_projects or create_project.")
+
+        if name == "list_projects" or not self.projects_listed:
+            lookup = params if name == "list_projects" else {"name": "list_projects"}
+            reply = self.forward("tools/call", lookup)
+            if not failed(reply):
+                self.projects_listed = True
+            if name == "list_projects" or failed(reply):
+                return reply
+
+        if name in {"open_project", "create_project"}:
+            self.project = None
+            reply = self.forward("tools/call", params)
+            if name == "open_project" and not failed(reply):
+                self.project = project
+            return reply
+
+        if self.project != project:
+            self.project = None
+            selection = self.forward("tools/call", {"name": "open_project",
+                                                    "arguments": {"projectId": project}})
+            if failed(selection):
+                return selection
+            self.project = project
+
+        native_arguments = {key: value for key, value in arguments.items() if key != "projectId"}
+        return self.forward("tools/call", {**params, "arguments": native_arguments})
+
+    def handle(self, method, params):
+        if method == "ping":
+            return {"result": {}}
+        if method not in {"initialize", "tools/list", "tools/call"}:
+            return rpc_error(-32601, f"Unknown method: {method}")
+        if not isinstance(params, dict):
+            return rpc_error(-32602, "MCP params must be an object.")
+
+        try:
+            if self.forward is None:
+                self.initialization, self.forward = self.session.enter_context(connect(timeout=45, raw=True))
+            if method == "initialize":
+                requested = params.get("protocolVersion")
+                version = (requested if isinstance(requested, str) and requested in PROTOCOL_VERSIONS
+                           else self.initialization["protocolVersion"])
+                instructions = self.initialization.get("instructions", "")
+                return {"result": {**self.initialization, "protocolVersion": version,
+                                   "capabilities": {"tools": {"listChanged": False}},
+                                   "instructions": instructions + "\nPass projectId explicitly to each "
+                                   "project tool. This connector selects the project for that tool call."}}
+            if method == "tools/call":
+                return self.call(params)
+            reply = self.forward(method, params)
+            if "result" in reply:
+                result = reply["result"]
+                reply["result"] = {**result, "tools": [project_schema(tool) for tool in result["tools"]]}
+            return reply
+        except (OSError, RuntimeError, IncompleteRead, ValueError) as error:
+            # An interrupted tool might already have committed. Close the native
+            # session so the next explicit call can reconnect without replaying it.
+            self.close()
+            return rpc_error(-32000, f"MiniMax Design connection failed: {error}")
+
+
+def main():
+    connector = DesignConnector()
+    try:
+        for line in sys.stdin.buffer:
+            request_id = None
+            try:
+                packet = json.loads(line)
+            except ValueError:
+                reply = rpc_error(-32700, "Invalid JSON.")
+            else:
+                if not isinstance(packet, dict) or not isinstance(packet.get("method"), str):
+                    reply = rpc_error(-32600, "Invalid MCP request.")
+                elif "id" not in packet:
+                    continue
+                else:
+                    request_id = packet["id"]
+                    reply = connector.handle(packet["method"], packet.get("params", {}))
+            result = {**reply, "jsonrpc": "2.0", "id": request_id}
+            sys.stdout.buffer.write(json.dumps(result, ensure_ascii=True).encode() + b"\n")
+            sys.stdout.buffer.flush()
+    finally:
+        connector.close()
+
+
+if __name__ == "__main__":
+    main()

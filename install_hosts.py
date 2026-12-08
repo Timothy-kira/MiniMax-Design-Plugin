@@ -11,6 +11,7 @@ import shutil
 import stat
 from struct import pack
 import subprocess
+import sys
 import tempfile
 from time import perf_counter
 from unicodedata import normalize
@@ -116,6 +117,10 @@ def merge_host_file(name, base, release, local):
         return release
     if name in {".mcp.json", "mcp_config.json", "servers.mcp.json"}:
         # Keep host launch commands, environment, and other explicit overrides.
+        return local
+    if (base is None and isinstance(local, bytes) and isinstance(release, bytes)
+            and name.endswith((".md", ".py", ".json", ".yaml", ".yml", ".txt"))
+            and local.replace(b"\r\n", b"\n") == release.replace(b"\r\n", b"\n")):
         return local
     if not all(isinstance(value, bytes) for value in (base, release, local)):
         raise ValueError("the host has a different file at an added or removed path")
@@ -277,7 +282,33 @@ def codex_cache_matches(registered, payload, requested_version):
                for entry in json.loads(output)["installed"])
 
 
-def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency=None):
+def doubao_skill_changes(target, release, previous):
+    current_skills = {}
+    new_skills = {name.removeprefix("skills/"): data for name, data in release.items()
+                  if name.startswith("skills/")}
+    old_skills = {name.removeprefix("skills/"): data for name, data in previous.items()
+                  if name.startswith("skills/")}
+    declared = new_skills.keys() | old_skills.keys()
+    for skill in {PurePosixPath(name).parts[0] for name in declared}:
+        for name, data in read_package(target / skill).items():
+            current_skills[f"{skill}/{name}"] = data
+    return changes_for(target, current_skills, new_skills, old_skills)
+
+
+def doubao_connectors(plugin):
+    def connector(name, script, **env):
+        return {"name": name, "command": str(Path(sys.executable).resolve()),
+                "args": ["-B", str(plugin / script)],
+                "env": {"PYTHONIOENCODING": "utf-8", **env}}
+
+    return [
+        connector("minimax-design", "doubao_design_server.py"),
+        connector("minimax-design-compute", "server.py", MINIMAX_DESIGN_LOCAL_NOTIFICATIONS="1"),
+    ]
+
+
+def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency=None,
+           doubao_skills=None, doubao_only=False):
     started = perf_counter()
     storage = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "MiniMaxDesign/installer"
     source = root / PLUGIN
@@ -287,7 +318,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     manifest_name = ".mcp.json"
     config = json.loads(release[manifest_name])
     server = config["mcpServers"]["minimax-design-compute"]
-    if server.get("command") in {"uv", "uvw"} and server["command"] != launcher:
+    if launcher and server.get("command") in {"uv", "uvw"} and server["command"] != launcher:
         server["command"] = launcher
         release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
     requested = version(release)
@@ -298,7 +329,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         raise ValueError(f"Release {requested} already has a different canonical package in {canonical}")
     preference = storage / "parallel-launcher.txt"
     parallel_path = args.parallel_launcher
-    if parallel_path is None and preference.is_file():
+    if not doubao_only and parallel_path is None and preference.is_file():
         parallel_path = Path(preference.read_text(encoding="utf-8").strip())
     parallel = parallel_configuration(parallel_path) if parallel_path is not None else None
     codex_root = registered or root
@@ -306,8 +337,27 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     targets = {"Codex source": codex_root / PLUGIN,
                "Antigravity": home / ".gemini/config/plugins/minimax-design",
                "MiniMax Code": home / ".minimax/plugins/minimax-design"}
+    if doubao_only:
+        targets = {}
     if parallel is not None:
         targets["MiniMax Parallel"] = parallel[1]
+    doubao_preference = storage / "doubao-skills.txt"
+    saved_skills = read_file(doubao_preference)
+    explicit_doubao = doubao_skills is not None
+    skipped_doubao = None
+    if doubao_skills is None and saved_skills:
+        doubao_skills = Path(saved_skills.decode("utf-8").strip())
+    if doubao_only and doubao_skills is None:
+        raise ValueError("Pass the profile skill directory with --doubao-work SKILLS_DIR on first install.")
+    doubao_plugin = storage / "doubao-work"
+    if doubao_skills is not None:
+        doubao_skills = doubao_skills.resolve()
+        if doubao_skills.is_dir():
+            targets["Doubao Work"] = doubao_plugin
+        elif explicit_doubao or doubao_only:
+            raise ValueError(f"Doubao Work skill directory does not exist: {doubao_skills}")
+        else:
+            skipped_doubao, doubao_skills = doubao_skills, None
     planned = {}
     codex_expected = {}
     for name, path in targets.items():
@@ -328,17 +378,31 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         effective = check_release_core(path, current, release, planned[name])
         if name == "Codex source":
             codex_expected = effective
+        elif name == "Doubao Work":
+            if "doubao_design_server.py" not in effective:
+                raise ValueError("This release has no Doubao Work connector")
+            skills_path = (str(doubao_skills) + "\n").encode("utf-8")
+            baseline = (release if previous is None else previous) if skills_path == saved_skills else {}
+            planned["Doubao Work skills"] = doubao_skill_changes(doubao_skills, release, baseline)
     parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
                     if parallel is not None and (planned["MiniMax Parallel"] or args.parallel_launcher) else None)
-    codex_needed = not codex_cache_matches(registered, codex_expected, requested)
+    codex_needed = not doubao_only and not codex_cache_matches(registered, codex_expected, requested)
     receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
                "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
+    if doubao_skills is not None:
+        receipt["doubao_work"] = {"skills_dir": str(doubao_skills), "connectors": doubao_connectors(doubao_plugin)}
+    elif skipped_doubao is not None:
+        receipt["doubao_work"] = {"status": "skills_directory_missing", "skills_dir": str(skipped_doubao)}
 
     def record_dependencies():
         if setup_dependency is None:
             return
-        statuses = {"Codex": setup_dependency("codex"), "Antigravity": setup_dependency("antigravity"),
-                    "MiniMax Code": setup_dependency("minimax")}
+        statuses = {} if doubao_only else {
+            "Codex": setup_dependency("codex"), "Antigravity": setup_dependency("antigravity"),
+            "MiniMax Code": setup_dependency("minimax"),
+        }
+        if doubao_skills is not None:
+            statuses["Doubao Work"] = setup_dependency("codex", inspect_only=True)
         if parallel is not None:
             statuses["MiniMax Parallel"] = setup_dependency("minimax", parallel[1].parents[1])
         receipt["relax_dependency"] = statuses
@@ -372,6 +436,11 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             apply(Change(canonical, None, archive(release)))
         if args.parallel_launcher is not None:
             apply(Change(preference, read_file(preference), (str(parallel[0]) + "\n").encode()))
+        if doubao_skills is not None:
+            apply(Change(doubao_preference, saved_skills, skills_path))
+            connectors_file = storage / "doubao-work-connectors.json"
+            connectors_payload = json.dumps(receipt["doubao_work"], indent=2, ensure_ascii=False)
+            apply(Change(connectors_file, read_file(connectors_file), (connectors_payload + "\n").encode()))
     except BaseException:
         for change in reversed(written):
             replace(change.path, change.before)

@@ -1,6 +1,6 @@
 # MiniMax Design Plugin
 
-面向 **Antigravity**、**Codex** 与 **MiniMax Code** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。
+面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。
 
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
@@ -32,6 +32,24 @@
 - **MiniMax Code**：将 `plugins/minimax-design` 安装或同步到 `~/.minimax/plugins/minimax-design`（使用 `.minimax-plugin/plugin.json`、`servers.mcp.json` 与内置 `skills/`）。
 
 一台机器上使用多个宿主时，在解压后的发布包根目录执行 `python install.py --all-hosts`。三种标准宿主共用一份版本化发布包，更新器只写各安装目录发生变化的文件，保留本机的启动配置，并复用现有 Codex 市场来源。重跑同一版时可直接跳过安装；用 `--dry-run` 查看计划。首次更新现有独立并行宿主时，用 `--parallel-launcher` 指向该宿主自己的 `.cmd` 启动器，后续更新会沿用已登记的路径并重新核对包指纹。升级已有旧版时，如果本机还没有对应的发布基线，可以用 `--previous` 指定解压后的上一版包根目录。
+
+### 豆包工作
+
+在豆包工作选择「本地电脑」。首次接入时，将当前豆包用户的技能目录传给安装器。
+
+```powershell
+python install.py --doubao-work "<当前豆包用户的 .user_skills 目录>"
+```
+
+Windows 上，豆包内置工作模式的目录位于 `%LOCALAPPDATA%\Doubao\User Data\<当前用户配置>\.doubao\agent_mode\workspace\.user_skills`。使用独立客户端时，可在豆包工作里打开当前技能目录并复制其路径。安装器保存所选目录、同步同一发布包的技能和脚本，并输出两个连接器的启动参数。
+
+要在豆包工作列表里看到统一的 `minimax-design` 入口，打开「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」，导入 [MiniMax Design 技能入口](integrations/doubao/minimax-design/SKILL.md)。这个入口读取本机安装目录中的工作流，随本机包更新生效。客户端的技能列表以已登记的技能为准。 [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
+
+在「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」中选择 STDIO，按安装回执添加 `minimax-design`（画布、原生生成和资产）及 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。Windows 的回执位于 `%LOCALAPPDATA%\MiniMaxDesign\installer\doubao-work-connectors.json`。命令填写回执中的 Python 路径，参数按 `args` 顺序填写，环境变量按 `env` 填写。随后在本地任务试用 `list_projects` 与 `list_cards`。画布落在具体项目上的操作要带 `projectId`，以便不同豆包任务可同时访问各自的项目。 [豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins)
+
+以后用新发布包运行 `python install.py --all-hosts`，一次同步已登记的豆包工作和其他宿主。单独更新已登记的豆包工作，运行 `python install.py --doubao-work`。连接器引用固定安装路径，重启连接器即可加载新版本。技能在同一份 `skills/` 内维护，工具引用使用注册名或宿主显示的名称。MiniMax Code 的 PTC、原生作业通知和工具注册名沿用现有入口。
+
+豆包工作中的 H3 作业使用本机 Relax Agent、持久日志和系统通知。用 `video_status` 或 `job_report` 查看进度和交付证据。豆包原对话的自动唤醒仍待验证。
 
 ### Colab 配套插件
 

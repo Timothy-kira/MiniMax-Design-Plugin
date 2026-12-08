@@ -36,13 +36,13 @@ def activate_codex(root, registered, *, quiet=False):
 def dependency_setup(root, args):
     module_root = str(root / "plugins/minimax-design")
 
-    def setup(host, minimax_data_dir=None):
+    def setup(host, minimax_data_dir=None, *, inspect_only=False):
         target = {"host": host, "minimax_data_dir": minimax_data_dir}
         sys.path.insert(0, module_root)
         try:
             from relax_dependency import dependency_status, setup_relax_dependency
 
-            if args.dry_run:
+            if args.dry_run or inspect_only:
                 return dependency_status(**target)
             try:
                 return setup_relax_dependency(authorized=args.authorize_relax, **target)
@@ -57,7 +57,9 @@ def dependency_setup(root, args):
 def main():
     parser = argparse.ArgumentParser(description="Install MiniMax Design locally.")
     parser.add_argument("--all-hosts", action="store_true",
-                        help="Update Codex, Antigravity, MiniMax Code and any configured parallel host")
+                        help="Update Codex, Antigravity, MiniMax Code and any configured additional hosts")
+    parser.add_argument("--doubao-work", nargs="?", const="", metavar="SKILLS_DIR",
+                        help="Update Doubao Work; pass its skill directory on first install")
     parser.add_argument("--previous", type=Path, action="append", default=[], metavar="PACKAGE_ROOT",
                         help="Provide a previous unpacked release when its baseline is not cached")
     parser.add_argument("--parallel-launcher", type=Path, metavar="CMD",
@@ -67,16 +69,21 @@ def main():
                         help="Authorize a first-time Relax Agent download and installation for the selected hosts")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
-    command = codex_launcher()
-    registered = marketplace_source()
-    if args.all_hosts:
+    include_standard_hosts = args.all_hosts or args.doubao_work is None
+    command = codex_launcher() if include_standard_hosts else ("uvw" if os.name == "nt" else "uv")
+    registered = marketplace_source() if include_standard_hosts else None
+    if args.all_hosts or args.doubao_work is not None:
+        if args.parallel_launcher and not args.all_hosts:
+            parser.error("--parallel-launcher requires --all-hosts")
         from install_hosts import deploy
 
         deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True),
-               setup_dependency=dependency_setup(root, args))
+               setup_dependency=dependency_setup(root, args),
+               doubao_skills=Path(args.doubao_work) if args.doubao_work else None,
+               doubao_only=not args.all_hosts)
         return
     if args.previous or args.parallel_launcher:
-        parser.error("--previous and --parallel-launcher require --all-hosts")
+        parser.error("--previous requires --all-hosts or --doubao-work; --parallel-launcher requires --all-hosts")
     if registered is not None and registered != root:
         raise SystemExit(f"Marketplace {MARKETPLACE} is already configured at {registered}. "
                          "Use --all-hosts to update that source from a release.")
