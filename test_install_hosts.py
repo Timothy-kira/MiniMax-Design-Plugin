@@ -136,7 +136,11 @@ class HostInstallTests(unittest.TestCase):
         update = self.deploy(lambda path, existing: activations.append((path, existing)))
 
         self.assertEqual(activations, [(self.marketplace, self.marketplace)])
-        self.assertEqual(update["doubao_work"], initial["doubao_work"])
+        self.assertEqual(update["doubao_work"]["skills_dir"], initial["doubao_work"]["skills_dir"])
+        self.assertEqual(update["doubao_work"]["connectors"], initial["doubao_work"]["connectors"])
+        self.assertTrue(update["doubao_work"]["plugin_zip"].endswith("minimax-design-doubao-plugin-v0.1.47.zip"))
+        self.assertTrue(Path(update["doubao_work"]["plugin_zip"]).is_file())
+        self.assertNotEqual(update["doubao_work"]["plugin_zip_sha256"], initial["doubao_work"]["plugin_zip_sha256"])
         self.assertEqual((skills / "camera-movement/SKILL.md").read_text(encoding="utf-8"), "Camera directions v2\n")
         self.assertEqual((skills / "camera-movement/example.md").read_bytes(), b"new managed file\n")
         self.assertFalse((skills / "camera-movement/obsolete.md").exists())
@@ -339,6 +343,56 @@ class HostInstallTests(unittest.TestCase):
                          "---\nname: minimax-design\n---\nUpdated entry\n")
         self.assertEqual(notes.read_text(encoding="utf-8"), "personal note\n")
         self.assertEqual(personal.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_doubao_plugin_zip_mode_installs_without_skills_dir_and_updates_on_all_hosts(self):
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: Camera v1\n---\nCamera instructions v1\n",
+        )
+        prior = [installers.read_package(target) for target in self.targets]
+
+        result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=None, doubao_only=True)
+
+        state = self.storage / "MiniMaxDesign/installer"
+        dw = result["doubao_work"]
+        self.assertEqual(dw["mode"], "plugin_zip")
+        self.assertNotIn("skills_dir", dw)
+        zip_v1 = Path(dw["plugin_zip"])
+        self.assertTrue(zip_v1.is_file())
+        self.assertEqual(zip_v1.name, "minimax-design-doubao-plugin-v0.1.46.zip")
+        self.assertEqual((state / "doubao-work.txt").read_text(encoding="utf-8").strip(), "plugin-zip")
+        self.assertEqual(json.loads((state / "doubao-work-connectors.json").read_bytes()), dw)
+        self.assertEqual([installers.read_package(target) for target in self.targets], prior)
+
+        from doubao_plugin_zip import validate_doubao_plugin_zip_bytes
+
+        summary_v1 = validate_doubao_plugin_zip_bytes(zip_v1.read_bytes())
+        self.assertEqual(summary_v1["skills"], ["camera-movement"])
+        self.assertEqual(summary_v1["sha256"], dw["plugin_zip_sha256"])
+
+        self.release = self.root / "next-release"
+        self.write_release(self.release, "0.1.47")
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: Camera v2\n---\nCamera instructions v2\n",
+        )
+        update = self.deploy(lambda *_: None)
+        dw2 = update["doubao_work"]
+        self.assertEqual(dw2["mode"], "plugin_zip")
+        zip_v2 = Path(dw2["plugin_zip"])
+        self.assertTrue(zip_v2.is_file())
+        self.assertEqual(zip_v2.name, "minimax-design-doubao-plugin-v0.1.47.zip")
+        self.assertNotEqual(dw2["plugin_zip_sha256"], dw["plugin_zip_sha256"])
+
+    def test_repo_doubao_plugin_zip_builds_with_all_skills_and_512_icon(self):
+        from doubao_plugin_zip import build_doubao_plugin_zip_bytes, validate_doubao_plugin_zip_bytes
+
+        repo_root = Path(__file__).resolve().parent
+        payload = build_doubao_plugin_zip_bytes(repo_root, require_icon=True)
+        summary = validate_doubao_plugin_zip_bytes(payload)
+        self.assertIn("minimax-design", summary["skills"])
+        self.assertGreaterEqual(len(summary["skills"]), 14)
+        self.assertNotIn(b"C:\\Users\\", payload)
 
 
 if __name__ == "__main__":

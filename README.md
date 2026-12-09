@@ -42,17 +42,33 @@
 
 ### 豆包工作
 
-在豆包工作选择「本地电脑」。首次接入时，将当前豆包用户的技能目录传给安装器。
+在豆包工作选择「本地电脑」。推荐采用 **个人私有插件 ZIP（插件卡片 + 全部 14 项技能）+ 2 个本机 STDIO 连接器（画布与本地计算）** 的方式接入，不再需要手动查找 `.user_skills` 目录：
+
+#### 1. 部署本机运行时并生成豆包插件包
+
+在仓库或解压后的发布包根目录运行：
 
 ```powershell
-python install.py --doubao-work "<当前豆包用户的 .user_skills 目录>"
+python install.py --doubao-work
 ```
 
-Windows 上，豆包内置工作模式的目录位于 `%LOCALAPPDATA%\Doubao\User Data\<当前用户配置>\.doubao\agent_mode\workspace\.user_skills`（多配置环境请核对 `User Data\Local State` 中的 `profile.last_used`，例如 `Default`，若与已登记目录不一致安装回执会给出 `active_profile_warning`）。使用独立客户端时，可在豆包工作里打开当前技能目录并复制其路径。安装器保存所选目录、同步同一发布包的技能和脚本（若该配置已安装 `minimax-design` 入口技能也会一并保持更新），并输出两个连接器的启动参数。
+安装器会在 `%LOCALAPPDATA%\MiniMaxDesign\installer\`（macOS / Linux 为 `~/.cache/MiniMaxDesign/installer/`）完成三件事：
 
-要在豆包工作列表里看到统一的 `minimax-design` 入口，打开「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」，导入 [MiniMax Design 技能入口](integrations/doubao/minimax-design/SKILL.md)。这个入口读取本机安装目录中的工作流，随本机包更新生效。客户端的技能列表以已登记的技能为准。 [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
+1. 将固定路径的本地运行脚本同步到 `doubao-work\`；
+2. 自动生成并校验符合豆包官方插件协议的个人插件包 **`minimax-design-doubao-plugin-v<版本>.zip`**（内含 `plugin.json`、`512×512` 图标与全部 14 项技能）；
+3. 输出连接器配置回执 `doubao-work-connectors.json`（含 `plugin_zip` 路径、SHA-256 及两个 STDIO 连接器参数）。
 
-在「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」中选择 **STDIO**，按安装回执分别添加 `minimax-design`（画布、原生生成和资产；重启 MiniMax Design 后只读发现会自动重连）和 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。Windows 的回执位于 `%LOCALAPPDATA%\MiniMaxDesign\installer\doubao-work-connectors.json`。填写表单时请严格区分字段：
+> 如只需单独生成豆包插件包，可运行 `python install.py --doubao-plugin-zip [输出路径]`；也可直接从 [GitHub Releases](https://github.com/Timothy-kira/MiniMax-Design-Plugin/releases/latest) 下载对应版本的 `minimax-design-doubao-plugin-v<版本>.zip`。
+
+#### 2. 上传个人私有插件 ZIP
+
+打开「插件 · 技能 · 伙伴 → 插件 → 上传插件」，拖入生成的 **`minimax-design-doubao-plugin-v<版本>.zip`**。上传成功后，「插件」列表中会直接出现带图标的 **MiniMax Design** 私有插件卡片（仅自己可见），并随包启用全部 14 项创作与剪辑技能，无需在「我的技能」中逐个维护目录。
+
+#### 3. 添加 2 个本机 STDIO 连接器
+
+豆包 ZIP 插件协议中的 `mcp.json` 仅允许公网 HTTPS 远程服务、不支持本地 `stdio` 或 `127.0.0.1`，因此画布读写与本地视频计算通过自定义 STDIO 连接器接入（固定路径，只需填写一次）：
+
+打开「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」，选择 **STDIO**，对照 `doubao-work-connectors.json` 分别添加 `minimax-design`（画布、原生生成和资产；重启 MiniMax Design 后只读发现会自动重连）和 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。填写表单时请严格区分字段：
 
 | 表单栏位 | `minimax-design` | `minimax-design-compute` |
 | --- | --- | --- |
@@ -62,13 +78,12 @@ Windows 上，豆包内置工作模式的目录位于 `%LOCALAPPDATA%\Doubao\Use
 | 参数（分 **2 条** 逐条添加） | 第 1 条 `-B`，第 2 条 `...\doubao-work\doubao_design_server.py` | 第 1 条 `-B`，第 2 条 `...\doubao-work\server.py` |
 | 环境变量 | `PYTHONIOENCODING=utf-8` | `PYTHONIOENCODING=utf-8`、`MINIMAX_DESIGN_LOCAL_NOTIFICATIONS=1` |
 
-保存并启用后，常见界面核对要点：
+#### 4. 验收与后续升级
 
-- 本机接入通过 **2 个自定义连接器** + **「我的技能」里的 `minimax-design` 及配套技能** 生效，不会在官方插件区生成商店插件卡片，也无需使用「上传插件（ZIP 插件包）」入口。连接器启动成功后会归入正常启用区域，不再停留在「运行失败」分组中。
-- 自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载（手机端远程控电脑或云端沙箱 `cloud_vm` 不会加载桌面端自定义连接器），且当前登录的豆包配置（如 `Default`）需与登记连接器、安装技能的配置一致。
-- 在桌面端「本地电脑」任务中试用 `list_projects` 与 `list_cards` 完成验收。使用 STDIO `doubao_design_server.py` 时，落在具体项目上的画布操作需显式带 `projectId`（支持多任务并发访问不同项目）；若改用直连本地 HTTP `http://127.0.0.1:18810/mcp`，则先调用 `open_project` 选定项目。 [豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins)
-
-以后用新发布包运行 `python install.py --all-hosts`，一次同步已登记的豆包工作和其他宿主。单独更新已登记的豆包工作，运行 `python install.py --doubao-work`。连接器引用固定安装路径，重启连接器即可加载新版本。技能在同一份 `skills/` 内维护，工具引用使用注册名或宿主显示的名称。MiniMax Code 的 PTC、原生作业通知和工具注册名沿用现有入口。
+- **连接器状态**：保存并启用后，两个连接器会进入正常启用区（不再停留在「运行失败」）。自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载（手机端远程控电脑或云端沙箱 `cloud_vm` 不会加载桌面端自定义连接器），且当前登录的豆包配置（如 `Default`）需与登记连接器的配置一致。
+- **验收**：在桌面端「本地电脑」任务中试用 `list_projects` 与 `list_cards`。使用 STDIO `doubao_design_server.py` 时，落在具体项目上的画布操作需显式带 `projectId`（支持多任务并发访问不同项目）；若改用直连本地 HTTP `http://127.0.0.1:18810/mcp`，则先调用 `open_project` 选定项目。[豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins) · [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
+- **升级**：以后用新发布包运行 `python install.py --all-hosts` 或 `python install.py --doubao-work`，会自动更新 `doubao-work\` 本机脚本并生成新版 `minimax-design-doubao-plugin-v<版本>.zip`。连接器指向固定路径，重启连接器即可加载新版代码；如新版本更新了技能内容，将新版 ZIP 重新拖入「上传插件」更新即可。
+- **旧版目录同步兼容**：如需继续同步本地 `.user_skills` 目录，仍兼容运行 `python install.py --doubao-work "<当前豆包用户的 .user_skills 目录>"`（多配置环境会对照 `User Data\Local State` 校验当前配置并在不一致时给出 `active_profile_warning`）。
 
 豆包工作中的 H3 作业使用本机 Relax Agent、持久日志和系统通知。用 `video_status` 或 `job_report` 查看进度和交付证据。豆包原对话的自动唤醒仍待验证。
 

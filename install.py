@@ -59,7 +59,10 @@ def main():
     parser.add_argument("--all-hosts", action="store_true",
                         help="Update Codex, Antigravity, MiniMax Code and any configured additional hosts")
     parser.add_argument("--doubao-work", nargs="?", const="", metavar="SKILLS_DIR",
-                        help="Update Doubao Work; pass its skill directory on first install")
+                        help="Install/update Doubao Work local runtime and build its personal plugin ZIP "
+                             "(optional legacy SKILLS_DIR also syncs .user_skills)")
+    parser.add_argument("--doubao-plugin-zip", nargs="?", const="", metavar="OUTPUT_ZIP",
+                        help="Build and validate the Doubao Work personal plugin ZIP only (default: ./minimax-design-doubao-plugin-v<version>.zip)")
     parser.add_argument("--previous", type=Path, action="append", default=[], metavar="PACKAGE_ROOT",
                         help="Provide a previous unpacked release when its baseline is not cached")
     parser.add_argument("--parallel-launcher", type=Path, metavar="CMD",
@@ -69,6 +72,22 @@ def main():
                         help="Authorize a first-time Relax Agent download and installation for the selected hosts")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
+    if args.doubao_plugin_zip is not None:
+        if args.all_hosts or args.doubao_work is not None or args.parallel_launcher:
+            parser.error("--doubao-plugin-zip cannot be combined with host installation flags")
+        from doubao_plugin_zip import build_doubao_plugin_zip_bytes, validate_doubao_plugin_zip_bytes, write_doubao_plugin_zip
+        from install_hosts import PLUGIN, read_package, version
+
+        release_files = read_package(root / PLUGIN)
+        ver = version(release_files)
+        target = Path(args.doubao_plugin_zip) if args.doubao_plugin_zip else Path.cwd() / f"minimax-design-doubao-plugin-v{ver}.zip"
+        if args.dry_run:
+            summary = validate_doubao_plugin_zip_bytes(build_doubao_plugin_zip_bytes(root, release_files, require_icon=True))
+            print(json.dumps({"dry_run": True, "version": ver, "path": str(target.resolve()), **summary}, ensure_ascii=False, indent=2))
+        else:
+            summary = write_doubao_plugin_zip(root, target, release_files, require_icon=True)
+            print(json.dumps({"version": ver, **summary}, ensure_ascii=False, indent=2))
+        return
     include_standard_hosts = args.all_hosts or args.doubao_work is None
     command = codex_launcher() if include_standard_hosts else ("uvw" if os.name == "nt" else "uv")
     registered = marketplace_source() if include_standard_hosts else None

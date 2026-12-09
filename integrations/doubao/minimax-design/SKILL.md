@@ -5,27 +5,29 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design 查短
 
 # MiniMax Design
 
-在豆包工作中选择「本地电脑」。使用已登记的 `minimax-design` 和 `minimax-design-compute` 连接器，按当前工具列表中的注册名称调用。
+本插件随包内置 MiniMax Design 全部 13 项创作与剪辑技能；本地画布读写与视频计算能力在 **PC 桌面端豆包工作「本地电脑」模式** 中配合已登记的 `minimax-design` 和 `minimax-design-compute` 自定义 STDIO 连接器使用，按当前工具列表中的实际注册名称调用。
 
-## 读取工作流
+## 同包技能路由
 
-从本机 MiniMax Design 安装目录读取适用技能的 `SKILL.md` 和它明确引用的文件。Windows 的根目录为 `%LOCALAPPDATA%/MiniMaxDesign/installer/doubao-work/skills`，其他桌面系统默认为 `~/.cache/MiniMaxDesign/installer/doubao-work/skills`。相对路径以原技能所在目录为准。用本机文件工具展开环境变量并查找文件。
+根据当前任务优先读取并执行同包对应的业务技能（若采用本机目录同步方式，也可从 `%LOCALAPPDATA%/MiniMaxDesign/installer/doubao-work/skills` 或 `~/.cache/MiniMaxDesign/installer/doubao-work/skills` 读取对应技能文件）：
 
-- 查角色和画布素材读取 `design-character-lookup`。改已有造型的局部细节再读 `partial-wardrobe`。
-- 写剧本、分镜或运镜时根据任务读取 `camera-movement`、`sd25-pe`、`scene-reference` 或 `split-video-draft`。人物表演复核读取 `micro-expression-video-generator`。
-- 原片导入、粗剪、音轨和字幕读取 `edit-from-source`。
-- MiniMax H3 画布工作读取 `minimax-h3-design`，H3／Colab 作业读取 `minimax-design-colab`。
-- 其他任务按本机已安装技能的名称和描述选择对应工作流。
+- 查角色和画布素材、整套换装或打码三视图：`design-character-lookup`；仅微调已有造型局部细节：`partial-wardrobe`。
+- 写剧本、改剧本、运镜与调度：`camera-movement`；主角或重要角色亮相：`star-entrance`。
+- 撰写或优化视频分镜提示词：`sd25-pe`；场景参考图与空景静帧：`scene-reference`；分镜按时长拆段与同步修订：`split-video-draft`。
+- 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
+- 原片导入、粗剪、音轨、双语字幕与剧集索引：`edit-from-source`。
+- MiniMax H3 制作手册与画布工作流：`minimax-h3-design`；Colab GPU H3／ComfyUI 作业：`minimax-design-colab`。
+- 拼豆图纸生成：`fuse-bead-pattern`。
 
-调用原生画布工具时，先调用 `list_projects` 获取目标项目 ID：若当前项目工具参数声明了 `projectId`（STDIO 连接器），在每次调用中显式传入 `projectId`；若未声明 `projectId`（直连本地 HTTP `http://127.0.0.1:18810/mcp`），先调用 `open_project(projectId=...)` 选中目标项目，再调用后续项目工具。计算连接器按各工具实际参数填写，例如 `design_asset_search` 使用 `project_id`。
+调用原生画布工具时，先调用 `list_projects` 获取目标项目 ID：若当前项目工具参数声明了 `projectId`（STDIO 连接器），在每次调用中显式传入 `projectId`；若未声明 `projectId`（直连本地 HTTP 服务），先调用 `open_project(projectId=...)` 选中目标项目，再调用后续项目工具。计算连接器按各工具实际 `inputSchema` 传参（例如 `design_asset_search` 使用 `project_id`）。
 
-## 连接排查要点
+## 运行态与连接排查
 
-缺少 `minimax-design` 或 `minimax-design-compute` 工具时，按实际现象逐项核对并直接报告缺失的名称或路径：
+若缺少必填参数、目标项目未选中，或当前会话中未挂载 `minimax-design`／`minimax-design-compute` 工具，先向用户明确说明缺项并引导处理，不得编造画布数据或调用结果：
 
-- **确认运行模式**：自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载；从手机端远程控电脑或云端沙箱（`cloud_vm` / `multi_env`）发起的会话不会加载桌面端自定义连接器。
-- **确认当前配置目录**：多账号/多配置环境下，自定义连接器与技能按配置隔离；确认当前使用的豆包配置（如 `Default`）与 `doubao-work-connectors.json` 中的 `skills_dir` 及登记连接器的配置一致。
-- **确认 STDIO 表单字段**：若连接器提示启动失败，检查「命令」栏只填 Python 可执行文件路径，「参数」栏按 `args` 逐条填写（`-B` 与脚本路径分两行），不要把 `-B` 填进命令栏。
+- **确认运行模式**：本地自定义 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载；手机远程控制或云端沙箱会话（`cloud_vm` / `multi_env`）不会挂载桌面端自定义连接器。
+- **确认当前配置目录**：多配置环境下，自定义连接器按豆包配置隔离；确认当前使用的豆包配置（如 `Default`）已登记并启用 `minimax-design` 与 `minimax-design-compute`。
+- **确认 STDIO 表单字段**：若连接器提示启动失败，检查「命令」栏只填 Python 可执行文件路径，「参数」栏按行分别填写 `-B` 与对应脚本路径，不要把 `-B` 或连接器名填进命令栏。
 
 ## 示例提问
 

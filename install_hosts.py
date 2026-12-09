@@ -396,24 +396,35 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     if parallel is not None:
         targets["MiniMax Parallel"] = parallel[1]
     doubao_preference = storage / "doubao-skills.txt"
+    doubao_mode_file = storage / "doubao-work.txt"
     saved_skills = read_file(doubao_preference)
+    saved_doubao_mode = read_file(doubao_mode_file)
     explicit_doubao = doubao_skills is not None
     skipped_doubao = None
     if doubao_skills is None and saved_skills:
         doubao_skills = Path(saved_skills.decode("utf-8").strip())
-    if doubao_only and doubao_skills is None:
-        raise ValueError("Pass the profile skill directory with --doubao-work SKILLS_DIR on first install.")
     doubao_plugin = storage / "doubao-work"
+    doubao_enabled = False
     if doubao_skills is not None:
         doubao_skills = doubao_skills.resolve()
         if doubao_skills.is_dir():
-            targets["Doubao Work"] = doubao_plugin
-        elif explicit_doubao or doubao_only:
+            doubao_enabled = True
+        elif explicit_doubao:
             raise ValueError(f"Doubao Work skill directory does not exist: {doubao_skills}")
+        elif doubao_only or saved_doubao_mode:
+            skipped_doubao, doubao_skills = doubao_skills, None
+            doubao_enabled = True
         else:
             skipped_doubao, doubao_skills = doubao_skills, None
+    elif doubao_only or saved_doubao_mode:
+        doubao_enabled = True
+    if doubao_enabled:
+        targets["Doubao Work"] = doubao_plugin
     planned = {}
     codex_expected = {}
+    doubao_zip_path = storage / f"minimax-design-doubao-plugin-v{requested}.zip"
+    doubao_zip_payload = None
+    doubao_zip_sha256 = None
     for name, path in targets.items():
         current = read_package(path)
         previous = {}
@@ -435,24 +446,36 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         elif name == "Doubao Work":
             if "doubao_design_server.py" not in effective:
                 raise ValueError("This release has no Doubao Work connector")
-            skills_path = (str(doubao_skills) + "\n").encode("utf-8")
-            same_profile = skills_path == saved_skills
-            baseline = (release if previous is None else previous) if same_profile else {}
-            planned["Doubao Work skills"] = (
-                doubao_skill_changes(doubao_skills, release, baseline,
-                                     adopt_existing=explicit_doubao and not same_profile)
-                + doubao_entry_skill_changes(root, doubao_skills)
-            )
+            from doubao_plugin_zip import build_doubao_plugin_zip_bytes
+
+            doubao_zip_payload = build_doubao_plugin_zip_bytes(root, release)
+            doubao_zip_sha256 = hashlib.sha256(doubao_zip_payload).hexdigest()
+            if doubao_skills is not None:
+                skills_path = (str(doubao_skills) + "\n").encode("utf-8")
+                same_profile = skills_path == saved_skills
+                baseline = (release if previous is None else previous) if same_profile else {}
+                planned["Doubao Work skills"] = (
+                    doubao_skill_changes(doubao_skills, release, baseline,
+                                         adopt_existing=explicit_doubao and not same_profile)
+                    + doubao_entry_skill_changes(root, doubao_skills)
+                )
     parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
                     if parallel is not None and (planned["MiniMax Parallel"] or args.parallel_launcher) else None)
     codex_needed = not doubao_only and not codex_cache_matches(registered, codex_expected, requested)
     receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
                "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
-    if doubao_skills is not None:
-        doubao_receipt = {"skills_dir": str(doubao_skills), "connectors": doubao_connectors(doubao_plugin)}
-        profile_warning = doubao_active_profile_warning(doubao_skills)
-        if profile_warning is not None:
-            doubao_receipt["active_profile_warning"] = profile_warning
+    if doubao_enabled:
+        doubao_receipt = {
+            "mode": "plugin_zip_and_legacy_skills" if doubao_skills is not None else "plugin_zip",
+            "plugin_zip": str(doubao_zip_path),
+            "plugin_zip_sha256": doubao_zip_sha256,
+            "connectors": doubao_connectors(doubao_plugin),
+        }
+        if doubao_skills is not None:
+            doubao_receipt["skills_dir"] = str(doubao_skills)
+            profile_warning = doubao_active_profile_warning(doubao_skills)
+            if profile_warning is not None:
+                doubao_receipt["active_profile_warning"] = profile_warning
         receipt["doubao_work"] = doubao_receipt
     elif skipped_doubao is not None:
         receipt["doubao_work"] = {"status": "skills_directory_missing", "skills_dir": str(skipped_doubao)}
@@ -464,7 +487,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             "Codex": setup_dependency("codex"), "Antigravity": setup_dependency("antigravity"),
             "MiniMax Code": setup_dependency("minimax"),
         }
-        if doubao_skills is not None:
+        if doubao_enabled:
             statuses["Doubao Work"] = setup_dependency("codex", inspect_only=True)
         if parallel is not None:
             statuses["MiniMax Parallel"] = setup_dependency("minimax", parallel[1].parents[1])
@@ -499,8 +522,12 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             apply(Change(canonical, None, archive(release)))
         if args.parallel_launcher is not None:
             apply(Change(preference, read_file(preference), (str(parallel[0]) + "\n").encode()))
-        if doubao_skills is not None:
-            apply(Change(doubao_preference, saved_skills, skills_path))
+        if doubao_enabled:
+            apply(Change(doubao_mode_file, saved_doubao_mode, b"plugin-zip\n"))
+            if doubao_zip_payload is not None:
+                apply(Change(doubao_zip_path, read_file(doubao_zip_path), doubao_zip_payload))
+            if doubao_skills is not None:
+                apply(Change(doubao_preference, saved_skills, skills_path))
             connectors_file = storage / "doubao-work-connectors.json"
             connectors_payload = json.dumps(receipt["doubao_work"], indent=2, ensure_ascii=False)
             apply(Change(connectors_file, read_file(connectors_file), (connectors_payload + "\n").encode()))
