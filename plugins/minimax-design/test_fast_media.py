@@ -907,3 +907,90 @@ class FastMediaTests(unittest.TestCase):
                     2,
                     delta=0.04,
                 )
+
+    @unittest.skipUnless(HAS_PROBE, "ffprobe or PyAV needed to verify assembled output")
+    def test_assemble_joins_frame_exact_intervals_with_audio_and_ass_in_native_yuv420p(self):
+        second = self.base / "second clip.mp4"
+        self.ff(
+            "-f", "lavfi", "-i", "color=blue:s=160x96:r=24:d=1",
+            "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-colorspace", "bt709",
+            "-color_trc", "bt709", "-color_primaries", "bt709",
+            second,
+        )
+        sound = self.base / "master mix.wav"
+        self.ff("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", sound)
+        ass = self.base / "captions.ass"
+        ass.write_text(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 160\nPlayResY: 96\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,16,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            r"Dialogue: 0,0:00:00.50,0:00:01.00,Default,,0,0,0,,{\p1}m 0 0 l 96 0 96 24 0 24" + "\n",
+            encoding="utf8",
+        )
+        plan = self.base / "assemble-plan.json"
+        # Excises middle frames 12..23 of self.video and appends frames 0..11 of second -> 36 frames (1.5s)
+        plan.write_text(
+            json.dumps({
+                "clips": [
+                    {"source": self.video.name, "start_frame": 0, "end_frame": 12},
+                    {"source": self.video.name, "start_frame": 24, "end_frame": 36},
+                    {"source": str(second), "start_frame": 0, "end_frame": 12},
+                ]
+            }),
+            encoding="utf8",
+        )
+        output = self.base / "assembled.mp4"
+        report = self.cli(
+            "assemble", plan, output,
+            "--audio", sound, "--ass", ass, "--encoder", "libx264",
+        )
+        self.assertEqual(report["pipeline"], "native_yuv420p_filter_complex")
+        self.assertEqual(report["clips"], 3)
+        self.assertEqual(report["total_frames"], 36)
+        self.assertEqual(report["audio"], "aac")
+        self.assertEqual(report["encoder"], "libx264")
+        if av:
+            with av.open(str(output)) as box:
+                v_frames = list(box.decode(video=0))
+                self.assertEqual(len(v_frames), 36)
+                self.assertEqual(box.streams.video[0].codec_context.format.name, "yuv420p")
+                self.assertEqual(len(box.streams.audio), 1)
+                self.assertAlmostEqual(
+                    float(box.streams.audio[0].duration * box.streams.audio[0].time_base),
+                    1.5,
+                    delta=0.06,
+                )
+                # Captioned frame at 0.75s (frame 18) should show bright vector subtitle block at bottom-center.
+                self.assertGreater(v_frames[18].to_image().getpixel((80, 80))[0], 200)
+                # Final clip frame (frame 30, 1.25s) should be blue from `second` and uncaptioned.
+                r, g, b = v_frames[30].to_image().getpixel((80, 48))
+                self.assertGreater(b, 180)
+                self.assertLess(r, 40)
+
+    def test_assemble_rejects_invalid_plan_and_dimension_mismatch(self):
+        small = self.base / "small.mp4"
+        self.ff(
+            "-f", "lavfi", "-i", "color=red:s=128x64:r=24:d=0.5",
+            "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+            small,
+        )
+        plan = self.base / "bad-plan.json"
+        plan.write_text(
+            json.dumps([
+                {"source": str(self.video), "start_frame": 0, "end_frame": 6},
+                {"source": str(small), "start_frame": 0, "end_frame": 6},
+            ]),
+            encoding="utf8",
+        )
+        error = self.cli("assemble", plan, self.base / "out.mp4", "--encoder", "libx264", ok=False)
+        self.assertIn("do not match primary", error)
+        plan.write_text(
+            json.dumps([{"source": str(self.video), "start_frame": 10, "end_frame": 10}]),
+            encoding="utf8",
+        )
+        error = self.cli("assemble", plan, self.base / "out.mp4", "--encoder", "libx264", ok=False)
+        self.assertIn("start_frame < end_frame", error)

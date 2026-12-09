@@ -70,7 +70,7 @@ def python_for(script, action=None):
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
-        if script == "fast_media.py" and action not in {"segment", "screenshot"}:
+        if script == "fast_media.py" and action not in {"segment", "screenshot", "assemble"}:
             # The MCP caller uses only the metadata subcommand, which can use PyAV alone.
             return media_python(()) if ffprobe else media_python(("av",))
         if not ffmpeg:
@@ -297,7 +297,7 @@ def export_subtitles(source, ass, output, user_request, encoder="auto", video_st
         args.extend(["--video-stream", str(video_stream)])
     if music_icon is not None:
         args.extend(["--music-icon", json.dumps(music_icon, allow_nan=False)])
-    return run_media_tool("burn_subtitles.py", args)
+    return run_media_tool("burn_subtitles.py", args, timeout=600)
 
 
 def extract_dialogue(

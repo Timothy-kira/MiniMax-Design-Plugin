@@ -1138,6 +1138,303 @@ def audio_window(args):
     }
 
 
+def _color_args(video):
+    args = []
+    for key, flag, unspecified in (
+        ("color_range", "-color_range", "0"),
+        ("color_space", "-colorspace", "2"),
+        ("color_transfer", "-color_trc", "2"),
+        ("color_primaries", "-color_primaries", "2"),
+        ("chroma_location", "-chroma_sample_location", "0"),
+    ):
+        value = video.get(key)
+        if value is not None and str(value) not in {
+            "unknown",
+            "unspecified",
+            "reserved",
+            "N/A",
+            unspecified,
+        }:
+            args.extend([flag, str(value)])
+    return args
+
+
+def _split_route_input_args(input_args):
+    """Separate global device options (e.g. -vaapi_device) from per-input decoder flags."""
+    global_args, per_input_args = [], []
+    i = 0
+    while i < len(input_args):
+        flag = input_args[i]
+        pair = [flag, input_args[i + 1]] if i + 1 < len(input_args) else [flag]
+        if flag == "-hwaccel" or flag.startswith("-hwaccel_"):
+            per_input_args.extend(pair)
+        else:
+            global_args.extend(pair)
+        i += len(pair)
+    return global_args, per_input_args
+
+
+def _count_rendered_frames(path):
+    try:
+        import av
+    except ImportError:
+        probe = metadata(path)
+        video = next((s for s in probe["streams"] if s["codec_type"] == "video"), None)
+        if not video:
+            return 0, None
+        nb = video.get("nb_frames")
+        if nb is not None and str(nb).isdigit():
+            return int(nb), (video.get("width"), video.get("height"))
+        return None, (video.get("width"), video.get("height"))
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            return 0, None
+        stream = container.streams.video[0]
+        count = stream.frames or sum(1 for _ in container.decode(stream))
+        return count, (stream.codec_context.width, stream.codec_context.height)
+
+
+def assemble(args):
+    """Join frame-exact SDR clip intervals in a native YUV420P FFmpeg filter graph."""
+    from media_index import source_stamp
+
+    plan_path = args.plan.resolve(strict=True)
+    raw_plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
+    raw_clips = raw_plan["clips"] if isinstance(raw_plan, dict) and "clips" in raw_plan else raw_plan
+    if not isinstance(raw_clips, list) or not raw_clips:
+        raise ValueError("Assemble plan must contain a nonempty clips list")
+
+    clips = []
+    deps = [plan_path]
+    input_stamps = {plan_path: source_stamp(plan_path)}
+    for idx, entry in enumerate(raw_clips, 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Clip {idx} must be a JSON object")
+        src_raw = entry.get("source")
+        start_f = entry.get("start_frame")
+        end_f = entry.get("end_frame")
+        v_stream = entry.get("video_stream", 0)
+        if not isinstance(src_raw, str) or not src_raw.strip():
+            raise ValueError(f"Clip {idx} requires a source path")
+        if (
+            type(start_f) is not int
+            or type(end_f) is not int
+            or start_f < 0
+            or end_f <= start_f
+        ):
+            raise ValueError(f"Clip {idx} requires integer 0 <= start_frame < end_frame")
+        if type(v_stream) is not int or v_stream < 0:
+            raise ValueError(f"Clip {idx} requires a nonnegative integer video_stream")
+        src_path = Path(src_raw)
+        if not src_path.is_absolute():
+            src_path = plan_path.parent / src_path
+        src_path = src_path.resolve(strict=True)
+        if src_path not in input_stamps:
+            input_stamps[src_path] = source_stamp(src_path)
+            deps.append(src_path)
+        clips.append({
+            "source": src_path,
+            "start_frame": start_f,
+            "end_frame": end_f,
+            "video_stream": v_stream,
+        })
+
+    audio_path = None
+    if args.audio:
+        audio_path = args.audio.resolve(strict=True)
+        deps.append(audio_path)
+        input_stamps[audio_path] = source_stamp(audio_path)
+
+    ass_path = None
+    if args.ass:
+        ass_path = args.ass.resolve(strict=True)
+        if ass_path.suffix.lower() not in {".ass", ".ssa"}:
+            raise ValueError("Provide ASS or SSA subtitles")
+        deps.append(ass_path)
+        input_stamps[ass_path] = source_stamp(ass_path)
+
+    target = output_path(args.output, deps)
+
+    probes = {}
+    shape = None
+    primary_probe = None
+    primary_video = None
+    for clip in clips:
+        src = clip["source"]
+        if src not in probes:
+            probes[src] = metadata(src)
+        probe = probes[src]
+        videos = [
+            s for s in probe["streams"]
+            if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+        ]
+        if clip["video_stream"] >= len(videos):
+            raise ValueError(f"Missing video stream {clip['video_stream']} in {src}")
+        vinfo = videos[clip["video_stream"]]
+        if str(vinfo.get("color_transfer")) in {"smpte2084", "arib-std-b67", "16", "18"}:
+            raise ValueError(f"Native 8-bit yuv420p assemble requires SDR input: {src}")
+        dims = (vinfo.get("width"), vinfo.get("height"))
+        if not dims[0] or not dims[1]:
+            raise ValueError(f"Unknown picture dimensions in {src}")
+        if shape is None:
+            shape = dims
+            primary_probe = probe
+            primary_video = vinfo
+        elif dims != shape:
+            raise ValueError(f"Clip dimensions {dims} do not match primary {shape}: {src}")
+
+    if args.fps:
+        fps = Fraction(str(args.fps))
+    else:
+        rate_str = primary_video.get("avg_frame_rate") or primary_video.get("r_frame_rate") or "0/0"
+        if rate_str in {"0/0", "0", ""}:
+            rate_str = primary_video.get("r_frame_rate") or "0/0"
+        if rate_str in {"0/0", "0", ""}:
+            raise ValueError("Could not determine picture frame rate; pass --fps")
+        fps = Fraction(str(rate_str))
+    if not 0 < fps <= 240:
+        raise ValueError("Invalid picture frame rate")
+    fps_expr = f"{fps.numerator}/{fps.denominator}" if fps.denominator != 1 else str(fps.numerator)
+
+    total_frames = sum(clip["end_frame"] - clip["start_frame"] for clip in clips)
+    expected_duration = Fraction(total_frames, 1) / fps
+    faststart = not getattr(args, "no_faststart", False)
+    workload = "subtitle-export" if ass_path else "picture"
+    routes, calibration = encoder_routes(
+        args.encoder,
+        clips[0]["source"],
+        workload,
+        duration=float(expected_duration),
+        video_index=primary_video["index"],
+        media=primary_probe,
+        faststart=faststart,
+    )
+    color = _color_args(primary_video)
+
+    def verify_inputs():
+        for path, stamp in input_stamps.items():
+            if source_stamp(path) != stamp:
+                raise ValueError(f"Assemble input changed during rendering: {path}")
+
+    attempts = []
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
+        stage = Path(stage_dir)
+        if ass_path is not None:
+            shutil.copyfile(ass_path, stage / "subtitle.ass")
+        result = stage / "assembled.mp4"
+        for i, route in enumerate(routes):
+            global_in, per_in = _split_route_input_args(route.input_args)
+            input_flags = [*global_in]
+            graph = []
+            for idx, clip in enumerate(clips):
+                input_flags.extend([*per_in, "-i", str(clip["source"])])
+                out_lbl = "joined" if len(clips) == 1 else f"v{idx}"
+                graph.append(
+                    f"[{idx}:v:{clip['video_stream']}]"
+                    f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
+                    f"setpts=PTS-STARTPTS,fps={fps_expr},format=yuv420p[{out_lbl}]"
+                )
+            if len(clips) > 1:
+                inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
+                graph.append(f"{inputs_cat}concat=n={len(clips)}:v=1:a=0[joined]")
+
+            post_filters = []
+            if ass_path is not None:
+                post_filters.append(subtitle_filter("subtitle.ass"))
+            if route.video_filter:
+                post_filters.append(route.video_filter.lstrip(","))
+            if post_filters:
+                graph.append(f"[joined]{','.join(post_filters)}[vout]")
+                v_map = "[vout]"
+            else:
+                v_map = "[joined]"
+
+            audio_flags = ["-an"]
+            if audio_path is not None:
+                audio_idx = len(clips)
+                input_flags.extend(["-i", str(audio_path)])
+                audio_flags = [
+                    "-map",
+                    f"{audio_idx}:a:0",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "256k",
+                    "-ar",
+                    "48000",
+                    "-af",
+                    f"apad,atrim=duration={float(expected_duration):.9f}",
+                ]
+
+            try:
+                transcode(
+                    [
+                        "-abort_on",
+                        "empty_output",
+                        *input_flags,
+                        "-filter_complex_threads",
+                        "4",
+                        "-filter_complex",
+                        ";".join(graph),
+                        "-map",
+                        v_map,
+                        *audio_flags,
+                        "-r",
+                        fps_expr,
+                        "-fps_mode",
+                        "cfr",
+                        *route.output_args,
+                        *color,
+                        *(["-movflags", "+faststart"] if faststart else []),
+                        str(result),
+                    ],
+                    stage,
+                )
+                break
+            except RuntimeError as error:
+                if i == len(routes) - 1:
+                    raise
+                attempts.append(
+                    {
+                        "encoder": route.name,
+                        "route": route.id,
+                        "render_error": str(error),
+                    }
+                )
+                mark_route_failed(route, calibration, error)
+
+        verify_inputs()
+        observed_frames, observed_shape = _count_rendered_frames(result)
+        if observed_shape != shape:
+            raise ValueError(f"Assembled dimensions {observed_shape} did not match {shape}")
+        if observed_frames is not None and observed_frames != total_frames:
+            raise ValueError(
+                f"Assembled frame count {observed_frames} did not match planned {total_frames}"
+            )
+        if audio_path is not None:
+            rendered_meta = metadata(result)
+            if not any(s["codec_type"] == "audio" for s in rendered_meta["streams"]):
+                raise ValueError("Assembled output is missing the requested audio stream")
+        result.replace(target)
+
+    return {
+        "output": str(target),
+        "pipeline": "native_yuv420p_filter_complex",
+        "clips": len(clips),
+        "total_frames": total_frames,
+        "fps": fps_expr,
+        "duration_seconds": float(expected_duration),
+        "width": shape[0],
+        "height": shape[1],
+        "encoder": route.name,
+        "route": route.id,
+        "audio": "aac" if audio_path is not None else "none",
+        "subtitles": str(ass_path) if ass_path is not None else None,
+        "attempts": attempts,
+        "calibration": calibration,
+    }
+
+
 def remux(args):
     sources = [args.source.resolve(strict=True), args.audio.resolve(strict=True)]
     target = output_path(args.output, sources)
@@ -1286,6 +1583,25 @@ def main():
     mux.add_argument("source", type=Path)
     mux.add_argument("audio", type=Path)
     mux.add_argument("output", type=Path)
+    join = subs.add_parser(
+        "assemble",
+        help="join frame-exact SDR clip intervals in a native YUV420P filter graph",
+    )
+    join.add_argument("plan", type=Path, help="JSON list or {\"clips\": [...]} of {source, start_frame, end_frame}")
+    join.add_argument("output", type=Path)
+    join.add_argument("--audio", type=Path, help="optional master audio track to mux as AAC")
+    join.add_argument("--ass", type=Path, help="optional ASS/SSA subtitles burned at 2x supersampling")
+    join.add_argument("--fps", help="override output frame rate, e.g. 24 or 24000/1001")
+    join.add_argument(
+        "--encoder",
+        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        default="auto",
+    )
+    join.add_argument(
+        "--no-faststart",
+        action="store_true",
+        help="skip relocating MP4 metadata for an intermediate local assembly",
+    )
     args = parser.parse_args()
     try:
         if args.action == "metadata":
@@ -1297,6 +1613,7 @@ def main():
                 "overview": overview,
                 "proxy": proxy,
                 "segment": segment,
+                "assemble": assemble,
                 "audio-window": audio_window,
                 "remux-audio": remux,
             }[args.action](args)

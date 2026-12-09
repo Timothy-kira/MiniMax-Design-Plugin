@@ -362,3 +362,16 @@ class SubtitleExportTests(unittest.TestCase):
         data = self.source.read_bytes()
         self.assertIn("separate from input", self.cli(self.source, ok=False))
         self.assertEqual(self.source.read_bytes(), data)
+
+    def test_subtitle_export_wrappers_allow_long_render_timeout(self):
+        from unittest.mock import patch
+        import editorial_tools
+        import media_tools
+
+        with patch.object(media_tools, "run_media_tool", return_value={"output": str(self.output)}) as mock_run:
+            media_tools.export_subtitles(str(self.source), str(self.ass), str(self.output), "添加字幕")
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 600)
+            editorial_tools.burn_approved_subtitles(
+                str(self.source), str(self.ass), str(self.folder / "approval.json"), str(self.output)
+            )
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 600)

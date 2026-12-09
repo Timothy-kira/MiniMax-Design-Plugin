@@ -360,4 +360,4 @@ def burn_approved_subtitles(source, ass, approval, output, encoder="auto", video
     args = [*paths, "--approval", str(_absolute(approval)), "--encoder", encoder]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
-    return media_tools.run_media_tool("burn_subtitles.py", args)
+    return media_tools.run_media_tool("burn_subtitles.py", args, timeout=600)
