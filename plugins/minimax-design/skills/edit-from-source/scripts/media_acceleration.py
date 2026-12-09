@@ -17,9 +17,9 @@ from time import perf_counter
 
 from capture_color_lut import REC709_FRAME_FILTER, REC709_TAGS, SEGMENT_LUT_FILTER, stage_lut
 
-SCHEMA = 1
-SAMPLE_TIMEOUT = 7
-PROFILE_TIMEOUT = 24
+SCHEMA = 2
+SAMPLE_TIMEOUT = 15
+PROFILE_TIMEOUT = 48
 PROXY_SCALE = "scale=w='max(2,trunc(min(iw,960)/2)*2)':h=-2"
 PROXY_OPTIONS = {
     "libx264": ["-preset", "veryfast", "-crf", "27"],
@@ -256,7 +256,11 @@ def build_routes(requested, workload, codec_options, threads):
             options = PROXY_OPTIONS[name]
         elif workload in SUBTITLE_WORKLOADS:
             options = SUBTITLE_EXPORT_OPTIONS.get(name, options)
-        pixel_format = "vaapi" if name == "h264_vaapi" else "yuv420p"
+        pixel_format = (
+            "vaapi"
+            if name == "h264_vaapi"
+            else ("nv12" if name == "h264_qsv" else "yuv420p")
+        )
         out = ["-c:v", name, *options]
         if name == "libx264" and workload != "proxy":
             out += ["-threads", str(threads)]
@@ -274,12 +278,16 @@ def build_routes(requested, workload, codec_options, threads):
         return [make(requested), cpu]
     routes = [cpu]
     if sys.platform == "darwin":
-        routes.append(make("h264_videotoolbox"))
+        routes += [
+            make("h264_videotoolbox"),
+            make("h264_videotoolbox", ("-hwaccel", "videotoolbox")),
+        ]
     else:
         routes += [
             make("h264_nvenc"),
             make("h264_nvenc", ("-hwaccel", "cuda")),
             make("h264_qsv"),
+            make("h264_qsv", ("-hwaccel", "qsv")),
             make("h264_amf"),
         ]
         if sys.platform == "win32":
@@ -379,7 +387,7 @@ def _measure(
     *, lut=None, faststart=True,
 ):
     available = _advertised(ffmpeg)
-    wanted, max_seconds = {"short": (16, 1.0), "medium": (72, 3.0), "long": (144, 6.0)}[
+    wanted, max_seconds = {"short": (16, 1.0), "medium": (72, 3.0), "long": (240, 10.0)}[
         length
     ]
     time_limit = (
@@ -628,7 +636,10 @@ def mark_route_failed(route, record, error):
     if not re.search(
         r"no (capable devices|supported devices|va display|device available)|"
         r"cannot load (libcuda|nvcuda)|driver does not support|unsupported device|"
-        r"device (lost|removed)|cuda_error_no_device",
+        r"device (lost|removed)|cuda_error_no_device|"
+        r"error initializing an mfx session|mfx.*(failed|error|unavailable)|"
+        r"qsv.*(failed|error|unavailable)|amf.*(failed|error|unavailable)|"
+        r"cannot create compression session|videotoolbox.*(failed|error|unavailable)",
         str(error),
         flags=re.I,
     ):

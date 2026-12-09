@@ -994,3 +994,68 @@ class FastMediaTests(unittest.TestCase):
         )
         error = self.cli("assemble", plan, self.base / "out.mp4", "--encoder", "libx264", ok=False)
         self.assertIn("start_frame < end_frame", error)
+
+    def test_darwin_routes_include_apple_silicon_videotoolbox_hwaccel(self):
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+            from fast_media import ENCODERS, _split_route_input_args
+            from media_acceleration import build_routes
+
+            with patch("media_acceleration.sys.platform", "darwin"):
+                auto_routes = build_routes("auto", "subtitle-export", ENCODERS, 8)
+                explicit = build_routes("h264_videotoolbox", "picture", ENCODERS, 8)
+
+            self.assertEqual(
+                [r.id for r in auto_routes],
+                ["libx264", "h264_videotoolbox", "h264_videotoolbox -hwaccel videotoolbox"],
+            )
+            self.assertEqual([r.name for r in explicit], ["h264_videotoolbox", "libx264"])
+            vt_hw = auto_routes[-1]
+            self.assertEqual(_split_route_input_args(vt_hw.input_args), ([], ["-hwaccel", "videotoolbox"]))
+            self.assertIn("-allow_sw", vt_hw.output_args)
+            self.assertIn("yuv420p", vt_hw.output_args)
+
+    def test_intel_qsv_uses_nv12_and_includes_qsv_hwaccel_across_platforms(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ, {"MINIMAX_MEDIA_CACHE": str(self.base / "profiles")}),
+        ):
+            from fast_media import ENCODERS, _split_route_input_args
+            from media_acceleration import build_routes, calibrated_routes
+
+            with patch("media_acceleration.sys.platform", "win32"):
+                win_routes = build_routes("auto", "subtitle-export", ENCODERS, 8)
+            qsv_win = [r for r in win_routes if r.name == "h264_qsv"]
+            self.assertEqual(
+                [r.id for r in qsv_win],
+                ["h264_qsv", "h264_qsv -hwaccel qsv", "h264_qsv -hwaccel d3d11va"],
+            )
+            for route in qsv_win:
+                self.assertEqual(route.output_args[-2:], ("-pix_fmt", "nv12"))
+            self.assertEqual(
+                _split_route_input_args(qsv_win[1].input_args), ([], ["-hwaccel", "qsv"])
+            )
+
+            # Verify calibration picks the fastest measured route per device (Intel, NVIDIA, Apple, CPU).
+            stream = {"index": 0, "width": 1920, "height": 1080, "codec_name": "h264"}
+            intel_hw = {"graphics": {"present_pci_vendors": ["8086"]}, "accelerator_env": {}}
+
+            def intel_fastest(_ff, _src, candidates, *_, **_kw):
+                timings = {"h264_qsv -hwaccel qsv": 1.1, "h264_qsv": 1.5, "libx264": 6.0}
+                return [
+                    {"id": r.id, "seconds": timings[r.id]}
+                    if r.id in timings
+                    else {"id": r.id, "status": "failed"}
+                    for r in candidates
+                ]
+
+            with (
+                patch("media_acceleration.sys.platform", "win32"),
+                patch("media_acceleration._hardware", return_value=intel_hw),
+                patch("media_acceleration._measure", side_effect=intel_fastest),
+            ):
+                selected, profile = calibrated_routes(
+                    FFMPEG, self.video, win_routes, stream, "subtitle-export", 8, 0, 60
+                )
+            self.assertEqual(selected[0].id, "h264_qsv -hwaccel qsv")
+            self.assertEqual(selected[-1].name, "libx264")
+            self.assertEqual(profile["excluded_routes"], [])
