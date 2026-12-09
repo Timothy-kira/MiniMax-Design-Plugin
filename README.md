@@ -52,7 +52,21 @@ Windows 上，豆包内置工作模式的目录位于 `%LOCALAPPDATA%\Doubao\Use
 
 要在豆包工作列表里看到统一的 `minimax-design` 入口，打开「插件 · 技能 · 伙伴 → 技能 → 添加 → 上传技能」，导入 [MiniMax Design 技能入口](integrations/doubao/minimax-design/SKILL.md)。这个入口读取本机安装目录中的工作流，随本机包更新生效。客户端的技能列表以已登记的技能为准。 [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
 
-在「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」中选择 STDIO，按安装回执添加 `minimax-design`（画布、原生生成和资产；支持直连或 STDIO 封装，重启 MiniMax Design 后只读发现会自动重连）及 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。Windows 的回执位于 `%LOCALAPPDATA%\MiniMaxDesign\installer\doubao-work-connectors.json`。命令栏只填回执中的 Python 可执行文件路径，参数栏按 `args` 顺序逐行拆填（`-B` 与脚本路径分两条，勿把 `-B` 填进命令栏），环境变量按 `env` 填写。自定义本机 MCP 连接器仅在 **PC 桌面端「本地电脑」模式** 中挂载（手机端远程控电脑或云端沙箱 `cloud_vm` 不会加载桌面端自定义连接器）。随后在本地任务试用 `list_projects` 与 `list_cards`。使用 STDIO `doubao_design_server.py` 时，画布落在具体项目上的操作要带 `projectId`，以便不同豆包任务可同时访问各自的项目；直连本地 HTTP `http://127.0.0.1:18810/mcp` 时则先调用 `open_project` 选定项目。 [豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins)
+在「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」中选择 **STDIO**，按安装回执分别添加 `minimax-design`（画布、原生生成和资产；重启 MiniMax Design 后只读发现会自动重连）和 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。Windows 的回执位于 `%LOCALAPPDATA%\MiniMaxDesign\installer\doubao-work-connectors.json`。填写表单时请严格区分字段：
+
+| 表单栏位 | `minimax-design` | `minimax-design-compute` |
+| --- | --- | --- |
+| 服务器名称 | `minimax-design` | `minimax-design-compute` |
+| 传输类型 | `STDIO` | `STDIO` |
+| 命令（只填 Python 路径，勿填连接器名或 `-B`） | 回执中的 `command`（如 `...\python.exe`） | 回执中的 `command`（如 `...\python.exe`） |
+| 参数（分 **2 条** 逐条添加） | 第 1 条 `-B`，第 2 条 `...\doubao-work\doubao_design_server.py` | 第 1 条 `-B`，第 2 条 `...\doubao-work\server.py` |
+| 环境变量 | `PYTHONIOENCODING=utf-8` | `PYTHONIOENCODING=utf-8`、`MINIMAX_DESIGN_LOCAL_NOTIFICATIONS=1` |
+
+保存并启用后，常见界面核对要点：
+
+- 本机接入通过 **2 个自定义连接器** + **「我的技能」里的 `minimax-design` 及配套技能** 生效，不会在官方插件区生成商店插件卡片，也无需使用「上传插件（ZIP 插件包）」入口。连接器启动成功后会归入正常启用区域，不再停留在「运行失败」分组中。
+- 自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载（手机端远程控电脑或云端沙箱 `cloud_vm` 不会加载桌面端自定义连接器），且当前登录的豆包配置（如 `Default`）需与登记连接器、安装技能的配置一致。
+- 在桌面端「本地电脑」任务中试用 `list_projects` 与 `list_cards` 完成验收。使用 STDIO `doubao_design_server.py` 时，落在具体项目上的画布操作需显式带 `projectId`（支持多任务并发访问不同项目）；若改用直连本地 HTTP `http://127.0.0.1:18810/mcp`，则先调用 `open_project` 选定项目。 [豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins)
 
 以后用新发布包运行 `python install.py --all-hosts`，一次同步已登记的豆包工作和其他宿主。单独更新已登记的豆包工作，运行 `python install.py --doubao-work`。连接器引用固定安装路径，重启连接器即可加载新版本。技能在同一份 `skills/` 内维护，工具引用使用注册名或宿主显示的名称。MiniMax Code 的 PTC、原生作业通知和工具注册名沿用现有入口。
 
