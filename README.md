@@ -5,17 +5,24 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 0.1.41 的读取与剪辑
+## 本地读取、抽帧与并发交互（0.1.85）
 
-- 同时列模型卡、LoRA 或多个作业状态时，用一次 `read_batch` 提交独立查询。最多 20 项、三路并行，按输入顺序返回结果。需要遇错即停时设 `stop_on_error`，后续项不会启动。
-- 全文件强校验仍是默认。受信本地盘可显式使用 `--fingerprint trusted-local` 复用已核验摘要。兼容的 AVC 时间线可按包建立精确帧索引，其他时间线走解码。仅在导出本地中间片时，可用 `--no-faststart` 跳过 MP4 索引搬移。
-- 计划计算期间可以独立查询或取消已有作业。大目录扫描超限会回滚并保留旧索引。完成画布交付后继续以全文件 SHA-256 校验收据。
+- 同时列模型卡、LoRA、探针媒体规格或查询多个作业状态时，用一次 `read_batch` 提交独立查询。最多 20 项、**6 路并行**（本机只读通道 `local_reads` 同样支持最高 6 路并发），按输入顺序返回结果；需要遇错即停时设 `stop_on_error`。
+- `probe_edit_media` 与 `align_edit_timeline` 优先在 MCP 进程内直读直算（免反复拉起子进程），并复用跨会话共享的 `~/.minimax-design/source-cache`（缓存已核验的媒体规格、色彩识别、帧表与文件指纹；支持 Windows NTFS/ReFS、Linux 本地文件系统及 **macOS / Apple M 系列本地 APFS/HFS**，文件任意修改即自动失效）。只读时间轴排布不再被渲染或烧录字幕锁阻塞。
+- 对规范逐行恒定帧率 H.264（`avc1`）与含 10-bit 在内的 HEVC（`hvc1`）（含无前导编辑表、无丢帧且 PTS 严格双射的常规 B 帧 MP4），`frames` 即使不传 `--index` 也默认启用内存 `packet_index()` + 精确整数 PTS 关键帧跳转（与从第 0 帧顺序解码逐字节一致，不损失精细剪辑精度；VFR 或带前导编辑表自动回退精确解码表）。无损 PNG 统一使用 `-compression_level 1` 快压；`overview` 与粗剪联络表 4 线程并发生成；`export_video_screenshots(..., times=...)` 在候选模式下额外生成单张编号 `contact_sheet`，便于 Agent 一次读图初筛后再按需放大终选帧。
+- 全文件强校验在 `frames --index` 与 `segment --cache` 仍为默认；时间轴对齐与粗剪在受信本地盘默认使用 `trusted-local`（含 `ChangeTime` 与三段采样校验，可显式切回 `strict`）。仅在导出本地中间片时，可用 `--no-faststart` 跳过 MP4 索引搬移。计划计算期间可以独立查询或取消已有作业；完成画布交付后继续以全文件 SHA-256 校验收据。
 
-## 本地媒体自动加速与时间轴对齐
+## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 
-- 首次执行一类本地媒体任务时，对当前 FFmpeg 能实际运行的 CPU 与显卡路线做短测。复用最快可用结果，设备、驱动或 FFmpeg 构建变化后重新测。可在分段、代理和字幕烧录时指定编码器。
+- 多段按精确帧区间裁剪、中段删帧、跨片拼接并一次合入音频或两倍超采样 ASS 字幕时，默认使用原生 YUV420P 滤镜管线 `fast_media.py assemble`（单次 FFmpeg `filter_complex` 保持 `yuv420p` 完成 `trim/concat/ass` 并校验成片总帧数与分辨率，避免常规剪辑走 Python 逐帧 RGB `rawvideo` 管道带来的色彩往返损耗与管道死锁）。
+- 分段（`segment`）、多段组接（`assemble`）、代理（`proxy`）和字幕烧录（`burn_subtitles`）默认 `--encoder auto`：首次执行一类任务时，用本机 FFmpeg 实测所有可用路线并缓存最快结果（长片段 `>10s` 使用 240 帧 / 10 秒稳态样本，避免双显卡冷启动误判），硬件拒载时按实测顺序自动回退至次优路线或 CPU `libx264`。全平台自动覆盖：
+  - **NVIDIA（Windows / Linux）**：`h264_nvenc`、`h264_nvenc -hwaccel cuda`
+  - **Intel（Windows / Linux 核显与 Arc）**：`h264_qsv`（原生 `nv12` 输入面）、`h264_qsv -hwaccel qsv`、`h264_qsv -hwaccel d3d11va`（Windows）及 `h264_vaapi`（Linux）
+  - **AMD（Windows / Linux）**：`h264_amf`、`h264_amf -hwaccel d3d11va`（Windows）及 `h264_vaapi`（Linux）
+  - **Apple M 系列（macOS）**：`h264_videotoolbox`、`h264_videotoolbox -hwaccel videotoolbox`
+  - **CPU 兜底**：`libx264`（按可用逻辑核数自动设线程）
 - 插件可从剧本或分镜读取对白和预估时间窗，再以原声确定字幕落点。原片的识别与已核准的字幕时间独立保存，换字幕文案、摘取片段或重剪时直接复用。
-- 用 `align_edit_timeline` 将已确认的对白与 BGM 时间对齐到新版剪点。同一首歌连续拼接时移除接缝处的分段淡化。字幕可一次烧录并直拷原音轨，再批量抽取字幕边界供验收。[本地媒体工具用法](plugins/minimax-design/skills/edit-from-source/references/fast-media.md)
+- 用 `align_edit_timeline` 将已确认的对白与 BGM 时间对齐到新版剪点（`tracks="both"` 进程内共享文件指纹一次完成）。同一首歌连续拼接时移除接缝处的分段淡化。字幕可一次烧录并直拷原音轨（`export_edit_subtitles` / `burn_approved_subtitles` 均支持 600 秒长渲染超时），再批量抽取字幕边界供验收。[本地媒体工具用法](plugins/minimax-design/skills/edit-from-source/references/fast-media.md)
 - 按日期导入原片时，用 `scan_device_media` 查看已挂载的相机、读卡器或素材目录各天的素材，再用 `import_device_media` 导入已选日期。指定设备名称时，按「设备/原片/日期」归档，并在「设备/剪辑」保存后续剪辑。重复内容复用已有文件，同名的不同片段分别保存。
 - 粗剪时用 `preview_rough_cut` 给出大致入点和出点，每个点默认前后各取 0.2 秒的所有呈现帧。用户选定帧号后，用 `confirm_rough_cut` 输出本地 MP4 和绑定原片的剪辑工程，并清理本次选帧图片。已确认的 D-Log 原片可在预览时指定匹配的本地 LUT，导出自动沿用同一份 LUT。
 - 用 `probe_edit_color` 核对已验证的 Pocket 4 录制模式。识别到指定固件的 D-Log 且本地官方 LUT 可用时，粗剪和 `render_edit_segment` 会自动还原至 Rec.709。混剪时先逐段渲染，再拼接并合入音轨。其他模式保持原色；已确认的其他对数录制模式可手动指定匹配 LUT。
@@ -69,7 +76,7 @@ Windows 上，豆包内置工作模式的目录位于 `%LOCALAPPDATA%\Doubao\Use
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
 - **`camera-movement`** 支持短剧构思、写剧本和改稿，并把场景中的动作转成具体的机位、构图和运镜提示词。可以只调整指定镜头，按需制作白模预演。
 - **`split-video-draft`** 按试拍时长把分镜拆成可独立使用的提示词，保留跨段动作和台词的衔接。收到试拍反馈后，同步修订母稿与对应片段。
-- **`edit-from-source`** 用本地工程从原片剪辑，支持分别修剪画面和声音、更换音轨和翻译字幕。后续改稿可按工程记录从源素材重新渲染。开始剪下一集时会询问上一集保留哪个终版，确认后清理已登记的中间产物并报告释放的空间。
+- **`edit-from-source`** 用本地工程从原片剪辑，支持按设备与日期去重导入、原生 YUV420P 多段帧级组接与全平台硬件加速、共享缓存快速探针与时间轴对齐、分轨调音和双语字幕烧录。后续改稿可按工程记录从源素材重新渲染；开始剪下一集时会询问上一集保留哪个终版，确认后清理已登记的中间产物并报告释放的空间。
 - **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，根据参考图片设计或复刻场景；先逐场交付可复制的静帧提示词，再按选择生成或交用户在其他 App 使用。
 - **`star-entrance`** 用于明星或重要角色出场的分镜设计。按场面需要选用局部亮相、目击者反应、跟拍或环绕，把剪点落在人物动作和视线变化上。
 - **`design-character-lookup`**：在写分镜或分配 `<Picture N>` 前，从 MiniMax Design 画布资产中解析角色昵称、别名与固定外观设定。角色换整套造型时，以完整清晰的身份原图一次换好左侧大头像和右侧三视图，核对穿法、版型后再按需本地打码。
