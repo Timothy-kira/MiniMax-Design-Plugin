@@ -282,7 +282,21 @@ def codex_cache_matches(registered, payload, requested_version):
                for entry in json.loads(output)["installed"])
 
 
-def doubao_skill_changes(target, release, previous):
+def skill_frontmatter_name(data):
+    text = data.decode("utf-8", errors="ignore").lstrip("\ufeff")
+    if not text.startswith("---"):
+        return None
+    lines = text.splitlines()
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        match = re.match(r"^\s*name\s*:\s*[\"']?([^\"'#\r\n]+?)[\"']?\s*$", line)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def doubao_skill_changes(target, release, previous, *, adopt_existing=False):
     current_skills = {}
     new_skills = {name.removeprefix("skills/"): data for name, data in release.items()
                   if name.startswith("skills/")}
@@ -292,7 +306,47 @@ def doubao_skill_changes(target, release, previous):
     for skill in {PurePosixPath(name).parts[0] for name in declared}:
         for name, data in read_package(target / skill).items():
             current_skills[f"{skill}/{name}"] = data
+    if adopt_existing:
+        for skill in {PurePosixPath(name).parts[0] for name in new_skills}:
+            existing_skill_md = current_skills.get(f"{skill}/SKILL.md")
+            if existing_skill_md is None or skill_frontmatter_name(existing_skill_md) != skill:
+                continue
+            for name in new_skills:
+                if name.startswith(skill + "/") and name in current_skills and name not in old_skills:
+                    old_skills[name] = current_skills[name]
     return changes_for(target, current_skills, new_skills, old_skills)
+
+
+def doubao_entry_skill_changes(root, doubao_skills):
+    source = root / "integrations/doubao/minimax-design/SKILL.md"
+    target = doubao_skills / "minimax-design/SKILL.md"
+    if not source.is_file() or not target.is_file():
+        return []
+    before = read_file(target)
+    after = source.read_bytes()
+    if before is None or before.replace(b"\r\n", b"\n") == after.replace(b"\r\n", b"\n"):
+        return []
+    if b"\r\n" in before and b"\r\n" not in after:
+        after = after.replace(b"\n", b"\r\n")
+    return [Change(target, before, after)]
+
+
+def doubao_active_profile_warning(doubao_skills):
+    try:
+        if doubao_skills.name != ".user_skills" or len(doubao_skills.parents) < 5:
+            return None
+        profile_dir = doubao_skills.parents[3]
+        local_state = profile_dir.parent / "Local State"
+        if not local_state.is_file():
+            return None
+        data = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
+        last_used = data.get("profile", {}).get("last_used")
+        if isinstance(last_used, str) and last_used and last_used != profile_dir.name:
+            return (f"Doubao Local State last_used profile is '{last_used}', "
+                    f"but registered skills_dir uses '{profile_dir.name}'.")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return None
 
 
 def doubao_connectors(plugin):
@@ -382,15 +436,24 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             if "doubao_design_server.py" not in effective:
                 raise ValueError("This release has no Doubao Work connector")
             skills_path = (str(doubao_skills) + "\n").encode("utf-8")
-            baseline = (release if previous is None else previous) if skills_path == saved_skills else {}
-            planned["Doubao Work skills"] = doubao_skill_changes(doubao_skills, release, baseline)
+            same_profile = skills_path == saved_skills
+            baseline = (release if previous is None else previous) if same_profile else {}
+            planned["Doubao Work skills"] = (
+                doubao_skill_changes(doubao_skills, release, baseline,
+                                     adopt_existing=explicit_doubao and not same_profile)
+                + doubao_entry_skill_changes(root, doubao_skills)
+            )
     parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
                     if parallel is not None and (planned["MiniMax Parallel"] or args.parallel_launcher) else None)
     codex_needed = not doubao_only and not codex_cache_matches(registered, codex_expected, requested)
     receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
                "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
     if doubao_skills is not None:
-        receipt["doubao_work"] = {"skills_dir": str(doubao_skills), "connectors": doubao_connectors(doubao_plugin)}
+        doubao_receipt = {"skills_dir": str(doubao_skills), "connectors": doubao_connectors(doubao_plugin)}
+        profile_warning = doubao_active_profile_warning(doubao_skills)
+        if profile_warning is not None:
+            doubao_receipt["active_profile_warning"] = profile_warning
+        receipt["doubao_work"] = doubao_receipt
     elif skipped_doubao is not None:
         receipt["doubao_work"] = {"status": "skills_directory_missing", "skills_dir": str(skipped_doubao)}
 

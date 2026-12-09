@@ -17,7 +17,15 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design 查短
 - MiniMax H3 画布工作读取 `minimax-h3-design`，H3／Colab 作业读取 `minimax-design-colab`。
 - 其他任务按本机已安装技能的名称和描述选择对应工作流。
 
-调用原生画布工具时，先获取目标项目 ID，再将它填入每次项目工具调用的 `projectId` 字段。计算连接器按各工具实际参数填写，例如 `design_asset_search` 使用 `project_id`。缺少连接器或本地工作流时，报告实际找不到的名称或路径。
+调用原生画布工具时，先调用 `list_projects` 获取目标项目 ID：若当前项目工具参数声明了 `projectId`（STDIO 连接器），在每次调用中显式传入 `projectId`；若未声明 `projectId`（直连本地 HTTP `http://127.0.0.1:18810/mcp`），先调用 `open_project(projectId=...)` 选中目标项目，再调用后续项目工具。计算连接器按各工具实际参数填写，例如 `design_asset_search` 使用 `project_id`。
+
+## 连接排查要点
+
+缺少 `minimax-design` 或 `minimax-design-compute` 工具时，按实际现象逐项核对并直接报告缺失的名称或路径：
+
+- **确认运行模式**：自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载；从手机端远程控电脑或云端沙箱（`cloud_vm` / `multi_env`）发起的会话不会加载桌面端自定义连接器。
+- **确认当前配置目录**：多账号/多配置环境下，自定义连接器与技能按配置隔离；确认当前使用的豆包配置（如 `Default`）与 `doubao-work-connectors.json` 中的 `skills_dir` 及登记连接器的配置一致。
+- **确认 STDIO 表单字段**：若连接器提示启动失败，检查「命令」栏只填 Python 可执行文件路径，「参数」栏按 `args` 逐条填写（`-B` 与脚本路径分两行），不要把 `-B` 填进命令栏。
 
 ## 示例提问
 

@@ -299,6 +299,47 @@ class HostInstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "approved digest"):
             installers.plan_parallel_pin((launcher, plugin, original), [])
 
+    def test_doubao_profile_switch_adopts_stale_managed_skills_and_updates_entry_skill(self):
+        user_data = self.home / "Doubao/User Data"
+        user_data.mkdir(parents=True)
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        profile6_skills = user_data / "Profile 6/.doubao/agent_mode/workspace/.user_skills"
+        default_skills = user_data / "Default/.doubao/agent_mode/workspace/.user_skills"
+        profile6_skills.mkdir(parents=True)
+        default_skills.mkdir(parents=True)
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: v2\n---\nNew camera skill\n",
+        )
+        entry_source = self.release / "integrations/doubao/minimax-design/SKILL.md"
+        entry_source.parent.mkdir(parents=True)
+        entry_source.write_text("---\nname: minimax-design\n---\nUpdated entry\n", encoding="utf-8")
+
+        stale = default_skills / "camera-movement/SKILL.md"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("---\nname: camera-movement\ndescription: v1\n---\nOld camera skill\n", encoding="utf-8")
+        notes = default_skills / "camera-movement/notes.md"
+        notes.write_text("personal note\n", encoding="utf-8")
+        personal = default_skills / "gemma4-custom/SKILL.md"
+        personal.parent.mkdir(parents=True)
+        personal.write_text("keep me\n", encoding="utf-8")
+        entry_target = default_skills / "minimax-design/SKILL.md"
+        entry_target.parent.mkdir(parents=True)
+        entry_target.write_text("---\nname: minimax-design\n---\nOld entry\n", encoding="utf-8")
+
+        wrong = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=profile6_skills, doubao_only=True)
+        self.assertIn("Default", wrong["doubao_work"]["active_profile_warning"])
+        self.assertIn("Profile 6", wrong["doubao_work"]["active_profile_warning"])
+
+        fixed = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=default_skills, doubao_only=True)
+        self.assertNotIn("active_profile_warning", fixed["doubao_work"])
+        self.assertEqual(stale.read_text(encoding="utf-8"),
+                         "---\nname: camera-movement\ndescription: v2\n---\nNew camera skill\n")
+        self.assertEqual(entry_target.read_text(encoding="utf-8"),
+                         "---\nname: minimax-design\n---\nUpdated entry\n")
+        self.assertEqual(notes.read_text(encoding="utf-8"), "personal note\n")
+        self.assertEqual(personal.read_text(encoding="utf-8"), "keep me\n")
+
 
 if __name__ == "__main__":
     unittest.main()

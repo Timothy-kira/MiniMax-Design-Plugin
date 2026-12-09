@@ -45,7 +45,8 @@ class DesignConnector:
         self.session.close()
 
     def call(self, params):
-        name, arguments = params.get("name"), params.get("arguments", {})
+        raw_arguments = params.get("arguments")
+        name, arguments = params.get("name"), ({} if raw_arguments is None else raw_arguments)
         if not isinstance(name, str) or not isinstance(arguments, dict):
             return rpc_error(-32602, "Provide a tool name and an arguments object.")
 
@@ -54,8 +55,9 @@ class DesignConnector:
                 not isinstance(project, str) or not project.strip()):
             return rpc_error(-32602, "Provide the intended projectId from list_projects or create_project.")
 
+        normalized = {**params, "arguments": arguments}
         if name == "list_projects" or not self.projects_listed:
-            lookup = params if name == "list_projects" else {"name": "list_projects"}
+            lookup = normalized if name == "list_projects" else {"name": "list_projects", "arguments": {}}
             reply = self.forward("tools/call", lookup)
             if not failed(reply):
                 self.projects_listed = True
@@ -64,7 +66,7 @@ class DesignConnector:
 
         if name in {"open_project", "create_project"}:
             self.project = None
-            reply = self.forward("tools/call", params)
+            reply = self.forward("tools/call", normalized)
             if name == "open_project" and not failed(reply):
                 self.project = project
             return reply
@@ -80,38 +82,46 @@ class DesignConnector:
         native_arguments = {key: value for key, value in arguments.items() if key != "projectId"}
         return self.forward("tools/call", {**params, "arguments": native_arguments})
 
-    def handle(self, method, params):
+    def handle(self, method, params=None):
         if method == "ping":
             return {"result": {}}
         if method not in {"initialize", "tools/list", "tools/call"}:
             return rpc_error(-32601, f"Unknown method: {method}")
+        if params is None:
+            params = {}
         if not isinstance(params, dict):
             return rpc_error(-32602, "MCP params must be an object.")
 
-        try:
-            if self.forward is None:
-                self.initialization, self.forward = self.session.enter_context(connect(timeout=45, raw=True))
-            if method == "initialize":
-                requested = params.get("protocolVersion")
-                version = (requested if isinstance(requested, str) and requested in PROTOCOL_VERSIONS
-                           else self.initialization["protocolVersion"])
-                instructions = self.initialization.get("instructions", "")
-                return {"result": {**self.initialization, "protocolVersion": version,
-                                   "capabilities": {"tools": {"listChanged": False}},
-                                   "instructions": instructions + "\nPass projectId explicitly to each "
-                                   "project tool. This connector selects the project for that tool call."}}
-            if method == "tools/call":
-                return self.call(params)
-            reply = self.forward(method, params)
-            if "result" in reply:
-                result = reply["result"]
-                reply["result"] = {**result, "tools": [project_schema(tool) for tool in result["tools"]]}
-            return reply
-        except (OSError, RuntimeError, IncompleteRead, ValueError) as error:
-            # An interrupted tool might already have committed. Close the native
-            # session so the next explicit call can reconnect without replaying it.
-            self.close()
-            return rpc_error(-32000, f"MiniMax Design connection failed: {error}")
+        read_only = (method in {"initialize", "tools/list"}
+                     or (method == "tools/call" and params.get("name") == "list_projects"))
+        for attempt in range(2):
+            reused = self.forward is not None
+            try:
+                if self.forward is None:
+                    self.initialization, self.forward = self.session.enter_context(connect(timeout=45, raw=True))
+                if method == "initialize":
+                    requested = params.get("protocolVersion")
+                    version = (requested if isinstance(requested, str) and requested in PROTOCOL_VERSIONS
+                               else self.initialization["protocolVersion"])
+                    instructions = self.initialization.get("instructions", "")
+                    return {"result": {**self.initialization, "protocolVersion": version,
+                                       "capabilities": {"tools": {"listChanged": False}},
+                                       "instructions": instructions + "\nPass projectId explicitly to each "
+                                       "project tool. This connector selects the project for that tool call."}}
+                if method == "tools/call":
+                    return self.call(params)
+                reply = self.forward(method, params)
+                if "result" in reply:
+                    result = reply["result"]
+                    reply["result"] = {**result, "tools": [project_schema(tool) for tool in result["tools"]]}
+                return reply
+            except (OSError, RuntimeError, IncompleteRead, ValueError) as error:
+                # An interrupted tool might already have committed. Close the native
+                # session so the next explicit call can reconnect without replaying it.
+                self.close()
+                if attempt == 0 and reused and read_only and isinstance(error, (OSError, IncompleteRead)):
+                    continue
+                return rpc_error(-32000, f"MiniMax Design connection failed: {error}")
 
 
 def main():
@@ -130,7 +140,8 @@ def main():
                     continue
                 else:
                     request_id = packet["id"]
-                    reply = connector.handle(packet["method"], packet.get("params", {}))
+                    raw_params = packet.get("params")
+                    reply = connector.handle(packet["method"], {} if raw_params is None else raw_params)
             result = {**reply, "jsonrpc": "2.0", "id": request_id}
             sys.stdout.buffer.write(json.dumps(result, ensure_ascii=True).encode() + b"\n")
             sys.stdout.buffer.flush()

@@ -70,7 +70,7 @@ class DoubaoDesignTests(unittest.TestCase):
         self.assertEqual(resource("a"), expected)
         self.assertEqual(resource("a"), expected)
         self.assertEqual(self.calls, [
-            ("tools/call", {"name": "list_projects"}),
+            ("tools/call", {"name": "list_projects", "arguments": {}}),
             ("tools/call", {"name": "open_project", "arguments": {"projectId": "a"}}),
             ("tools/call", {"name": "resource_get", "arguments": {"ids": ["r"]}}),
             ("tools/call", {"name": "open_project", "arguments": {"projectId": "b"}}),
@@ -95,6 +95,29 @@ class DoubaoDesignTests(unittest.TestCase):
         self.assertEqual([args["name"] for _, args in self.calls],
                          ["list_projects", "open_project", "execute",
                           "list_projects", "open_project", "task_wait"])
+
+    def test_null_params_and_arguments_are_accepted(self):
+        discovered = self.connector.handle("tools/list", None)
+        self.assertEqual(len(discovered["result"]["tools"]), 2)
+        listed = self.connector.handle("tools/call", {"name": "list_projects", "arguments": None})
+        self.assertIn("result", listed)
+        self.assertEqual(self.calls[-1], ("tools/call", {"name": "list_projects", "arguments": {}}))
+
+    def test_reused_stale_session_reconnects_once_for_read_only_calls(self):
+        self.assertIn("result", self.connector.handle("initialize", {"protocolVersion": "2025-06-18"}))
+        failed_once = {"done": False}
+        original_forward = self.forward
+
+        def flaky_forward(method, params):
+            if method == "tools/list" and not failed_once["done"]:
+                failed_once["done"] = True
+                raise ConnectionResetError("session expired after restart")
+            return original_forward(method, params)
+
+        self.connector.forward = flaky_forward
+        recovered = self.connector.handle("tools/list", {})
+        self.assertEqual(len(recovered["result"]["tools"]), 2)
+        self.assertEqual(self.closed, 1)
 
 
 if __name__ == "__main__":
