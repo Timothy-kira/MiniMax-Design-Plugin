@@ -440,7 +440,7 @@ def read_batch(operations, stop_on_error=False):
             if stop_on_error and not entry["ok"]:
                 break
     else:
-        with ThreadPoolExecutor(max_workers=min(3, len(operations))) as readers:
+        with ThreadPoolExecutor(max_workers=min(6, len(operations))) as readers:
             results = list(readers.map(run, enumerate(operations)))
     return {"results": results, "count": len(results), "requested": len(operations)}
 

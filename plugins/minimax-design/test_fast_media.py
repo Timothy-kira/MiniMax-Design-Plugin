@@ -1059,3 +1059,57 @@ class FastMediaTests(unittest.TestCase):
             self.assertEqual(selected[0].id, "h264_qsv -hwaccel qsv")
             self.assertEqual(selected[-1].name, "libx264")
             self.assertEqual(profile["excluded_routes"], [])
+
+    @unittest.skipUnless(
+        av and hasattr(av.Packet, "has_sidedata"), "PyAV packet metadata is required"
+    )
+    def test_bframe_cfr_default_packet_index_is_byte_identical_to_sequential(self):
+        bframe_cfr = self.base / "bframe_cfr.mp4"
+        self.ff(
+            "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:d=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+            "-g", "24", "-bf", "3", "-pix_fmt", "yuv420p", bframe_cfr,
+        )
+        wanted = [0, 7, 35, 65]
+        # Even without --index, frames uses in-memory packet_index() keyframe seek.
+        fast_out = self.base / "fast_bframe"
+        report = self.cli("frames", bframe_cfr, fast_out, *wanted, "--width", 160)
+        self.assertEqual(report["route"], "packet-index")
+        # Compare byte-for-byte against explicit sequential decode from frame 0.
+        seq_dir = self.base / "seq_bframe"
+        seq_dir.mkdir()
+        expr = "+".join(f"eq(n,{n})" for n in wanted)
+        self.ff(
+            "-i", bframe_cfr, "-map", "0:v:0", "-vf", f"select='{expr}',scale='min(iw,160)':-1",
+            "-an", "-fps_mode", "vfr", "-frames:v", str(len(wanted)),
+            "-compression_level", "1", seq_dir / "%08d.png",
+        )
+        for actual, expected in zip(report["files"], sorted(seq_dir.glob("*.png"))):
+            self.assertEqual(Path(actual).read_bytes(), expected.read_bytes())
+
+    def test_metadata_cache_reuses_and_invalidates_on_edit(self):
+        with (
+            patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            patch.dict(os.environ, {"MINIMAX_SOURCE_CACHE": str(self.base / "scache")}),
+        ):
+            import fast_media
+
+            probe_calls = 0
+            orig_probe = fast_media._probe_metadata
+
+            def counting_probe(path):
+                nonlocal probe_calls
+                probe_calls += 1
+                return orig_probe(path)
+
+            with patch.object(fast_media, "_probe_metadata", side_effect=counting_probe):
+                first = fast_media.metadata(self.video)
+                second = fast_media.metadata(self.video)
+                self.assertEqual(first, second)
+                self.assertEqual(probe_calls, 1)
+                # Append a valid MP4 free box -> signature changes, cache must invalidate.
+                with self.video.open("ab") as f:
+                    f.write((16).to_bytes(4, "big") + b"free" + b"\x00" * 8)
+                third = fast_media.metadata(self.video)
+                self.assertEqual(probe_calls, 2)
+                self.assertEqual(third["streams"][0]["width"], 160)

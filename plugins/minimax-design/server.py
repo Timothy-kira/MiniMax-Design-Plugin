@@ -118,7 +118,7 @@ def main():
         params = packet["params"]
         args = params.get("arguments") or {}
         key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt",
-               "export_video_screenshots": "directory"}.get(params["name"])
+               "export_video_screenshots": "directory", "align_edit_timeline": "output"}.get(params["name"])
         if key and isinstance(args, dict) and isinstance(args.get(key), str):
             try:
                 identity = os.path.normcase(str(Path(args[key]).resolve()))
@@ -126,16 +126,17 @@ def main():
                 identity = args[key]
             with writes[hash(identity) % len(writes)]:
                 respond(packet)
-        elif params["name"] in {"preview_rough_cut", "render_edit_segment", "confirm_rough_cut"}:
+        elif params["name"] in {"preview_rough_cut", "render_edit_segment", "confirm_rough_cut", "align_edit_timeline"}:
             respond(packet)
         else:
             with legacy_edit:
                 respond(packet)
 
+    read_workers = min(6, max(4, os.cpu_count() or 4))
     with (ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as job_controls,
           ThreadPoolExecutor(max_workers=1) as design_reads,
           ThreadPoolExecutor(max_workers=1) as batches,
-          ThreadPoolExecutor(max_workers=3) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
+          ThreadPoolExecutor(max_workers=read_workers) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
           ThreadPoolExecutor(max_workers=2) as media_edits, ThreadPoolExecutor(max_workers=1) as imports):
         for line in sys.stdin.buffer:
             try:

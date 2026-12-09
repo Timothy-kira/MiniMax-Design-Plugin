@@ -2,6 +2,7 @@
 
 import argparse
 from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
 import os
@@ -14,7 +15,7 @@ import av
 from PIL import Image, ImageDraw, ImageOps
 
 from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, stage_lut
-from fast_media import decoded_index, frames, transcode
+from fast_media import cpu_threads, decoded_index, frames, transcode
 from media_index import (FINGERPRINTS, PROJECT_INDEX, cached_capture, digest, source_cache,
                          source_stamp, terminal_time)
 
@@ -53,17 +54,26 @@ def _window(pts, unit, target, radius, terminal=None):
 
 def _contact_sheets(review, windows):
     sheets = {}
+    workers = min(4, cpu_threads())
+
+    def load_thumb(entry):
+        with Image.open(entry["image"]) as image:
+            return ImageOps.contain(image.convert("RGB"), (218, 128), Image.Resampling.LANCZOS)
+
     for edge, entries in windows.items():
         sheets[edge] = []
         for offset in range(0, len(entries), 30):
             page = entries[offset:offset + 30]
+            if workers > 1 and len(page) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(page))) as pool:
+                    thumbs = list(pool.map(load_thumb, page))
+            else:
+                thumbs = [load_thumb(entry) for entry in page]
             sheet = Image.new("RGB", (5 * 224, ((len(page) + 4) // 5) * 156), "#141414")
             draw = ImageDraw.Draw(sheet)
-            for tile, entry in enumerate(page):
+            for tile, (entry, thumb) in enumerate(zip(page, thumbs)):
                 x, y = (tile % 5) * 224, (tile // 5) * 156
-                with Image.open(entry["image"]) as image:
-                    thumb = ImageOps.contain(image.convert("RGB"), (218, 128), Image.Resampling.LANCZOS)
-                    sheet.paste(thumb, (x + (224 - thumb.width) // 2, y + 2))
+                sheet.paste(thumb, (x + (224 - thumb.width) // 2, y + 2))
                 draw.text((x + 8, y + 135),
                           f"#{entry['frame']}  {entry['time_seconds']:.4f} s", fill="white")
             path = review / f"{edge}-{offset // 30 + 1}.jpg"

@@ -84,7 +84,17 @@ def validate_cues(cues):
     return checked
 
 
-def load_captions(path, source_media=None):
+def _file_digest(path, memo=None, policy="trusted-local"):
+    resolved = Path(path).resolve(strict=True)
+    if memo is not None and resolved in memo:
+        return memo[resolved]
+    value = digest(resolved, policy=policy)
+    if memo is not None:
+        memo[resolved] = value
+    return value
+
+
+def load_captions(path, source_media=None, *, memo=None, fingerprint="trusted-local"):
     suffix = path.suffix.lower()
     if suffix in {".ass", ".srt"}:
         text = path.read_text(encoding="utf-8-sig")
@@ -101,7 +111,7 @@ def load_captions(path, source_media=None):
                     or not str(values.get("user_request", "")).strip()):
                 raise ValueError("Caption approval is incomplete")
             if source_media is not None and values.get("source_sha256"):
-                if digest(source_media.resolve(strict=True)) != values["source_sha256"]:
+                if _file_digest(source_media, memo, fingerprint) != values["source_sha256"]:
                     raise ValueError("Approved captions belong to another source revision")
             settings = {"audio_stream": values["audio_stream"]} if "audio_stream" in values else {}
             return [{**settings, **row} for row in validate_cues(values["subtitles"])], "approved"
@@ -266,7 +276,7 @@ def invert_approved_cues(project, project_path):
     return results, status
 
 
-def restore_for_cut(project, path, reference, reference_path):
+def restore_for_cut(project, path, reference, reference_path, *, memo=None, fingerprint="trusted-local"):
     cues, status = invert_approved_cues(reference, reference_path)
     if not cues:
         raise ValueError("The reference subtitle project has no source-aligned cues")
@@ -275,7 +285,7 @@ def restore_for_cut(project, path, reference, reference_path):
         source_id: source_path(reference, reference_path, source_id)
         for source_id in cues
     }
-    signatures = {}
+    signatures = {} if memo is None else memo
     for source_id in dict.fromkeys(span[0] for span in segments_for(project)):
         try:
             media = source_path(project, path, source_id)
@@ -288,14 +298,11 @@ def restore_for_cut(project, path, reference, reference_path):
                 recorded or media.stat().st_size == ref_path.stat().st_size
             ):
                 for file in (media, ref_path):
-                    if file not in signatures:
-                        signatures[file] = digest(file)
+                    _file_digest(file, signatures, fingerprint)
                 same = signatures[media] == (recorded or signatures[ref_path])
             if same:
                 if recorded:
-                    if media not in signatures:
-                        signatures[media] = digest(media)
-                    if signatures[media] != recorded:
+                    if _file_digest(media, signatures, fingerprint) != recorded:
                         raise ValueError(
                             f"Source no longer matches the approved fingerprint: {source_id}"
                         )
@@ -303,7 +310,7 @@ def restore_for_cut(project, path, reference, reference_path):
     return checked, status
 
 
-def matched_cut(project, path, source_id, receipt):
+def matched_cut(project, path, source_id, receipt, *, memo=None, fingerprint="trusted-local"):
     entry = read_json(receipt)
     if entry["schema"] != 1:
         raise ValueError("Unsupported match receipt version")
@@ -314,7 +321,7 @@ def matched_cut(project, path, source_id, receipt):
     ):
         if (
             not actual.samefile(expected["path"])
-            or digest(actual) != expected["sha256"]
+            or _file_digest(actual, memo, fingerprint) != expected["sha256"]
         ):
             raise ValueError(f"Matched file has changed since alignment: {actual}")
     span = {
@@ -342,6 +349,52 @@ def assigned_path(spec):
     return source_id, Path(file)
 
 
+def align_dialogue(
+    project_path,
+    *,
+    captions=(),
+    from_project=None,
+    matched_clip=None,
+    memo=None,
+    fingerprint="trusted-local",
+):
+    path = Path(project_path).resolve(strict=True)
+    project = read_json(path)
+    if matched_clip and not (captions or from_project):
+        raise ValueError("--matched-clip requires --captions or --from-project")
+    if captions or from_project:
+        if matched_clip:
+            project = matched_cut(project, path, *matched_clip, memo=memo, fingerprint=fingerprint)
+        status = "approved"
+        if from_project:
+            reference = Path(from_project).resolve(strict=True)
+            cues, confidence = restore_for_cut(
+                project, path, read_json(reference), reference, memo=memo, fingerprint=fingerprint
+            )
+            if confidence == "draft":
+                status = confidence
+        else:
+            cues = {}
+        for source_id, file in captions:
+            source = project["sources"].get(source_id)
+            media = path.parent / source["path"] if source is not None else None
+            cues[source_id], confidence = load_captions(
+                Path(file), media, memo=memo, fingerprint=fingerprint
+            )
+            if confidence == "draft":
+                status = confidence
+        result = map_source_cues(project, path, cues)
+        result["status"] = status
+        result["mode"] = "mapped"
+        return result
+    existing, confidence = project_subtitles(project, path)
+    return {
+        "mode": "existing",
+        "status": "draft" if confidence == "draft" else "project",
+        "subtitles": existing,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
@@ -357,43 +410,25 @@ def main():
         help="Map an independent original-speed clip at time zero",
     )
     parser.add_argument(
+        "--fingerprint",
+        choices=("strict", "trusted-local"),
+        default="trusted-local",
+        help="trusted-local reuses verified local SHA-256 cache; strict forces full rehash",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="Save result JSON separately from the supplied project",
     )
     args = parser.parse_args()
     try:
-        path = args.project.resolve(strict=True)
-        project = read_json(path)
-        if args.matched_clip and not (args.captions or args.from_project):
-            raise ValueError("--matched-clip requires --captions or --from-project")
-        if args.captions or args.from_project:
-            if args.matched_clip:
-                project = matched_cut(project, path, *args.matched_clip)
-            status = "approved"
-            if args.from_project:
-                reference = args.from_project.resolve(strict=True)
-                cues, confidence = restore_for_cut(project, path, read_json(reference), reference)
-                if confidence == "draft":
-                    status = confidence
-            else:
-                cues = {}
-            for source_id, file in args.captions:
-                source = project["sources"].get(source_id)
-                media = path.parent / source["path"] if source is not None else None
-                cues[source_id], confidence = load_captions(file, media)
-                if confidence == "draft":
-                    status = confidence
-            result = map_source_cues(project, path, cues)
-            result["status"] = status
-            result["mode"] = "mapped"
-        else:
-            captions, confidence = project_subtitles(project, path)
-            result = {
-                "mode": "existing",
-                "status": "draft" if confidence == "draft" else "project",
-                "subtitles": captions,
-            }
+        result = align_dialogue(
+            args.project,
+            captions=args.captions,
+            from_project=args.from_project,
+            matched_clip=args.matched_clip,
+            fingerprint=args.fingerprint,
+        )
         encoded = json.dumps(result, indent=2)
         if args.output:
             target = args.output.resolve()

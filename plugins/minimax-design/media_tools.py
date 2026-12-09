@@ -123,6 +123,19 @@ def run_media_tool(script, args, timeout=55):
 def probe_edit_media(source):
     if not Path(source).is_absolute():
         raise ValueError("source must be an absolute local file path")
+    # Fast in-process path: hits shared source-cache (~7ms) or in-process PyAV/ffprobe (~35ms)
+    # without paying Python subprocess cold-start latency (~570-820ms on Windows).
+    # Falls back to media_python subprocess only if the server interpreter lacks ffprobe & PyAV
+    # on a cold cache miss, or when MINIMAX_MEDIA_PYTHON explicitly pins another interpreter.
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    if same_python:
+        from fast_media import metadata
+        try:
+            return metadata(source)
+        except ValueError as error:
+            if "Metadata requires ffprobe or PyAV" not in str(error):
+                raise
     return run_media_tool("fast_media.py", ["metadata", source])
 
 
@@ -202,23 +215,53 @@ def align_timeline(
         raise ValueError("captions must map source IDs to source-time subtitle paths")
 
     result = {}
-    inputs = [project]
-    if reference_project:
-        inputs += ["--from-project", reference_project]
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    matched_pair = (matched_source, Path(matched_receipt)) if matched_receipt else None
+    shared_memo = {}
+
     if tracks in {"dialogue", "both"}:
-        args = list(inputs)
-        for source_id, filename in (captions or {}).items():
-            args += ["--captions", f"{source_id}={filename}"]
-        if matched_receipt:
-            args += ["--matched-clip", f"{matched_source}={matched_receipt}"]
-        result["dialogue"] = run_media_tool("dialogue_timeline.py", args)
+        if same_python:
+            import dialogue_timeline
+            result["dialogue"] = dialogue_timeline.align_dialogue(
+                project,
+                captions=[(src_id, Path(fn)) for src_id, fn in (captions or {}).items()],
+                from_project=reference_project,
+                matched_clip=matched_pair,
+                memo=shared_memo,
+            )
+        else:
+            args = [project]
+            if reference_project:
+                args += ["--from-project", reference_project]
+            for source_id, filename in (captions or {}).items():
+                args += ["--captions", f"{source_id}={filename}"]
+            if matched_receipt:
+                args += ["--matched-clip", f"{matched_source}={matched_receipt}"]
+            result["dialogue"] = run_media_tool("dialogue_timeline.py", args)
     if tracks in {"bgm", "both"}:
-        args = [project, "--mode", music_mode]
-        for approved in music_inputs:
-            args += ["--from-project", approved]
-        if matched_receipt:
-            args += ["--matched-clip", f"{matched_source}={matched_receipt}"]
-        result["music"] = run_media_tool("music_timeline.py", args)
+        in_process_ok = False
+        if same_python:
+            import music_timeline
+            try:
+                result["music"] = music_timeline.align(
+                    Path(project).resolve(strict=True),
+                    [Path(approved).resolve(strict=True) for approved in music_inputs],
+                    music_mode,
+                    matched_pair,
+                    memo=shared_memo,
+                )
+                in_process_ok = True
+            except ValueError as error:
+                if "Metadata requires ffprobe or PyAV" not in str(error):
+                    raise
+        if not in_process_ok:
+            args = [project, "--mode", music_mode]
+            for approved in music_inputs:
+                args += ["--from-project", approved]
+            if matched_receipt:
+                args += ["--matched-clip", f"{matched_source}={matched_receipt}"]
+            result["music"] = run_media_tool("music_timeline.py", args)
     if output:
         path = Path(output).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)

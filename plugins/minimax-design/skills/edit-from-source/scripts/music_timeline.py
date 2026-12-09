@@ -83,7 +83,7 @@ def _span(project, project_path, clip, memo):
     path = source_path(project, project_path, source)
     if expected := project["sources"][source].get("sha256"):
         if path not in memo:
-            memo[path] = digest(path)
+            memo[path] = digest(path, policy=memo.get("_fingerprint", "trusted-local"))
         if memo[path] != expected:
             raise ValueError(f"Source fingerprint changed: {source}")
     return Span(source, path, clip.get("stream"), start, stop, at)
@@ -127,9 +127,10 @@ def _same_media(a, b, memo):
         return True
     # A recorded SHA can verify byte-for-byte copies without trusting their names.
     if a in memo or b in memo:
+        policy = memo.get("_fingerprint", "trusted-local")
         for path in (a, b):
             if path not in memo:
-                memo[path] = digest(path)
+                memo[path] = digest(path, policy=policy)
         return memo[a] == memo[b]
     return False
 
@@ -494,13 +495,14 @@ def _map_overlays(cues, windows, tracks, continuous):
     return result
 
 
-def align(target_path, reference_paths, mode, matched_clip=None):
-    memo = {}
+def align(target_path, reference_paths, mode, matched_clip=None, *, memo=None, fingerprint="trusted-local"):
+    memo = {} if memo is None else memo
+    memo["_fingerprint"] = fingerprint
     original, approved, cues, assets = _approved(reference_paths, memo)
     project = read_json(target_path)
     if matched_clip:
         source_id, receipt = matched_clip
-        validated = matched_cut(project, target_path, source_id, receipt)
+        validated = matched_cut(project, target_path, source_id, receipt, memo=memo, fingerprint=fingerprint)
         span = validated["timeline"]["audio"][0].copy()
         span.pop("stream", None)
         streams = {
@@ -559,6 +561,12 @@ def main():
         type=assigned_path,
         help="Align an independent original-speed clip at time zero using SOURCE_ID=MATCH.json",
     )
+    cli.add_argument(
+        "--fingerprint",
+        choices=("strict", "trusted-local"),
+        default="trusted-local",
+        help="trusted-local reuses verified local SHA-256 cache; strict forces full rehash",
+    )
     cli.add_argument("--output", type=Path, help="Write a separate alignment plan")
     args = cli.parse_args()
     try:
@@ -567,6 +575,7 @@ def main():
             [path.resolve(strict=True) for path in args.from_project],
             args.mode,
             args.matched_clip,
+            fingerprint=args.fingerprint,
         )
         result = json.dumps(report, indent=2)
         if args.output:

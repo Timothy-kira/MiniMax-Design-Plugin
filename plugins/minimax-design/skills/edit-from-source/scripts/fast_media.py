@@ -3,6 +3,7 @@
 import argparse
 from array import array
 from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import hashlib
 import json
@@ -24,8 +25,8 @@ from media_acceleration import (
     mark_route_failed,
     subtitle_filter,
 )
-from media_index import (GRADED_FRAME_PATTERN, atomic_write, digest, packet_index, read_index,
-                         source_cache, source_stamp, terminal_time, write_index)
+from media_index import (GRADED_FRAME_PATTERN, atomic_write, cached_metadata, digest, packet_index,
+                         read_index, source_cache, source_stamp, terminal_time, write_index)
 
 ENCODERS = {
     "libx264": ["-preset", "veryfast", "-crf", "15"],
@@ -74,7 +75,7 @@ def transcode(args, cwd=None):
     )
 
 
-def metadata(source):
+def _probe_metadata(source):
     probe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
     if not probe:
         try:
@@ -160,6 +161,13 @@ def metadata(source):
             },
             "streams": streams,
         }
+
+
+def metadata(source, *, use_cache=True):
+    path = Path(source)
+    if not use_cache:
+        return _probe_metadata(path)
+    return cached_metadata(path, _probe_metadata, source_cache(path))
 
 
 def cpu_threads():
@@ -325,6 +333,7 @@ def write_frames(source, pattern, select, width, count, before=(), *, image_filt
     shrink = f"scale='min(iw,{width})':-1" if width is not None else None
     graph = ",".join(item for item in (select, image_filter, shrink) if item)
     original_png = ["-noautoscale", "-pix_fmt", png_format] if png_format else []
+    fast_png = ["-compression_level", "1"] if str(pattern).lower().endswith(".png") else []
     transcode(
         [
             *before,
@@ -340,6 +349,7 @@ def write_frames(source, pattern, select, width, count, before=(), *, image_filt
             "-frames:v",
             str(count),
             *original_png,
+            *fast_png,
             "-threads",
             str(min(count, cpu_threads())),
             str(pattern.absolute()) if filter_cwd is not None else str(pattern),
@@ -544,6 +554,23 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
             except (RuntimeError, ValueError):
                 # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
                 pass
+        elif missing:
+            # Even without a disk --index cache, try fast in-memory container packet_index()
+            # for exact PTS keyframe seeking (byte-identical to sequential decode on conforming CFR MP4s).
+            try:
+                resolved_src = args.source.resolve(strict=True)
+                quick = packet_index(resolved_src)
+                if quick is not None:
+                    unit, pts = quick
+                    route, files = seek_frames(
+                        resolved_src, stage, missing, output_width, None,
+                        getattr(args, "fingerprint", "strict"),
+                        index_data=("packet-index", unit, pts),
+                        source_sha256=source_sha256, source_identity=source_identity,
+                        frame_options=frame_options,
+                    )
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                files = None
         if missing and files is None:
             expr = "+".join(f"eq(n,{n})" for n in missing)
             write_frames(args.source, stage / "%08d.png", f"select='{expr}'",
@@ -696,13 +723,55 @@ def export_screenshots(args):
                          "width": int.from_bytes(header[16:20], "big"),
                          "height": int.from_bytes(header[20:24], "big"), "bit_depth": header[24]})
     first = pictures[0]
+    contact_sheet = None
     if selections:
         for picture in pictures:
             picture["frame_seconds"] = float(pts[picture["frame"]] * unit - origin)
-    return {**result, "source": str(source), "format": "png", "width": first["width"],
-            "height": first["height"], "bit_depth": first["bit_depth"],
-            "mode": "candidates" if selections else "final", "screenshots": pictures,
-            "time_selections": selections}
+        contact_sheet = _candidate_contact_sheet(args.directory, pictures)
+    report = {**result, "source": str(source), "format": "png", "width": first["width"],
+              "height": first["height"], "bit_depth": first["bit_depth"],
+              "mode": "candidates" if selections else "final", "screenshots": pictures,
+              "time_selections": selections}
+    if contact_sheet is not None:
+        report["contact_sheet"] = str(contact_sheet)
+    return report
+
+
+def _candidate_contact_sheet(directory, pictures):
+    """Build one lightweight numbered JPEG contact sheet so agents can triage candidates in one read."""
+    if not pictures:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageOps
+    except ImportError:
+        return None
+    cols = min(4, len(pictures))
+    rows = math.ceil(len(pictures) / cols)
+    cell_w, cell_h, header_h = 448, 280, 28
+    thumb_box = (cell_w - 8, cell_h - header_h - 6)
+
+    def load_thumb(entry):
+        with Image.open(entry["path"]) as img:
+            return ImageOps.contain(img.convert("RGB"), thumb_box, Image.Resampling.LANCZOS)
+
+    workers = min(4, len(pictures), cpu_threads())
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            thumbs = list(pool.map(load_thumb, pictures))
+    else:
+        thumbs = [load_thumb(entry) for entry in pictures]
+
+    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), "#141414")
+    draw = ImageDraw.Draw(sheet)
+    for idx, (entry, thumb) in enumerate(zip(pictures, thumbs)):
+        x, y = (idx % cols) * cell_w, (idx // cols) * cell_h
+        sheet.paste(thumb, (x + (cell_w - thumb.width) // 2, y + header_h + 2))
+        sec = entry.get("frame_seconds")
+        label = f"#{entry['frame']}  {sec:.3f}s" if sec is not None else f"#{entry['frame']}"
+        draw.text((x + 10, y + 6), label, fill="#ffe066")
+    out_path = Path(directory) / "contact-sheet.jpg"
+    sheet.save(out_path, quality=88)
+    return out_path
 
 
 def overview(args):
@@ -725,10 +794,11 @@ def overview(args):
     with tempfile.TemporaryDirectory(dir=args.directory.parent) as work:
         output = Path(work) / "images"
         output.mkdir()
-        samples = []
-        for i in range(args.count):
-            seconds = duration * (i + 0.5) / args.count
-            name = f"sample-{len(samples) + 1:02d}.jpg"
+        requested_times = [duration * (i + 0.5) / args.count for i in range(args.count)]
+
+        def render_sample(item):
+            idx, seconds = item
+            tmp_name = f"raw-{idx + 1:02d}.jpg"
             # Pick the displayed frame near this time even for still/low-frame-rate footage.
             transcode(
                 [
@@ -745,11 +815,24 @@ def overview(args):
                     "1",
                     "-threads",
                     "1",
-                    str(output / name),
+                    str(output / tmp_name),
                 ]
             )
-            if not (output / name).is_file():
+            return seconds, output / tmp_name
+
+        workers = min(4, args.count, cpu_threads())
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                rendered = list(pool.map(render_sample, enumerate(requested_times)))
+        else:
+            rendered = [render_sample(item) for item in enumerate(requested_times)]
+
+        samples = []
+        for seconds, raw_path in rendered:
+            if not raw_path.is_file():
                 continue
+            name = f"sample-{len(samples) + 1:02d}.jpg"
+            raw_path.rename(output / name)
             samples.append({"requested_seconds": round(seconds, 6), "file": name})
         if not samples:
             raise ValueError("No preview frames at the requested sample times")

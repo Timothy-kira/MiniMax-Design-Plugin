@@ -82,6 +82,46 @@ def _local_volume(path):
             _, mount, kind = max(matches)
             if kind in {"ext4", "ext3", "xfs", "btrfs", "zfs", "f2fs", "tmpfs", "overlay"}:
                 return mount
+    if sys.platform == "darwin":
+        import ctypes
+
+        class _StatFS64(ctypes.Structure):
+            _fields_ = [
+                ("f_bsize", ctypes.c_uint32),
+                ("f_iosize", ctypes.c_int32),
+                ("f_blocks", ctypes.c_uint64),
+                ("f_bfree", ctypes.c_uint64),
+                ("f_bavail", ctypes.c_uint64),
+                ("f_files", ctypes.c_uint64),
+                ("f_ffree", ctypes.c_uint64),
+                ("f_fsid", ctypes.c_int32 * 2),
+                ("f_owner", ctypes.c_uint32),
+                ("f_type", ctypes.c_uint32),
+                ("f_flags", ctypes.c_uint32),
+                ("f_fssubtype", ctypes.c_uint32),
+                ("f_fstypename", ctypes.c_char * 16),
+                ("f_mntonname", ctypes.c_char * 1024),
+                ("f_mntfromname", ctypes.c_char * 1024),
+                ("f_flags_ext", ctypes.c_uint32),
+                ("f_reserved", ctypes.c_uint32 * 7),
+            ]
+
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            libc = ctypes.CDLL("libSystem.B.dylib")
+            fn = getattr(libc, "statfs64", None) or getattr(libc, "statfs", None)
+            if fn is not None:
+                buf = _StatFS64()
+                if fn(os.fsencode(str(probe)), ctypes.byref(buf)) == 0:
+                    mnt_local = 0x00001000
+                    fstype = buf.f_fstypename.split(b"\x00", 1)[0].decode("ascii", "ignore").lower()
+                    if (buf.f_flags & mnt_local) and fstype in {"apfs", "hfs"}:
+                        mount = os.fsdecode(buf.f_mntonname.split(b"\x00", 1)[0])
+                        return mount or None
+        except OSError:
+            return None
     return None
 
 
@@ -254,6 +294,36 @@ def cached_capture(source, cache=None, source_digest=None):
     return capture
 
 
+def cached_metadata(source, probe_fn, cache=None):
+    """Reuse verified container/stream metadata across sessions when the local file is unchanged."""
+    source = Path(source).resolve(strict=True)
+    if cache is None:
+        return probe_fn(source)
+    with source.open("rb") as stream:
+        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
+        if not stamp[1] or not stamp[-1]:
+            return probe_fn(source)
+        signature = _signature(stream, stamp)
+    version = 1
+    record = Path(cache) / ("m-" + _key(source)[:24] + ".json")
+    saved = _read_record(record)
+    info = saved.get("metadata")
+    reusable = (
+        saved.get("signature") == signature
+        and saved.get("version") == version
+        and isinstance(info, dict)
+        and isinstance(info.get("streams"), list)
+        and isinstance(info.get("format"), dict)
+    )
+    if not reusable:
+        info = probe_fn(source)
+    if source_stamp(source) != stamp:
+        raise ValueError("Source changed while its metadata was read")
+    if not reusable:
+        _write_record(record, {"signature": signature, "version": version, "metadata": info})
+    return info
+
+
 def atomic_write(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".i-", delete=False) as stream:
         temporary = Path(stream.name)
@@ -279,7 +349,6 @@ def packet_index(source):
         codec = stream.codec_context
         if (
             (codec.name, codec.codec_tag) not in {("h264", "avc1"), ("hevc", "hvc1")}
-            or codec.has_b_frames
             or getattr(codec, "field_order", None) != 1
             or stream.start_time != 0
             or not stream.frames
@@ -287,10 +356,13 @@ def packet_index(source):
         ):
             return None
         # An avc1 or hvc1 MP4 sample is one access unit. Require progressive pictures, a single
-        # description and an unshifted contiguous DTS=PTS timeline all the way to EOF.
-        # Reject edit-list preroll/discards and midstream parameter changes.
+        # description, no edit-list preroll/discards, constant packet duration, and an exact
+        # bijection of presentation timestamps onto 0, step, ..., (count - 1) * step.
+        has_b = bool(codec.has_b_frames)
         count = 0
         step = None
+        seen_pts = set() if has_b else None
+        max_pts = -1
         for packet in container.demux(stream):
             if not packet.size:
                 continue
@@ -303,17 +375,27 @@ def packet_index(source):
                     return None
                 step = packet.duration
             if (
-                packet.dts != count * step
-                or packet.pts != packet.dts
-                or packet.duration != step
+                packet.duration != step
                 or packet.is_discard
                 or packet.is_corrupt
                 or not hasattr(packet, "has_sidedata")
                 or packet.has_sidedata("new_extradata")
             ):
                 return None
+            if has_b:
+                pts = packet.pts
+                if pts is None or pts < 0 or pts % step != 0 or pts in seen_pts:
+                    return None
+                seen_pts.add(pts)
+                if pts > max_pts:
+                    max_pts = pts
+            else:
+                if packet.dts != count * step or packet.pts != packet.dts:
+                    return None
             count += 1
         if not step or count != stream.frames or stream.duration != count * step:
+            return None
+        if has_b and max_pts != (count - 1) * step:
             return None
         return stream.time_base, range(0, count * step, step)
 
