@@ -95,7 +95,10 @@ def test_tool_schemas_strict_and_read_batch_registered():
 
     _, proc_schema = TOOLS["process_audio_bgm"]
     assert not valid_arguments(proc_schema, {})  # missing required 'mode'
-    assert valid_arguments(proc_schema, {"mode": "separate", "source": "/tmp/a.wav"})
+    assert valid_arguments(proc_schema, {
+        "mode": "separate", "source": "/tmp/a.wav",
+        "sfx_output": "/tmp/a_sfx.wav", "bgm_output": "/tmp/a_bgm.wav", "separate_sfx": True,
+    })
     assert not valid_arguments(proc_schema, {"mode": "separate", "bogus": True})
 
     # Verify read_batch lists audio_separation_status
@@ -290,10 +293,25 @@ def test_bgm_mask_streaming_exact_and_splice_crossfade_and_mix_remux(isolated_au
     voc = np.stack([voice, voice], axis=1).astype(np.float32)
     acc = np.stack([bgm, bgm * 0.9], axis=1).astype(np.float32)
 
-    # 1. Verify threaded BGM removal mask is bit-identical to single-threaded reference
-    ref = worker._apply_bgm_removal_mask(voc, acc, sr, 0, n, workers=1)
-    par = worker._apply_bgm_removal_mask(voc, acc, sr, 0, n, workers=4)
+    # 1. Verify threaded BGM removal mask & standalone SFX/BGM stem extraction are bit-identical and energy-exact
+    ref, ref_sfx, ref_bgm = worker._apply_bgm_removal_mask(voc, acc, sr, 0, n, workers=1)
+    par, par_sfx, par_bgm = worker._apply_bgm_removal_mask(voc, acc, sr, 0, n, workers=4)
     assert float(np.max(np.abs(ref - par))) == 0.0
+    assert float(np.max(np.abs(ref_sfx - par_sfx))) == 0.0
+    assert float(np.max(np.abs(ref_bgm - par_bgm))) == 0.0
+    # Perfect reconstruction: voc + sfx + bgm == voc + acc (zero lost audio energy!)
+    assert float(np.max(np.abs((voc + par_sfx + par_bgm) - (voc + acc)))) < 1e-6
+    # Verify percussive wideband SFX transient is preserved in standalone sfx stem while continuous tone goes to bgm stem
+    rng = np.random.default_rng(7)
+    sfx_click = np.zeros((n, 2), dtype=np.float32)
+    click_pos = sr // 2
+    burst = (0.5 * np.exp(-np.arange(800, dtype=np.float32) / 140.0) * rng.standard_normal(800)).astype(np.float32)
+    sfx_click[click_pos : click_pos + 800] = np.stack([burst, burst], axis=1)
+    _, sfx_sep, bgm_sep = worker._apply_bgm_removal_mask(voc, acc + sfx_click, sr, 0, n, workers=4)
+    # Compare high-frequency transient recovery (pure SFX energy above continuous BGM tones)
+    _, sfx_only_in_sfx, _ = worker._apply_bgm_removal_mask(np.zeros_like(voc), sfx_click, sr, 0, n, workers=4)
+    assert float(np.sqrt(np.mean(sfx_only_in_sfx[click_pos : click_pos + 800] ** 2))) > 0.7 * float(np.sqrt(np.mean(sfx_click[click_pos : click_pos + 800] ** 2)))
+    assert float(np.sqrt(np.mean(sfx_sep[click_pos : click_pos + 800] ** 2))) > float(np.sqrt(np.mean(par_sfx[click_pos : click_pos + 800] ** 2))) * 3.0
     # Verify continuous harmonic BGM in non-speech section (0..0.8s) was attenuated significantly
     orig_gap_rms = float(np.sqrt(np.mean((voc[:30000] + acc[:30000]) ** 2)))
     proc_gap_rms = float(np.sqrt(np.mean(par[:30000] ** 2)))

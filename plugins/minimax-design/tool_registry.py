@@ -412,9 +412,10 @@ expose("prepare_audio_separation_model", audio_separation.prepare_audio_separati
         "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
         "force": BOOL})
 expose("process_audio_bgm", audio_separation.process_audio_bgm,
-       "Unified local audio workflow for vocal/accompaniment separation (mode='separate'), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Long regions automatically run in a detached background worker surviving MCP disconnects; missing models return an authorization download_request instead of downloading silently.",
+       "Unified local audio workflow for vocal/SFX/BGM/accompaniment separation (mode='separate', separates standalone SFX & pure BGM stems by default because SFX should normally be kept), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Long regions automatically run in a detached background worker surviving MCP disconnects; missing models return an authorization download_request instead of downloading silently.",
        {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"]},
         "source": STR, "output": STR, "vocals_output": STR, "accompaniment_output": STR,
+        "sfx_output": STR, "bgm_output": STR, "separate_sfx": BOOL,
         "clean_audio": STR, "output_video": STR,
         "video_audio_codec": {"type": "string", "enum": ["auto", "aac", "pcm_s24le", "flac"]},
         "start": NUM, "end": NUM, "audio_stream": INT,

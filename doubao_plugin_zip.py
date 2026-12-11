@@ -41,8 +41,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "短剧与视频创作总入口：串联画布素材检索、剧本分镜、运镜微表情、原片剪辑及 H3／Colab 视频生成。",
     },
     "audio-separation": {
-        "display_name": "本地人声分离与去/换 BGM",
-        "display_description": "本地离线执行人声/伴奏无损分离、区间去背景音乐（保留音效）、流式混入新 BGM 与视频零重编码无损回填。",
+        "display_name": "本地人声/特效声分离与去/换 BGM",
+        "display_description": "本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨，区间去背景音乐（保留音效）、流式混入新 BGM 与视频零重编码无损回填。",
     },
     "camera-movement": {
         "display_name": "剧本与运镜设计",

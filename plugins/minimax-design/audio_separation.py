@@ -415,10 +415,17 @@ def _job_status(job_id: str) -> dict:
     phase = state.get("phase", "unknown")
     if phase in ACTIVE_PHASES:
         locked = _is_locked(job / "worker.lock")
-        age = time.time() - float(state.get("updated_at") or state.get("created_at") or 0)
-        if not locked and (phase != "queued" or age >= STARTUP_GRACE_SECONDS):
-            state["phase"] = "interrupted"
-            state["error"] = state.get("error") or "后台工作进程已意外退出，可重新发起任务。"
+        if not locked:
+            # Re-read status.json once after observing the lock unlocked to avoid
+            # a race where the worker wrote terminal status and released the lock
+            # right after our first read.
+            state = controller.read_json(status_file)
+            phase = state.get("phase", "unknown")
+            if phase in ACTIVE_PHASES:
+                age = time.time() - float(state.get("updated_at") or state.get("created_at") or 0)
+                if phase != "queued" or age >= STARTUP_GRACE_SECONDS:
+                    state["phase"] = "interrupted"
+                    state["error"] = state.get("error") or "后台工作进程已意外退出，可重新发起任务。"
 
     state["job_id"] = job_id
     state["status_path"] = str(status_file)
@@ -540,7 +547,7 @@ def _download_with_resume(
             used_mirror = mirror
             resumed_from = existing
             break
-        headers = {"User-Agent": "MiniMax-Design-Plugin/0.1.89"}
+        headers = {"User-Agent": "MiniMax-Design-Plugin/0.1.90"}
         if existing > 0:
             headers["Range"] = f"bytes={existing}-"
         try:
@@ -721,6 +728,9 @@ def process_audio_bgm(
     output: str | None = None,
     vocals_output: str | None = None,
     accompaniment_output: str | None = None,
+    sfx_output: str | None = None,
+    bgm_output: str | None = None,
+    separate_sfx: bool = True,
     clean_audio: str | None = None,
     output_video: str | None = None,
     video_audio_codec: str = "auto",
@@ -777,7 +787,13 @@ def process_audio_bgm(
         raise ValueError("bit_depth 仅支持 16、24 或 32")
     if type(audio_stream) is not int or audio_stream < 0:
         raise ValueError("audio_stream 必须是非负整数")
-    if type(preserve_channels) is not bool or type(overwrite) is not bool or type(bgm_loop) is not bool or type(bgm_region_only) is not bool:
+    if (
+        type(preserve_channels) is not bool
+        or type(overwrite) is not bool
+        or type(bgm_loop) is not bool
+        or type(bgm_region_only) is not bool
+        or type(separate_sfx) is not bool
+    ):
         raise ValueError("布尔参数类型无效")
     if num_threads is not None and (type(num_threads) is not int or not 1 <= num_threads <= 32):
         raise ValueError("num_threads 必须是 1..32 的整数")
@@ -859,16 +875,35 @@ def process_audio_bgm(
     parent = src_path.parent
     voc_path: Path | None = None
     acc_path: Path | None = None
+    sfx_path: Path | None = None
+    bgm_stem_path: Path | None = None
     out_audio_path: Path | None = None
     out_video_path: Path | None = None
 
     if mode == "separate":
         voc_path = Path(vocals_output).expanduser() if vocals_output else (parent / f"{stem}_vocals.wav")
         acc_path = Path(accompaniment_output).expanduser() if accompaniment_output else (parent / f"{stem}_accompaniment.wav")
-        _check_output_safe(voc_path, protected, overwrite, "vocals_output")
-        _check_output_safe(acc_path, protected, overwrite, "accompaniment_output")
-        if os.path.normcase(str(voc_path.resolve())) == os.path.normcase(str(acc_path.resolve())):
-            raise ValueError("vocals_output 和 accompaniment_output 不能相同")
+        if sfx_output is not None:
+            sfx_path = Path(sfx_output).expanduser()
+        elif separate_sfx:
+            sfx_path = parent / f"{stem}_sfx.wav"
+        if bgm_output is not None:
+            bgm_stem_path = Path(bgm_output).expanduser()
+        elif separate_sfx:
+            bgm_stem_path = parent / f"{stem}_bgm.wav"
+
+        out_items = [("vocals_output", voc_path), ("accompaniment_output", acc_path)]
+        if sfx_path is not None:
+            out_items.append(("sfx_output", sfx_path))
+        if bgm_stem_path is not None:
+            out_items.append(("bgm_output", bgm_stem_path))
+        seen_outputs: set[str] = set()
+        for label, opath in out_items:
+            _check_output_safe(opath, protected, overwrite, label)
+            key = os.path.normcase(str(opath.resolve()))
+            if key in seen_outputs:
+                raise ValueError(f"分轨输出路径重复（{label}）：{opath}")
+            seen_outputs.add(key)
     else:
         if output_video is not None:
             out_video_path = Path(output_video).expanduser()
@@ -886,6 +921,12 @@ def process_audio_bgm(
         if accompaniment_output is not None:
             acc_path = Path(accompaniment_output).expanduser()
             _check_output_safe(acc_path, protected, overwrite, "accompaniment_output")
+        if sfx_output is not None:
+            sfx_path = Path(sfx_output).expanduser()
+            _check_output_safe(sfx_path, protected, overwrite, "sfx_output")
+        if bgm_output is not None:
+            bgm_stem_path = Path(bgm_output).expanduser()
+            _check_output_safe(bgm_stem_path, protected, overwrite, "bgm_output")
 
     # Quick media probe to validate audio/video streams and decide sync vs background
     media_meta = _probe_media_via_worker(py_exe, src_path, audio_stream=audio_stream)
@@ -903,6 +944,9 @@ def process_audio_bgm(
         "output": str(out_audio_path.resolve()) if out_audio_path else None,
         "vocals_output": str(voc_path.resolve()) if voc_path else None,
         "accompaniment_output": str(acc_path.resolve()) if acc_path else None,
+        "sfx_output": str(sfx_path.resolve()) if sfx_path else None,
+        "bgm_output": str(bgm_stem_path.resolve()) if bgm_stem_path else None,
+        "separate_sfx": separate_sfx,
         "clean_audio": str(clean_path.resolve()) if clean_path else None,
         "output_video": str(out_video_path.resolve()) if out_video_path else None,
         "video_audio_codec": video_audio_codec,

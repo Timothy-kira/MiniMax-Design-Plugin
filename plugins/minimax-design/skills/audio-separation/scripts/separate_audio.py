@@ -663,7 +663,11 @@ def _apply_bgm_removal_mask(
     gaussian_sigma: float = 0.5,
     workers: int = 8,
 ):
-    """Exact Section 3 STFT + 2D median-filter SFX-retention mask (float32, GIL-parallel)."""
+    """Exact Section 3 STFT + 2D median-filter SFX-retention mask (float32, GIL-parallel).
+
+    Returns (cleaned, sfx, bgm_only) sliced to [out_start : out_start + out_len],
+    where sfx + bgm_only == acc (perfect reconstruction) and cleaned = voc + sfx * sfx_gain.
+    """
     import numpy as np
     from scipy.ndimage import gaussian_filter
     from scipy.signal import istft, stft
@@ -689,8 +693,11 @@ def _apply_bgm_removal_mask(
         freq_axis=-2,
     )
     fx = fx[:, : acc_ctx.shape[0]].T.astype(np.float32)
-    res = voc_ctx + fx * np.float32(sfx_gain)
-    return res[out_start : out_start + out_len]
+    sl = slice(out_start, out_start + out_len)
+    sfx_seg = fx[sl]
+    bgm_seg = (acc_ctx[sl] - sfx_seg).astype(np.float32)
+    cleaned_seg = (voc_ctx[sl] + sfx_seg * np.float32(sfx_gain)).astype(np.float32)
+    return cleaned_seg, sfx_seg, bgm_seg
 
 
 class _StreamingMetrics:
@@ -872,6 +879,8 @@ def _stream_uvr_region_to_wavs(
     overlap_seconds: float | None,
     vocals_wav: Path | None,
     acc_wav: Path | None,
+    sfx_wav: Path | None,
+    bgm_wav: Path | None,
     cleaned_wav: Path | None,
     subtype: str,
     out_channels: int,
@@ -944,15 +953,20 @@ def _stream_uvr_region_to_wavs(
     # If resampling back to src_sr, write 44.1k outputs to temp first then stream-resample cleanly to exact reg_len_src
     v_target = (tmp_dir / "voc_44k.wav") if (vocals_wav and need_resample) else vocals_wav
     a_target = (tmp_dir / "acc_44k.wav") if (acc_wav and need_resample) else acc_wav
+    s_target = (tmp_dir / "sfx_44k.wav") if (sfx_wav and need_resample) else sfx_wav
+    b_target = (tmp_dir / "bgm_44k.wav") if (bgm_wav and need_resample) else bgm_wav
     c_target = (tmp_dir / "clean_44k.wav") if (cleaned_wav and need_resample) else cleaned_wav
     w_subtype = "FLOAT" if need_resample else subtype
     w_ch = 2 if need_resample else out_channels
 
+    run_mask = bool(apply_mask or sfx_wav is not None or bgm_wav is not None)
     mask_pad = MASK_PAD_FRAMES * STFT_HOP  # 51,200 samples (~1.16s, exact multiple of 512)
     mask_workers = max(1, min(8, threads))
 
     vf = sf.SoundFile(str(v_target), mode="w", samplerate=UVR_SR, channels=w_ch, subtype=w_subtype) if v_target else None
     af = sf.SoundFile(str(a_target), mode="w", samplerate=UVR_SR, channels=w_ch, subtype=w_subtype) if a_target else None
+    sxf = sf.SoundFile(str(s_target), mode="w", samplerate=UVR_SR, channels=w_ch, subtype=w_subtype) if s_target else None
+    bgf = sf.SoundFile(str(b_target), mode="w", samplerate=UVR_SR, channels=w_ch, subtype=w_subtype) if b_target else None
     cf = sf.SoundFile(str(c_target), mode="w", samplerate=UVR_SR, channels=w_ch, subtype=w_subtype) if c_target else None
 
     effective_provider = "cpu"
@@ -968,13 +982,29 @@ def _stream_uvr_region_to_wavs(
             pending_mix = None
             pending_valid = 0
 
+            def _write_masked(ctx_v, ctx_a, left_len: int, valid_len: int, mix_ref, voc_ref) -> None:
+                cleaned, sfx_seg, bgm_seg = _apply_bgm_removal_mask(
+                    ctx_v, ctx_a, UVR_SR, left_len, valid_len,
+                    sfx_gain=sfx_gain, harmonic_weight=harmonic_weight,
+                    time_median_frames=time_median_frames, freq_median_bins=freq_median_bins,
+                    gaussian_sigma=gaussian_sigma, workers=mask_workers,
+                )
+                if cf is not None:
+                    cf.write(np.clip(_match_channels(cleaned, w_ch), -1.0, 1.0))
+                if sxf is not None:
+                    sxf.write(np.clip(_match_channels(sfx_seg, w_ch), -1.0, 1.0))
+                if bgf is not None:
+                    bgf.write(np.clip(_match_channels(bgm_seg, w_ch), -1.0, 1.0))
+                if metrics is not None:
+                    metrics.update(mix_ref[:valid_len], cleaned if apply_mask else voc_ref[:valid_len], voc_ref[:valid_len])
+
             def emit_block(voc_blk, acc_blk, mix_blk, valid_len: int) -> None:
                 nonlocal prev_voc_tail, prev_acc_tail, pending_voc, pending_acc, pending_mix, pending_valid
                 if vf is not None:
                     vf.write(np.clip(_match_channels(voc_blk[:valid_len], w_ch), -1.0, 1.0))
                 if af is not None:
                     af.write(np.clip(_match_channels(acc_blk[:valid_len], w_ch), -1.0, 1.0))
-                if not apply_mask:
+                if not run_mask:
                     if metrics is not None:
                         metrics.update(mix_blk[:valid_len], voc_blk[:valid_len], voc_blk[:valid_len])
                     return
@@ -985,16 +1015,7 @@ def _stream_uvr_region_to_wavs(
                     ra = acc_blk[: min(mask_pad, valid_len)]
                     ctx_v = np.concatenate([lv, pending_voc, rv], axis=0)
                     ctx_a = np.concatenate([la, pending_acc, ra], axis=0)
-                    cleaned = _apply_bgm_removal_mask(
-                        ctx_v, ctx_a, UVR_SR, lv.shape[0], pending_valid,
-                        sfx_gain=sfx_gain, harmonic_weight=harmonic_weight,
-                        time_median_frames=time_median_frames, freq_median_bins=freq_median_bins,
-                        gaussian_sigma=gaussian_sigma, workers=mask_workers,
-                    )
-                    if cf is not None:
-                        cf.write(np.clip(_match_channels(cleaned, w_ch), -1.0, 1.0))
-                    if metrics is not None:
-                        metrics.update(pending_mix[:pending_valid], cleaned, pending_voc[:pending_valid])
+                    _write_masked(ctx_v, ctx_a, lv.shape[0], pending_valid, pending_mix, pending_voc)
                     prev_voc_tail = pending_voc[-mask_pad:].copy()
                     prev_acc_tail = pending_acc[-mask_pad:].copy()
                 pending_voc = voc_blk[:valid_len]
@@ -1004,21 +1025,12 @@ def _stream_uvr_region_to_wavs(
 
             def flush_mask_tail() -> None:
                 nonlocal pending_voc, pending_acc, pending_mix, pending_valid
-                if apply_mask and pending_voc is not None:
+                if run_mask and pending_voc is not None:
                     lv = prev_voc_tail if prev_voc_tail is not None else np.empty((0, 2), dtype=np.float32)
                     la = prev_acc_tail if prev_acc_tail is not None else np.empty((0, 2), dtype=np.float32)
                     ctx_v = np.concatenate([lv, pending_voc], axis=0)
                     ctx_a = np.concatenate([la, pending_acc], axis=0)
-                    cleaned = _apply_bgm_removal_mask(
-                        ctx_v, ctx_a, UVR_SR, lv.shape[0], pending_valid,
-                        sfx_gain=sfx_gain, harmonic_weight=harmonic_weight,
-                        time_median_frames=time_median_frames, freq_median_bins=freq_median_bins,
-                        gaussian_sigma=gaussian_sigma, workers=mask_workers,
-                    )
-                    if cf is not None:
-                        cf.write(np.clip(_match_channels(cleaned, w_ch), -1.0, 1.0))
-                    if metrics is not None:
-                        metrics.update(pending_mix[:pending_valid], cleaned, pending_voc[:pending_valid])
+                    _write_masked(ctx_v, ctx_a, lv.shape[0], pending_valid, pending_mix, pending_voc)
                     pending_voc = pending_acc = pending_mix = None
                     pending_valid = 0
 
@@ -1127,13 +1139,19 @@ def _stream_uvr_region_to_wavs(
                 finally:
                     runner.close()
     finally:
-        for h in (vf, af, cf):
+        for h in (vf, af, sxf, bgf, cf):
             if h is not None:
                 h.close()
 
     # If input sample rate != 44100, stream-resample temp 44.1k outputs back to exact src_sr & reg_len_src
     if need_resample:
-        pairs = [(v_target, vocals_wav), (a_target, acc_wav), (c_target, cleaned_wav)]
+        pairs = [
+            (v_target, vocals_wav),
+            (a_target, acc_wav),
+            (s_target, sfx_wav),
+            (b_target, bgm_wav),
+            (c_target, cleaned_wav),
+        ]
         for src_44, dst_orig in pairs:
             if src_44 is None or dst_orig is None:
                 continue
@@ -1548,9 +1566,13 @@ def cmd_process(args: argparse.Namespace) -> dict:
 
             if mode == "separate":
                 voc_final = Path(spec["vocals_output"]).resolve()
-                acc_final = Path(spec["accompaniment_output"]).resolve()
+                acc_final = Path(spec["accompaniment_output"]).resolve() if spec.get("accompaniment_output") else None
+                sfx_final = Path(spec["sfx_output"]).resolve() if spec.get("sfx_output") else None
+                bgm_final = Path(spec["bgm_output"]).resolve() if spec.get("bgm_output") else None
                 voc_tmp = tmp_dir / "vocals_out.wav"
-                acc_tmp = tmp_dir / "acc_out.wav"
+                acc_tmp = (tmp_dir / "acc_out.wav") if acc_final else None
+                sfx_tmp = (tmp_dir / "sfx_out.wav") if sfx_final else None
+                bgm_tmp = (tmp_dir / "bgm_out.wav") if bgm_final else None
                 metrics = _StreamingMetrics(UVR_SR)
                 run_info = _stream_uvr_region_to_wavs(
                     pcm["path"], sr, src_ch, reg_start, reg_end,
@@ -1562,6 +1584,8 @@ def cmd_process(args: argparse.Namespace) -> dict:
                     overlap_seconds=spec.get("overlap_seconds"),
                     vocals_wav=voc_tmp,
                     acc_wav=acc_tmp,
+                    sfx_wav=sfx_tmp,
+                    bgm_wav=bgm_tmp,
                     cleaned_wav=None,
                     subtype=subtype,
                     out_channels=out_ch,
@@ -1576,17 +1600,23 @@ def cmd_process(args: argparse.Namespace) -> dict:
                     tmp_dir=tmp_dir,
                 )
                 _atomic_publish(voc_tmp, voc_final)
-                _atomic_publish(acc_tmp, acc_final)
+                outputs_map = {"vocals": str(voc_final)}
+                if acc_tmp and acc_final:
+                    _atomic_publish(acc_tmp, acc_final)
+                    outputs_map["accompaniment"] = str(acc_final)
+                if sfx_tmp and sfx_final:
+                    _atomic_publish(sfx_tmp, sfx_final)
+                    outputs_map["sfx"] = str(sfx_final)
+                if bgm_tmp and bgm_final:
+                    _atomic_publish(bgm_tmp, bgm_final)
+                    outputs_map["bgm"] = str(bgm_final)
                 result.update({
                     "engine": run_info["engine"],
                     "effective_provider": run_info["effective_provider"],
                     "provider_notes": run_info["provider_notes"],
                     "chunks": run_info["chunks"],
                     "resampled": run_info["resampled"],
-                    "outputs": {
-                        "vocals": str(voc_final),
-                        "accompaniment": str(acc_final),
-                    },
+                    "outputs": outputs_map,
                     "metrics": metrics.summarize(),
                 })
 
@@ -1603,6 +1633,8 @@ def cmd_process(args: argparse.Namespace) -> dict:
                     reg_clean_tmp = tmp_dir / "region_cleaned.wav"
                     voc_tmp = (tmp_dir / "vocals_out.wav") if spec.get("vocals_output") else None
                     acc_tmp = (tmp_dir / "acc_out.wav") if spec.get("accompaniment_output") else None
+                    sfx_tmp = (tmp_dir / "sfx_out.wav") if spec.get("sfx_output") else None
+                    bgm_tmp = (tmp_dir / "bgm_out.wav") if spec.get("bgm_output") else None
                     run_info = _stream_uvr_region_to_wavs(
                         pcm["path"], sr, src_ch, reg_start, reg_end,
                         model_path=spec["model_path"],
@@ -1613,6 +1645,8 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         overlap_seconds=spec.get("overlap_seconds"),
                         vocals_wav=voc_tmp,
                         acc_wav=acc_tmp,
+                        sfx_wav=sfx_tmp,
+                        bgm_wav=bgm_tmp,
                         cleaned_wav=reg_clean_tmp,
                         subtype=subtype,
                         out_channels=out_ch,
@@ -1642,6 +1676,14 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         af_dst = Path(spec["accompaniment_output"]).resolve()
                         _atomic_publish(acc_tmp, af_dst)
                         result["outputs"]["accompaniment"] = str(af_dst)
+                    if sfx_tmp and spec.get("sfx_output"):
+                        sf_dst = Path(spec["sfx_output"]).resolve()
+                        _atomic_publish(sfx_tmp, sf_dst)
+                        result["outputs"]["sfx"] = str(sf_dst)
+                    if bgm_tmp and spec.get("bgm_output"):
+                        bf_dst = Path(spec["bgm_output"]).resolve()
+                        _atomic_publish(bgm_tmp, bf_dst)
+                        result["outputs"]["bgm"] = str(bf_dst)
 
                     if full_range:
                         cleaned_full_tmp = reg_clean_tmp

@@ -1,6 +1,6 @@
 ---
 name: audio-separation
-description: 本地离线人声/伴奏无损分离、区间去背景音乐（保留音效、区间外原声不动）、流式混入新 BGM 及视频零重编码无损回填。自动按本机硬件选定全平台最优推理方案并严格控内存，缺失模型时先征求用户授权再断点续传下载与 SHA-256 校验。
+description: 本地离线人声/特效声(SFX)/纯背景音乐无损分轨、区间去背景音乐（保留音效、区间外原声不动）、流式混入新 BGM 及视频零重编码无损回填。自动按本机硬件选定全平台最优推理方案并严格控内存，缺失模型时先征求用户授权再断点续传下载与 SHA-256 校验。
 ---
 
 # 本地音频分离与去/换背景音乐
@@ -19,8 +19,8 @@ description: 本地离线人声/伴奏无损分离、区间去背景音乐（保
    - 向用户说明来源、体积与用途并获得明确同意后，传 `authorized=true` 执行：自动加文件锁、按 `github_release -> hf_mirror -> huggingface` 顺序回退、支持 HTTP `Range` 断点续传、完成后做精确体积与全文件 SHA-256 校验并原子替换（校验失败立即删除损坏临时文件，不留下可用假模型）。
 3. **`process_audio_bgm`**（统一音频分离 / 去音乐 / 换 BGM / 视频回填入口）
    - 通过 `mode` 串联全部常见场景，按区间时长**自动决策同步直出还是后台脱离执行**（需要 UVR 分离且区间 > 50 秒自动转后台独立进程，避免撞 120 秒 MCP 超时；也可用 `execution="sync" | "background"` 显式指定）：
-     - `mode="separate"`：提取人声与伴奏两条无损 WAV（默认全片，也可传 `start` / `end` 仅处理目标区间）。
-     - `mode="remove_bgm"`：仅对 `[start, end]` 区间做 UVR 分离 + 频谱中值掩码压掉持续音乐、保留对白与瞬态音效，边界以 `0.1s` 线性交叉淡化接回**区间外逐采样不动的原声**；可选同时传 `output_video` 直接流拷贝视频轨无损回填新视频（零画面重编码）。
+     - `mode="separate"`：默认执行**四轨无损分轨**（`separate_sfx=true`）—— 一次流式推理同时拆出**人声（`vocals`）**、**独立特效声/瞬态音效（`sfx`）**、**纯背景音乐（`bgm`）**及**完整伴奏（`accompaniment`）**，满足 `vocals + sfx + bgm == 原音频`，便于剪辑时完整保留或单独精调特效声、只消掉纯 BGM；若只需要传统人声/伴奏两轨，传 `separate_sfx=false`。默认全片，也可传 `start` / `end` 仅处理目标区间。
+     - `mode="remove_bgm"`：仅对 `[start, end]` 区间做 UVR 分离 + 频谱中值掩码压掉持续音乐、**保留对白与瞬态特效声**，边界以 `0.1s` 线性交叉淡化接回**区间外逐采样不动的原声**；可选同时传 `sfx_output` / `bgm_output` / `vocals_output` 顺带留存独立特效声与分轨，或直接传 `output_video` 流拷贝视频轨无损回填新视频（零画面重编码）。
      - `mode="replace_bgm"`：**一条龙流式换 BGM** —— 去除旧背景音乐（可选通过 `clean_audio` 保存无损干净底轨；若 `clean_audio` 已存在则自动跳过 UVR 分离直接复用），按增益、偏移、淡入淡出与循环流式混入 `new_bgm_path`，并可选直拷画面流回填 `output_video`。
      - `mode="mix_bgm"`：跳过模型分离，直接把现有音轨（或上一步保存的 `clean_audio`）与 `new_bgm_path` 高速流式混音并可选回填视频；适合调整 BGM 音量或换歌时半秒重出。
      - `mode="cancel"`：传 `job_id` 在块边界协作取消正在运行的后台作业，自动清理临时文件，不留下半成品。
@@ -39,6 +39,7 @@ description: 本地离线人声/伴奏无损分离、区间去背景音乐（保
 | `num_threads` | 自动按硬件 | Apple Silicon 优先取性能核（P-cores，上限 12）；Intel/AMD 取物理核至 75% 逻辑核（上限 12，避免超线程抖动） |
 | `bit_depth` | `24` | 无损 WAV 输出位深，可选 `16`（`PCM_16`）、`24`（`PCM_24`）或 `32`（32-bit `FLOAT`） |
 | `preserve_channels` | `true` | 单声道源保留单声道、立体声/多声道输出立体声；源采样率已是 44.1 kHz 时零冗余重采样 |
+| `separate_sfx` | `true` | `mode="separate"` 下默认同时将伴奏拆为独立特效声（`sfx_output`）与纯背景音乐（`bgm_output`），避免误删特效声；设为 `false` 时仅输出人声与完整伴奏两轨 |
 | `sfx_gain` | `1.2` | 去背景音乐时保留瞬态音效的叠加系数（`processed = vocals + fx * sfx_gain`） |
 | `harmonic_weight` | `1.25` | 持续音乐压制权重（时间中值 97 帧、频率中值 41 频点、高斯平滑 σ=0.5，512 采样对齐分块与整段逐字节一致） |
 | `crossfade_seconds` | `0.1` | 区间去音乐边界接回原声的线性交叉淡化时长（秒） |
