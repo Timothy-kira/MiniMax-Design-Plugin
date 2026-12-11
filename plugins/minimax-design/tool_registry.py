@@ -3,6 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import audio_library
+import audio_separation
 import cleanup_tools
 import colab_workflow
 import controller
@@ -399,6 +400,36 @@ expose("read_design_workflow", design_bridge.read_workflow, "Read a real Design 
 expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",
        {"job_id": STR, "project_id": STR, "composition_id": STR, "name": STR, "segment_id": STR},
        ["job_id", "project_id", "composition_id", "name"])
+expose("audio_separation_status", audio_separation.audio_separation_status,
+       "Read-only probe for local UVR audio separation readiness: Python interpreter, dependencies, UVR-MDX-NET model integrity, honest active accelerator backend (CPU/CoreML/DirectML/CUDA), recommended defaults, or detached background job progress when job_id is supplied. Never downloads or mutates files.",
+       {"job_id": STR, "model_path": STR,
+        "engine": {"type": "string", "enum": ["auto", "onnxruntime", "sherpa_onnx"]},
+        "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
+        "refresh": BOOL})
+expose("prepare_audio_separation_model", audio_separation.prepare_audio_separation_model,
+       "Check or download the local UVR-MDX-NET-Voc_FT.onnx separation model (~63.7 MiB). Never downloads without authorized=true; when unauthorized, returns mirrors, exact byte size and SHA-256 so the user can approve first. Authorized downloads support HTTP Range resume, mirror fallback, SHA-256 verification and atomic install.",
+       {"authorized": BOOL, "model_dir": STR,
+        "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
+        "force": BOOL})
+expose("process_audio_bgm", audio_separation.process_audio_bgm,
+       "Unified local audio workflow for vocal/accompaniment separation (mode='separate'), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Long regions automatically run in a detached background worker surviving MCP disconnects; missing models return an authorization download_request instead of downloading silently.",
+       {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"]},
+        "source": STR, "output": STR, "vocals_output": STR, "accompaniment_output": STR,
+        "clean_audio": STR, "output_video": STR,
+        "video_audio_codec": {"type": "string", "enum": ["auto", "aac", "pcm_s24le", "flac"]},
+        "start": NUM, "end": NUM, "audio_stream": INT,
+        "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
+        "preserve_channels": BOOL,
+        "execution": {"type": "string", "enum": ["auto", "sync", "background"]},
+        "job_id": STR, "overwrite": BOOL,
+        "engine": {"type": "string", "enum": ["auto", "onnxruntime", "sherpa_onnx"]},
+        "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
+        "num_threads": INT, "chunk_seconds": NUM, "overlap_seconds": NUM, "model_path": STR,
+        "sfx_gain": NUM, "harmonic_weight": NUM, "crossfade_seconds": NUM,
+        "new_bgm_path": STR, "bgm_gain_db": NUM, "voice_gain_db": NUM,
+        "bgm_start": NUM, "bgm_fade_in": NUM, "bgm_fade_out": NUM,
+        "bgm_loop": BOOL, "bgm_region_only": BOOL},
+       ["mode"])
 
 
 

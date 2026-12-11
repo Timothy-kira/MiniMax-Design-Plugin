@@ -23,13 +23,13 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 14 项专业技能（画布角色检索与换装、剧本与运镜、"
+        "短剧与视频全流程创作插件包，内置 15 项专业技能（画布角色检索与换装、剧本与运镜、"
         "Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、截拳道打斗编排、"
-        "原片剪辑、拼豆图纸及 MiniMax H3／Colab 工作流）。本地画布与计算能力在 PC 桌面端"
+        "原片剪辑、本地人声分离与去/换 BGM、拼豆图纸及 MiniMax H3／Colab 工作流）。本地画布与计算能力在 PC 桌面端"
         "「本地电脑」模式配合自定义 STDIO 连接器使用。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 14 workflow skills. "
+        "MiniMax Design video and short-drama creation plugin bundle with 15 workflow skills. "
         "Pair with local STDIO connectors in Doubao Work Desktop Local Computer mode for canvas "
         "and compute tools."
     ),
@@ -39,6 +39,10 @@ SKILL_META: dict[str, dict[str, object]] = {
     "minimax-design": {
         "display_name": "MiniMax Design 总控",
         "display_description": "短剧与视频创作总入口：串联画布素材检索、剧本分镜、运镜微表情、原片剪辑及 H3／Colab 视频生成。",
+    },
+    "audio-separation": {
+        "display_name": "本地人声分离与去/换 BGM",
+        "display_description": "本地离线执行人声/伴奏无损分离、区间去背景音乐（保留音效）、流式混入新 BGM 与视频零重编码无损回填。",
     },
     "camera-movement": {
         "display_name": "剧本与运镜设计",

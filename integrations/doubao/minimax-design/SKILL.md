@@ -5,7 +5,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design 查短
 
 # MiniMax Design
 
-本插件随包内置 MiniMax Design 全部 13 项创作与剪辑技能；本地画布读写与视频计算能力在 **PC 桌面端豆包工作「本地电脑」模式** 中配合已登记的 `minimax-design` 和 `minimax-design-compute` 自定义 STDIO 连接器使用，按当前工具列表中的实际注册名称调用。
+本插件随包内置 MiniMax Design 全部 14 项创作与剪辑技能；本地画布读写与视频计算能力在 **PC 桌面端豆包工作「本地电脑」模式** 中配合已登记的 `minimax-design` 和 `minimax-design-compute` 自定义 STDIO 连接器使用，按当前工具列表中的实际注册名称调用。
 
 ## 同包技能路由
 
@@ -16,6 +16,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design 查短
 - 撰写或优化视频分镜提示词：`sd25-pe`；场景参考图与空景静帧：`scene-reference`；分镜按时长拆段与同步修订：`split-video-draft`。
 - 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
 - 原片导入、粗剪、音轨、双语字幕与剧集索引：`edit-from-source`。
+- 本地离线人声/伴奏无损分离、区间去背景音乐、流式换 BGM 与视频零重编码回填：`audio-separation`。
 - MiniMax H3 制作手册与画布工作流：`minimax-h3-design`；Colab GPU H3／ComfyUI 作业：`minimax-design-colab`。
 - 拼豆图纸生成：`fuse-bead-pattern`。
 
