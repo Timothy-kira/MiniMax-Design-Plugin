@@ -62,14 +62,37 @@ SYNC_SUBPROCESS_TIMEOUT_SECONDS = 110
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 45
 
+VALID_ADOPT_MODES = frozenset({"hardlink", "copy", "register"})
 WORKER_SCRIPT = Path(__file__).resolve().parent / "skills" / "audio-separation" / "scripts" / "separate_audio.py"
 _HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_DISCOVERY_MAX_ENTRIES = 300
+
+
+def models_root() -> Path:
+    """Canonical shared local models root across all plugin skills (~/.minimax-design/models)."""
+    override = os.environ.get("MINIMAX_DESIGN_MODELS_DIR")
+    base = Path(override).expanduser() if override else (Path.home() / ".minimax-design" / "models")
+    return base.resolve()
+
+
+def model_registry_path() -> Path:
+    return models_root() / "models.json"
 
 
 def audio_home() -> Path:
     override = os.environ.get("MINIMAX_DESIGN_AUDIO_HOME")
     base = Path(override).expanduser() if override else (Path.home() / ".minimax-design" / "audio-separation")
     return base.resolve()
+
+
+def _is_isolated_model_override(model_path: str | None = None, model_dir: str | None = None) -> bool:
+    return bool(
+        model_path
+        or model_dir
+        or os.environ.get("MINIMAX_DESIGN_UVR_MODEL")
+        or os.environ.get("MINIMAX_DESIGN_AUDIO_MODEL_DIR")
+        or os.environ.get("MINIMAX_DESIGN_AUDIO_HOME")
+    )
 
 
 def default_model_dir(model_dir: str | None = None) -> Path:
@@ -81,7 +104,9 @@ def default_model_dir(model_dir: str | None = None) -> Path:
     override = os.environ.get("MINIMAX_DESIGN_AUDIO_MODEL_DIR")
     if override:
         return Path(override).expanduser().resolve()
-    return audio_home() / "models"
+    if os.environ.get("MINIMAX_DESIGN_AUDIO_HOME"):
+        return audio_home() / "models"
+    return models_root() / "audio-separation"
 
 
 def resolve_model_path(model_path: str | None = None, model_dir: str | None = None) -> Path:
@@ -94,6 +119,127 @@ def resolve_model_path(model_path: str | None = None, model_dir: str | None = No
     if env_file and not model_dir:
         return Path(env_file).expanduser().resolve()
     return default_model_dir(model_dir) / MODEL_FILENAME
+
+
+def _read_model_registry() -> dict:
+    reg_file = model_registry_path()
+    if not reg_file.is_file():
+        return {}
+    try:
+        data = json.loads(reg_file.read_text(encoding="utf-8"))
+        models = data.get("models") if isinstance(data, dict) else None
+        return models if isinstance(models, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_model_registry(path: Path) -> None:
+    """Persist a verified local model path in ~/.minimax-design/models/models.json."""
+    try:
+        reg_file = model_registry_path()
+        reg_file.parent.mkdir(parents=True, exist_ok=True)
+        lock = reg_file.with_name(".models-registry.lock")
+        with controller.exclusive_file_lock(lock, "模型登记表正在更新，请稍后再试"):
+            data = {}
+            if reg_file.is_file():
+                try:
+                    loaded = json.loads(reg_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except (OSError, ValueError):
+                    data = {}
+            models = data.get("models")
+            if not isinstance(models, dict):
+                models = {}
+            models[MODEL_ID] = {
+                "model_name": MODEL_FILENAME,
+                "path": str(path.resolve()),
+                "bytes": MODEL_BYTES,
+                "sha256": MODEL_SHA256,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            data["schema"] = "minimax-design.models.v1"
+            data["models_dir"] = str(models_root())
+            data["models"] = models
+            controller.save(reg_file, data)
+    except OSError:
+        return
+
+
+def _verify_candidate_file(candidate: Path) -> bool:
+    """Return True iff candidate is a regular file matching exact byte size and SHA-256."""
+    try:
+        if not candidate.is_file():
+            return False
+        if candidate.stat().st_size != MODEL_BYTES:
+            return False
+        return _sha256_file(candidate) == MODEL_SHA256
+    except OSError:
+        return False
+
+
+def _discover_local_model(extra_roots: list[Path] | None = None) -> tuple[Path, str] | None:
+    """Search standardized locations, shared registry, and bounded local paths for an exact verified copy."""
+    canonical = models_root() / "audio-separation" / MODEL_FILENAME
+    fixed_candidates: list[tuple[Path, str]] = [
+        (canonical, "canonical"),
+        (models_root() / MODEL_FILENAME, "canonical_root"),
+        (Path.home() / ".minimax-design" / "audio-separation" / "models" / MODEL_FILENAME, "legacy_dir"),
+    ]
+    reg = _read_model_registry().get(MODEL_ID)
+    if isinstance(reg, dict) and isinstance(reg.get("path"), str) and reg["path"].strip():
+        fixed_candidates.append((Path(reg["path"]).expanduser(), "registry"))
+
+    seen: set[str] = set()
+    for cand, tag in fixed_candidates:
+        try:
+            key = os.path.normcase(str(cand.resolve()))
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        if _verify_candidate_file(cand):
+            return cand.resolve(), tag
+
+    # Bounded shallow scan (depth <= 2, size pre-filter before SHA-256) in cwd & common model dirs
+    roots: list[Path] = []
+    if extra_roots:
+        roots.extend(extra_roots)
+    for r in (Path.cwd(), Path.home() / "models", Path.home() / ".cache" / "sherpa-onnx"):
+        roots.append(r)
+
+    scanned = 0
+    for root in roots:
+        if scanned >= _DISCOVERY_MAX_ENTRIES:
+            break
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+        direct = root / MODEL_FILENAME
+        if _verify_candidate_file(direct):
+            return direct.resolve(), "discovered_local"
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            if scanned >= _DISCOVERY_MAX_ENTRIES:
+                break
+            scanned += 1
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if entry.name.startswith(".") and entry.name not in (".minimax-design", ".cache"):
+                continue
+            sub_cand = Path(entry.path) / MODEL_FILENAME
+            if _verify_candidate_file(sub_cand):
+                return sub_cand.resolve(), "discovered_local"
+    return None
 
 
 def _sha256_file(path: Path) -> str:
@@ -114,8 +260,21 @@ def _sha256_file(path: Path) -> str:
     return digest
 
 
-def inspect_model(model_path: str | None = None, model_dir: str | None = None) -> dict:
+def inspect_model(
+    model_path: str | None = None,
+    model_dir: str | None = None,
+    *,
+    extra_roots: list[Path] | None = None,
+) -> dict:
+    canonical = default_model_dir(model_dir) / MODEL_FILENAME
+    resolved_via = "explicit" if (model_path or model_dir) else "canonical"
     target = resolve_model_path(model_path=model_path, model_dir=model_dir)
+
+    if not _is_isolated_model_override(model_path=model_path, model_dir=model_dir):
+        discovered = _discover_local_model(extra_roots=extra_roots)
+        if discovered is not None:
+            target, resolved_via = discovered
+
     part_path = target.with_name(target.name + ".part")
     resumable_bytes = part_path.stat().st_size if part_path.is_file() else 0
 
@@ -123,6 +282,8 @@ def inspect_model(model_path: str | None = None, model_dir: str | None = None) -
         "model_id": MODEL_ID,
         "model_name": MODEL_FILENAME,
         "path": str(target),
+        "canonical_path": str(canonical),
+        "resolved_via": resolved_via,
         "expected_bytes": MODEL_BYTES,
         "expected_sha256": MODEL_SHA256,
         "mirrors": [dict(m) for m in MODEL_MIRRORS],
@@ -189,7 +350,9 @@ def _build_download_request(model_info: dict) -> dict:
         "download_requires_authorization": True,
         "reason": reason_map.get(state, "需要下载并校验模型文件。"),
         "next_action": (
-            "向用户展示模型来源、体积（63.7 MiB）和 SHA-256 校验值并征求同意；"
+            "若本机已有 UVR-MDX-NET-Voc_FT.onnx，请直接调用 "
+            "prepare_audio_separation_model(source_path='<已有模型绝对路径>') 将其纳管至规范目录（零重复下载）；"
+            "否则向用户展示模型来源、体积（63.7 MiB）和 SHA-256 校验值并征求同意，"
             "获得明确授权后再调用 prepare_audio_separation_model(authorized=true)。"
         ),
     }
@@ -627,15 +790,83 @@ def _download_with_resume(
     }
 
 
+def _adopt_local_model(source_path: str, target: Path, adopt_mode: str) -> dict:
+    """Verify an existing local model file and adopt/register it without network access."""
+    if adopt_mode not in VALID_ADOPT_MODES:
+        raise ValueError(f"adopt_mode 必须是 {sorted(VALID_ADOPT_MODES)} 之一")
+    src = Path(source_path).expanduser()
+    if not src.is_absolute():
+        raise ValueError("source_path 必须是绝对路径")
+    src = src.resolve()
+    if not src.is_file():
+        raise ValueError(f"指定的本地模型文件不存在：{src}")
+    size = src.stat().st_size
+    if size != MODEL_BYTES:
+        raise ValueError(f"指定的本地模型大小不符：实际 {size} 字节，期望 {MODEL_BYTES} 字节")
+    digest = _sha256_file(src)
+    if digest != MODEL_SHA256:
+        raise ValueError(f"指定的本地模型 SHA-256 不符：实际 {digest}，期望 {MODEL_SHA256}")
+
+    if adopt_mode == "register":
+        _record_model_registry(src)
+        return {"method": "registered", "source_path": str(src), "path": str(src)}
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.normcase(str(src)) == os.path.normcase(str(target.resolve() if target.exists() else target)):
+        _record_model_registry(target)
+        return {"method": "already_canonical", "source_path": str(src), "path": str(target)}
+
+    lock_path = target.parent / ".uvr-model-download.lock"
+    method = adopt_mode
+    with controller.exclusive_file_lock(lock_path, "另一个进程正在整理 UVR 分离模型，请稍后再试"):
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            if adopt_mode == "hardlink":
+                try:
+                    os.link(src, tmp)
+                    method = "hardlink"
+                except OSError:
+                    shutil.copy2(src, tmp)
+                    method = "copy_fallback"
+            else:
+                shutil.copy2(src, tmp)
+                method = "copy"
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    _record_model_registry(target)
+    return {"method": method, "source_path": str(src), "path": str(target)}
+
+
 def prepare_audio_separation_model(
     authorized: bool = False,
     model_dir: str | None = None,
     mirror: str | None = None,
     force: bool = False,
+    source_path: str | None = None,
+    adopt_mode: str = "hardlink",
 ) -> dict:
-    """Authorization-gated resumable download with SHA-256 verification and atomic install."""
+    """Adopt an existing local model or run an authorization-gated resumable download with SHA-256 verification."""
     if type(force) is not bool:
         raise ValueError("force 必须是布尔值")
+    if source_path is not None:
+        target = default_model_dir(model_dir) / MODEL_FILENAME
+        adopted = _adopt_local_model(source_path, target, adopt_mode)
+        verified = inspect_model(
+            model_path=adopted["path"] if adopt_mode == "register" else None,
+            model_dir=model_dir,
+        )
+        return {
+            "action": "adopted",
+            "status": verified["status"],
+            "adopt": adopted,
+            "model": verified,
+        }
+
     selected_mirrors = [dict(m) for m in MODEL_MIRRORS]
     if mirror is not None:
         matched = [m for m in selected_mirrors if m["id"] == mirror]
@@ -646,6 +877,8 @@ def prepare_audio_separation_model(
 
     current = inspect_model(model_dir=model_dir)
     if current["status"] == "ready" and not force:
+        if not _is_isolated_model_override(model_dir=model_dir):
+            _record_model_registry(Path(current["path"]))
         return {
             "action": "already_ready",
             "status": "ready",
@@ -663,19 +896,23 @@ def prepare_audio_separation_model(
             "model": current,
         }
 
-    target = Path(current["path"])
+    target = Path(current["canonical_path"]) if force else Path(current["path"])
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.parent / ".uvr-model-download.lock"
     with controller.exclusive_file_lock(lock_path, "另一个进程正在下载或校验 UVR 分离模型，请稍后再试"):
         if not force:
             rechecked = inspect_model(model_dir=model_dir)
             if rechecked["status"] == "ready":
+                if not _is_isolated_model_override(model_dir=model_dir):
+                    _record_model_registry(Path(rechecked["path"]))
                 return {
                     "action": "already_ready",
                     "status": "ready",
                     "model": rechecked,
                 }
         dl_info = _download_with_resume(selected_mirrors, target, MODEL_BYTES, MODEL_SHA256)
+        if not _is_isolated_model_override(model_dir=model_dir):
+            _record_model_registry(target)
 
     verified = inspect_model(model_dir=model_dir)
     return {
@@ -858,7 +1095,7 @@ def process_audio_bgm(
     # Check model integrity (never silently download!)
     resolved_model_str: str | None = None
     if needs_uvr:
-        model_info = inspect_model(model_path=model_path)
+        model_info = inspect_model(model_path=model_path, extra_roots=[src_path.parent])
         if model_info["status"] != "ready":
             return {
                 "status": "model_required",
@@ -869,6 +1106,8 @@ def process_audio_bgm(
                 "next_action": _build_download_request(model_info)["next_action"],
             }
         resolved_model_str = model_info["path"]
+        if not _is_isolated_model_override(model_path=None, model_dir=None):
+            _record_model_registry(Path(resolved_model_str))
 
     # Resolve & validate output paths
     stem = src_path.stem

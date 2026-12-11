@@ -5,6 +5,12 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
+## 本地模型统一规范目录与零重复下载复用（0.1.92）
+
+- 统一本地模型存放规范至共享目录 **`~/.minimax-design/models/`**（可用 `MINIMAX_DESIGN_MODELS_DIR` 覆盖；UVR 音频分离模型规范路径为 `~/.minimax-design/models/audio-separation/UVR-MDX-NET-Voc_FT.onnx`），并维护共享模型登记表 `~/.minimax-design/models/models.json`。
+- 修复本机已有已校验模型时仍误提示重新下载的问题：`audio_separation_status`、`prepare_audio_separation_model` 与 `process_audio_bgm` 按「规范目录 → 共享根目录 → 旧版目录 `~/.minimax-design/audio-separation/models/` → `models.json` 登记路径 → 工作目录及常见模型目录浅层扫描」自动发现并做精确字节数与 SHA-256 校验，命中即直接复用并记入登记表；另支持 `prepare_audio_separation_model(source_path=...)` 零联网纳管已有本地模型（同盘默认零额外空间硬链接，跨盘自动回退复制，或 `adopt_mode="register"` 仅登记路径）。
+
+
 ## 本地高速白模预演、中间产物自动清理与跨 Agent 剧本/提示词版本管理（0.1.91）
 
 - **`camera-movement` 内置跨平台高速白模引擎**：新增 `scripts/blockout_primitives.py` 与 `scripts/blockout_engine.py`（支持 Windows / macOS Apple M 系列 / Linux 的 OpenGL 3.3 Core）。静态场景一次上传 GPU、动态角色/粒子走 GPU 实例化、多点烛火/辉光与 Y 轴翻转迁入 GPU 着色器（与原 CPU 渲染等价 `PSNR > 50 dB`），HUD、字幕与小地图底图缓存复用，配合异步多线程编码器，30 秒 720 帧带辉光白模渲染耗时从约 180 秒降至 **~7 秒**。

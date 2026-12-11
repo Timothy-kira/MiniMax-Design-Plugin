@@ -69,7 +69,15 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                # Windows raises WinError 5 when a concurrent status reader holds the file open briefly.
+                if attempt == 9:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
     finally:
         if tmp.exists():
             try:

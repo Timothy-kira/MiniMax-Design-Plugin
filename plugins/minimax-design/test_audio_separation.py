@@ -107,6 +107,71 @@ def test_tool_schemas_strict_and_read_batch_registered():
     assert "audio_separation_status" in batch_tools
 
 
+def test_canonical_model_dir_registry_local_discovery_and_zero_download_adopt(tmp_path, monkeypatch):
+    fake_payload = b"UVR_CANONICAL_MODEL_PAYLOAD_" * 4096
+    fake_sha = hashlib.sha256(fake_payload).hexdigest()
+    monkeypatch.setattr(sep_mod, "MODEL_BYTES", len(fake_payload))
+    monkeypatch.setattr(sep_mod, "MODEL_SHA256", fake_sha)
+    monkeypatch.setattr(sep_mod, "_HASH_CACHE", {})
+
+    # Clear explicit single-dir overrides so canonical + registry + local discovery run
+    for var in ("MINIMAX_DESIGN_AUDIO_MODEL_DIR", "MINIMAX_DESIGN_AUDIO_HOME", "MINIMAX_DESIGN_UVR_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    fake_home = tmp_path / "home"
+    models_root = fake_home / ".minimax-design" / "models"
+    monkeypatch.setenv("MINIMAX_DESIGN_MODELS_DIR", str(models_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    def fail_network(*_args, **_kwargs):
+        raise AssertionError("Existing verified local model must never trigger network download")
+
+    monkeypatch.setattr(sep_mod, "_open_url", fail_network)
+    monkeypatch.setattr(sep_mod, "urlopen", fail_network)
+
+    # 1. Model sitting in a subdirectory under cwd (like voice_extract_*/UVR-MDX-NET-Voc_FT.onnx) is discovered automatically!
+    work_dir = tmp_path / "workspace"
+    existing_dir = work_dir / "voice_extract_existing"
+    existing_dir.mkdir(parents=True)
+    existing_file = existing_dir / sep_mod.MODEL_FILENAME
+    existing_file.write_bytes(fake_payload)
+    monkeypatch.chdir(work_dir)
+
+    found = sep_mod.inspect_model()
+    assert found["status"] == "ready"
+    assert found["resolved_via"] == "discovered_local"
+    assert Path(found["path"]).resolve() == existing_file.resolve()
+    assert found["canonical_path"] == str((models_root / "audio-separation" / sep_mod.MODEL_FILENAME).resolve())
+
+    # prepare_audio_separation_model sees it as already_ready and never downloads
+    prep = _call_ok("prepare_audio_separation_model", authorized=False)
+    assert prep["action"] == "already_ready"
+    assert prep["status"] == "ready"
+    # And recorded it into models.json so even from an unrelated cwd it is still found!
+    other_cwd = tmp_path / "other_workspace"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    via_reg = sep_mod.inspect_model()
+    assert via_reg["status"] == "ready"
+    assert via_reg["resolved_via"] == "registry"
+
+    # 2. Adopting an existing local file via source_path hardlinks/places it in canonical dir with zero network
+    adopted = _call_ok("prepare_audio_separation_model", source_path=str(existing_file), adopt_mode="hardlink")
+    assert adopted["action"] == "adopted"
+    assert adopted["status"] == "ready"
+    canonical_file = models_root / "audio-separation" / sep_mod.MODEL_FILENAME
+    assert canonical_file.is_file()
+    assert existing_file.is_file()  # original untouched!
+    via_canon = sep_mod.inspect_model()
+    assert via_canon["status"] == "ready"
+    assert via_canon["resolved_via"] == "canonical"
+
+    # 3. Rejects corrupt file passed to source_path
+    corrupt = tmp_path / "corrupt.onnx"
+    corrupt.write_bytes(b"X" * len(fake_payload))
+    bad = _call("prepare_audio_separation_model", source_path=str(corrupt))
+    assert bad.get("isError") is True
+
+
 def test_missing_model_returns_download_request_without_silent_download(isolated_audio_env, monkeypatch, tmp_path):
     _, models = isolated_audio_env
     called_urls = []

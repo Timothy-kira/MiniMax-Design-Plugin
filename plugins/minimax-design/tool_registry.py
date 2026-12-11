@@ -408,8 +408,14 @@ expose("audio_separation_status", audio_separation.audio_separation_status,
         "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
         "refresh": BOOL})
 expose("prepare_audio_separation_model", audio_separation.prepare_audio_separation_model,
-       "Check or download the local UVR-MDX-NET-Voc_FT.onnx separation model (~63.7 MiB). Never downloads without authorized=true; when unauthorized, returns mirrors, exact byte size and SHA-256 so the user can approve first. Authorized downloads support HTTP Range resume, mirror fallback, SHA-256 verification and atomic install.",
+       "Check, adopt an existing verified local file, or download the UVR-MDX-NET-Voc_FT.onnx separation model (~63.7 MiB) "
+       "into the canonical ~/.minimax-design/models/audio-separation/ directory. Pass source_path to adopt/hardlink/register "
+       "an existing local copy without downloading. Never downloads without authorized=true; when unauthorized, returns mirrors, "
+       "exact byte size and SHA-256 so the user can approve first. Authorized downloads support HTTP Range resume, mirror fallback, "
+       "SHA-256 verification and atomic install.",
        {"authorized": BOOL, "model_dir": STR,
+        "source_path": STR,
+        "adopt_mode": {"type": "string", "enum": ["hardlink", "copy", "register"]},
         "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
         "force": BOOL})
 expose("process_audio_bgm", audio_separation.process_audio_bgm,

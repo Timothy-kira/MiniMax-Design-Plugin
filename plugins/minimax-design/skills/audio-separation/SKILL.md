@@ -25,10 +25,11 @@ description: 本地离线人声/特效声(SFX)/纯背景音乐无损分轨、区
      - `mode="mix_bgm"`：跳过模型分离，直接把现有音轨（或上一步保存的 `clean_audio`）与 `new_bgm_path` 高速流式混音并可选回填视频；适合调整 BGM 音量或换歌时半秒重出。
      - `mode="cancel"`：传 `job_id` 在块边界协作取消正在运行的后台作业，自动清理临时文件，不留下半成品。
 
-## 模型准备与授权原则
+## 模型位置规范与授权原则
 
-- 模型默认存放在 `~/.minimax-design/audio-separation/models/UVR-MDX-NET-Voc_FT.onnx`，可通过环境变量 `MINIMAX_DESIGN_AUDIO_MODEL_DIR` 修改目录，或通过 `MINIMAX_DESIGN_UVR_MODEL` / 参数 `model_path` 直接复用本机已有且校验通过的模型文件（无需重复复制）。
-- 调用 `process_audio_bgm` 进入需要 UVR 模型的模式时，如果模型缺失、截断或指纹不符，工具不会崩溃、也不会静默下载，而是直接返回 `status="model_required"` 与完整 `download_request`；必须先征求用户同意，再调用 `prepare_audio_separation_model(authorized=true)`，完成后重新提交任务。
+- **统一共享模型目录**：插件本地模型统一归口在 `~/.minimax-design/models/`（可用环境变量 `MINIMAX_DESIGN_MODELS_DIR` 覆盖），音频分离模型规范路径为 **`~/.minimax-design/models/audio-separation/UVR-MDX-NET-Voc_FT.onnx`**，并维护共享登记表 `~/.minimax-design/models/models.json`。仍兼容 `MINIMAX_DESIGN_AUDIO_MODEL_DIR`、`MINIMAX_DESIGN_UVR_MODEL` 与旧版目录 `~/.minimax-design/audio-separation/models/`。
+- **零重复下载复用**：探测模型时按「规范目录 → 共享目录根 → 旧版目录 → `models.json` 登记路径 → 工作目录及常见模型目录浅层查找」顺序自动查找，并做**精确字节数 + SHA-256 强校验**；命中有效本地模型直接返回 `status="ready"`，绝不重复下载。若本机已有文件在自定义位置，直接调用 `prepare_audio_separation_model(source_path="<已有模型绝对路径>")` 校验并默认以零额外空间硬链接纳管至规范目录（跨盘自动回退复制，或传 `adopt_mode="register"` 仅登记路径），无需联网授权。
+- 调用 `process_audio_bgm` 进入需要 UVR 模型的模式时，仅当本机确实缺少有效模型（缺失、截断或指纹不符）时才返回 `status="model_required"` 与完整 `download_request`，绝不静默下载；向用户确认无本地现成模型并获授权后，再调用 `prepare_audio_separation_model(authorized=true)` 断点续传下载至规范目录。
 
 ## 关键参数与默认推荐值
 
