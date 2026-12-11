@@ -58,8 +58,17 @@ def is_local_read(packet):
     if not isinstance(params, dict):
         return False
     name = params.get("name")
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    binding_read = (
+        name == "prompt_asset_bindings"
+        and (
+            args.get("action") in ("get", "list", "history", "diff")
+            or (args.get("action") == "sequence" and args.get("scenes") is None)
+        )
+    )
     return (name in LOCAL_READS
-            or name == "configure_runtime" and not params.get("arguments"))
+            or (name == "configure_runtime" and not args)
+            or binding_read)
 
 
 def is_design_read(packet):

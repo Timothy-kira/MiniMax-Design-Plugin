@@ -196,6 +196,33 @@ class DesignSession:
 
 
 class ReadSession(DesignSession):
+    def __init__(self):
+        super().__init__()
+        self.project_folders = {}
+
+    def reset(self):
+        self.project_folders = {}
+        super().reset()
+
+    def _remember_projects(self, payload):
+        if not isinstance(payload, dict):
+            return
+        projects = payload.get("projects")
+        if isinstance(projects, list):
+            for entry in projects:
+                if not isinstance(entry, dict):
+                    continue
+                pid = entry.get("projectId") or entry.get("id")
+                folder = entry.get("folderPath")
+                if _present_id(pid) and _present_id(folder):
+                    self.project_folders[pid] = folder
+        proj = payload.get("project")
+        if isinstance(proj, dict):
+            pid = proj.get("projectId") or proj.get("id")
+            folder = proj.get("folderPath")
+            if _present_id(pid) and _present_id(folder):
+                self.project_folders[pid] = folder
+
     def query(self, name, project=None, **args):
         if name != "list_projects" and (not isinstance(project, str) or not project.strip()):
             raise ValueError("Provide a Design project ID")
@@ -205,12 +232,15 @@ class ReadSession(DesignSession):
                     if self.call is None:
                         self.start()
                         if name != "list_projects":
-                            self.call("list_projects")
+                            self._remember_projects(self.call("list_projects"))
                     if project is not None and project != self.project:
                         self.project = None
-                        self.call("open_project", projectId=project)
+                        self._remember_projects(self.call("open_project", projectId=project))
                         self.project = project
-                    return self.call(name, **args)
+                    result = self.call(name, **args)
+                    if name == "list_projects":
+                        self._remember_projects(result)
+                    return result
                 except (OSError, IncompleteRead) as error:
                     self.reset()
                     if attempt or not can_reconnect(error):
@@ -291,6 +321,58 @@ def _resolve_omitted_members(project_id, item):
                 return {**item, **issue}
 
 
+def _store_version_files(folder_path):
+    """Map store/<version_id>.* stems to absolute file paths in one fast scandir pass."""
+    if not _present_id(folder_path):
+        return {}
+    store_dir = Path(folder_path) / "store"
+    try:
+        entries = os.scandir(store_dir)
+    except OSError:
+        return {}
+    mapping = {}
+    with entries:
+        for entry in entries:
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            stem = Path(entry.name).stem
+            if stem and stem not in mapping:
+                mapping[stem] = entry.path
+    return mapping
+
+
+def _enrich_member_paths(item, store_map):
+    if not store_map or not isinstance(item, dict):
+        return item
+    members = item.get("members")
+    if not isinstance(members, list):
+        return item
+    enriched = []
+    changed = False
+    for member in members:
+        if not isinstance(member, dict) or "local_path" in member:
+            enriched.append(member)
+            continue
+        ver_id = member.get("versionId")
+        if not _present_id(ver_id):
+            res = member.get("resource")
+            if isinstance(res, dict):
+                ver_id = res.get("currentVersionId") or res.get("versionId")
+                inner = res.get("resource")
+                if not _present_id(ver_id) and isinstance(inner, dict):
+                    ver_id = inner.get("currentVersionId") or inner.get("versionId")
+        local_path = store_map.get(ver_id) if _present_id(ver_id) else None
+        if local_path:
+            enriched.append({**member, "local_path": local_path})
+            changed = True
+        else:
+            enriched.append(member)
+    return {**item, "members": enriched} if changed else item
+
+
 def design_asset_members(project_id, composition_ids):
     if not _present_id(project_id):
         raise ValueError("Provide a Design project ID")
@@ -318,6 +400,9 @@ def design_asset_members(project_id, composition_ids):
                 elif not isinstance(item.get("members"), list):
                     item = _composition_error(key, "MEMBER_READ_FAILED", "Design returned no composition member list")
             results[key] = item
+    store_map = _store_version_files(READS.project_folders.get(project_id))
+    if store_map:
+        results = {key: _enrich_member_paths(item, store_map) for key, item in results.items()}
     return {"items": [results[key] for key in composition_ids]}
 
 

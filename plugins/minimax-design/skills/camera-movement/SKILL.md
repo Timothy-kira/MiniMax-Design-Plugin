@@ -69,3 +69,9 @@ description: 用于短剧灵感讨论、写剧本与改剧本，衔接 Markdown 
 - 撰写或优化视频分镜提示词，包括初稿、试稿和只改现有分镜运镜的请求，均读取宿主技能目录里的官方 `sd25-pe`；使用 MiniMax Design 插件时可直接读取同包的 `../sd25-pe/SKILL.md`。由它指导素材分工和分镜自检，本技能细化机位与衔接。自检后，对有人物表演的镜头按[微表情复核流程](../micro-expression-video-generator/SKILL.md#sd25-review)检查。目标为 H3 时，按 [H3 工作流程](../minimax-h3-design/SKILL.md#工作方式)在 H3 自检后完成同一次复核。只改运镜时，表演建议也须单列，经用户确认才写入正文。
 - 不修改官方 skill，不将本 skill 宣称为官方；不自动引入其他模型版本。官方文件不存在时说明并定位官方来源，不能声称已加载。
 - 不因运镜写作自动打开项目或生成视频。实际项目操作遵循用户授权和对应 MCP 工作流。
+
+## 高速白模引擎、自动清理与跨 Agent 版本/素材绑定
+
+- **白模高速引擎与一步联络表。** 制作或更新白模时，直接使用本技能内置的 [blockout_primitives.py](scripts/blockout_primitives.py) 与 [blockout_engine.py](scripts/blockout_engine.py)（详见 [白模预演引擎指南](references/blockout-engine.md)），不再翻找历史项目拷贝旧基座或手写拼图脚本。静态环境一次上传 GPU、动态角色/粒子走 GPU 实例化、多点辉光与 Y 轴翻转迁入着色器、HUD 与小地图复用缓存底图；检查帧用 `render_contact_sheet(..., max_side=1800)` 内存直出单张 `≤ 1800px` JPEG 联络表并结合 `framing` 构图与深度遮挡诊断快速校准；正式出片用 `render_video(..., shots=..., shot_signature_fn=...)` 开启按镜头增量缓存、边渲边出验证图及 `-f concat -c copy` 局部无损拼接。
+- **白模中间产物自动清理。** 确认成片验证联络表后，自动运行 `blockout_engine.py clean <白模目录>`（或 `finalize=True`）清理 `.blockout_cache/`、`检查帧/`、草稿及验证联络表、`.asset_check_*.jpg` 与临时渲染文件，保留成片 `*.mp4`、白模脚本 `*.py`、剧本/提示词 `.md`、`.assets.json` 与 `.doc-revisions/`，并报告清理结果。
+- **剧本/提示词版本记录、素材绑定与场次顺序。** 写完或修订剧本 `.md` 后调用 `prompt_asset_bindings(action="snapshot", doc_kind="script", summary=...)` 留痕；写完或修订分镜提示词 `.md` 后立即调用 `prompt_asset_bindings(action="bind", prompt_path=..., assets=[...], summary=...)` 生成/更新 `<提示词>.assets.json` 与 `.doc-revisions/` 快照（替代旧稿时传 `supersede_paths`）。不再使用的旧版用 `action="mark", lifecycle="discarded"` 打标，防止跨 Agent 误选；查版本史与改动用 `history` / `diff`；同集多场或单场拆为多段 15s/30s 时用 `action="sequence"` 维护 `prompt-sequence.json` 并自动回写各段的 `prev_path`/`next_path`。核对多张参考图时直接用 `prompt_asset_bindings(action="pack", ...)` 或 `blockout_engine.py pack-images`。

@@ -5,6 +5,17 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
+## 本地高速白模预演、中间产物自动清理与跨 Agent 剧本/提示词版本管理（0.1.91）
+
+- **`camera-movement` 内置跨平台高速白模引擎**：新增 `scripts/blockout_primitives.py` 与 `scripts/blockout_engine.py`（支持 Windows / macOS Apple M 系列 / Linux 的 OpenGL 3.3 Core）。静态场景一次上传 GPU、动态角色/粒子走 GPU 实例化、多点烛火/辉光与 Y 轴翻转迁入 GPU 着色器（与原 CPU 渲染等价 `PSNR > 50 dB`），HUD、字幕与小地图底图缓存复用，配合异步多线程编码器，30 秒 720 帧带辉光白模渲染耗时从约 180 秒降至 **~7 秒**。
+- **按镜头增量缓存、一步联络表与自动清理中间产物**：检查帧一步内存直出单张 `≤ 1800px` JPEG 联络表并输出 3D→2D 构图及 GPU 深度遮挡诊断（免写零散 PNG 与手写拼图脚本，也不触发宿主缩图重编码）；正式出片边渲边取验证联络表（零渲染后解码），局部改镜头仅重渲变更镜并以 FFmpeg `-f concat -c copy` 毫秒级无损拼接（单镜修改约 **1.8 秒**）。出片及核对后自动清理 `.blockout_cache/`、`检查帧/`、草稿/核对联络表与临时渲染文件，保留成片 `*.mp4`、脚本 `*.py`、`.assets.json` 与 `.doc-revisions/`。另提供多线程 `pack-images` 命令行，一次打包多张参考图。
+- **跨 Agent 素材绑定、版本维护记录、快速 Diff 与场次/分段顺序绑定**：新增统一 MCP 工具 `prompt_asset_bindings`（`bind` / `snapshot` / `mark` / `history` / `diff` / `sequence` / `get` / `list` / `pack`，其中全部只读动作走并发本地读通道）：
+  - 在每份剧本或分镜提示词旁维护 `<名称>.assets.json` 与 `.doc-revisions/` 不可变快照，精确记录 `@图片N`/`@视频N`/`@音频N` 顺序、本地路径、SHA-256、图像尺寸及 Design 项目/版本 ID，支持实时缺图与漂移检测；
+  - 支持 `active` / `draft` / `superseded` / `discarded` 生命周期打标（`list` 默认过滤已丢弃/被取代旧版，`get` 主动告警并指向替代新版，杜绝跨 Agent 误选旧稿）；
+  - 支持剧本与提示词的版本留痕（`snapshot` / `history`）与一键差异对比（`diff` 支持同文件任意 `v1..vN`/`live` 或跨文件 `compare_path`，直接列出变更镜头/章节与素材槽位差异）；
+  - 支持用 `sequence` 在 `prompt-sequence.json` 中绑定同集多场及每场拆出的多段 15s/30s 提示词前后顺序、母稿与累计时间偏移，自动回写各段的 `prev_path`/`next_path` 并在存在废弃/缺文件段落时告警；同时 `design_asset_members` 在本地项目 `store/` 命中版本文件时直接附带 `local_path`。
+
+
 ## 本地离线音频分离、去/换背景音乐与无损回填（0.1.90）
 
 - 新增 **`audio-separation`** 技能与 3 个精简 MCP 工具（`audio_separation_status`、`prepare_audio_separation_model`、`process_audio_bgm`），基于 PyAV 与本地 `UVR-MDX-NET-Voc_FT.onnx` 实现离线无损分轨（默认 24-bit WAV；`separate` 模式默认在同一次流式推理中同时拆出**人声 `vocals`、独立特效声 `sfx`、纯背景音乐 `bgm` 与完整伴奏 `accompaniment`**，满足 `vocals + sfx + bgm == 原音频`，避免误去特效声）、区间去背景音乐（保留音效、区间外原声逐采样不动，边界 0.1 秒交叉淡化，也可同时导出独立 `sfx` / `bgm` 轨）、一条龙流式混入新 BGM 及视频零重编码无损回填（PyAV 视频流直拷，无需系统 `ffmpeg`）。

@@ -15,6 +15,7 @@ import h3_posts
 import local_assets
 import media_tools
 import design_bridge
+import prompt_bindings
 import relax_dependency
 import series_cleanup
 from runtime_remote import SEGMENT_ID
@@ -432,6 +433,86 @@ expose("process_audio_bgm", audio_separation.process_audio_bgm,
         "bgm_loop": BOOL, "bgm_region_only": BOOL},
        ["mode"])
 
+
+
+expose("prompt_asset_bindings", prompt_bindings.prompt_asset_bindings,
+       "Manage cross-agent JSON manifests (<name>.assets.json), revision snapshots (.doc-revisions/), "
+       "iteration lifecycle (active/draft/superseded/discarded), fast diffs, and scene/segment sequence chains "
+       "(prompt-sequence.json) for scripts and storyboard prompts. "
+       "action='bind' saves ordered @图片N/@视频N/@音频N local files & Design IDs and snapshots the prompt; "
+       "action='snapshot' records a named version snapshot for a script or prompt with a change summary; "
+       "action='mark' updates lifecycle status (e.g. discarded/superseded) without re-sending assets; "
+       "action='history' returns the full revision timeline; "
+       "action='diff' diffs any two revisions (v1..vN/live) or two files (compare_path) with changed shots/sections & asset diffs; "
+       "action='sequence' writes or reads ordered scenes and 15s/30s sub-segments in prompt-sequence.json and back-links prev/next; "
+       "action='get' reads bindings with live drift & discarded-version warnings; "
+       "action='list' scans a directory (hiding discarded/superseded by default, ordered by scene/segment); "
+       "action='pack' builds one <=1800px labeled JPEG contact sheet of bound images.",
+       {"action": {"type": "string", "enum": ["bind", "snapshot", "mark", "history", "diff", "sequence", "get", "list", "pack"]},
+        "prompt_path": STR,
+        "directory": STR,
+        "assets": {"type": "array", "minItems": 1, "items": {
+            "type": "object",
+            "properties": {
+                "slot": {"type": "integer", "minimum": 1},
+                "tag": STR,
+                "kind": {"type": "string", "enum": ["image", "video", "audio"]},
+                "role": STR,
+                "character": STR,
+                "path": STR,
+                "asset_name": STR,
+                "design_project_id": STR,
+                "design_project_name": STR,
+                "composition_id": STR,
+                "resource_id": STR,
+                "version_id": STR,
+                "notes": STR,
+            },
+            "additionalProperties": False,
+        }},
+        "project_id": STR,
+        "project_name": STR,
+        "episode": STR,
+        "notes": STR,
+        "updated_by": STR,
+        "doc_kind": {"type": "string", "enum": ["prompt", "script"]},
+        "summary": STR,
+        "lifecycle": {"type": "string", "enum": ["active", "draft", "superseded", "discarded"]},
+        "superseded_by": STR,
+        "discard_reason": STR,
+        "supersede_paths": {"type": "array", "items": STR},
+        "from_rev": STR,
+        "to_rev": STR,
+        "compare_path": STR,
+        "context_lines": {"type": "integer", "minimum": 0, "maximum": 10},
+        "scenes": {"type": "array", "minItems": 1, "items": {
+            "type": "object",
+            "properties": {
+                "scene": {"type": "integer", "minimum": 1},
+                "title": STR,
+                "mother_path": STR,
+                "segments": {"type": "array", "minItems": 1, "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": STR,
+                        "label": STR,
+                        "duration_s": {"type": "number", "exclusiveMinimum": 0},
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                }},
+            },
+            "required": ["segments"],
+            "additionalProperties": False,
+        }},
+        "mother_path": STR,
+        "verify_hash": BOOL,
+        "recursive": BOOL,
+        "include_discarded": BOOL,
+        "output_path": STR,
+        "cols": {"type": "integer", "minimum": 1, "maximum": 8},
+        "max_side": {"type": "integer", "minimum": 480, "maximum": 1920}},
+       ["action"])
 
 
 def valid_arguments(schema, arguments):
