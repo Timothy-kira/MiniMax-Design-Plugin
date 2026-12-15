@@ -90,3 +90,33 @@ def test_refuses_changed_source_and_unapproved_timing(job, tmp_path, monkeypatch
     with pytest.raises(ValueError, match="frozen video plan"):
         h3_posts.trim_segment_to_edit_frames(job.name, "A", str(target), take=1)
     assert not target.exists()
+
+
+def test_overlap_plan_defaults_to_25ms_crossfade_and_clears_overlap_when_reordered(job, tmp_path, monkeypatch):
+    plan_path = job / "plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    for seg in plan["segments"]:
+        if seg["segment_id"] == "B":
+            seg["overlap_frames"] = 22
+    raw = json.dumps(plan).encode()
+    plan_path.write_bytes(raw)
+    (job / "started").write_text(sha256(raw).hexdigest(), encoding="utf-8")
+
+    seen = []
+
+    def render(_, args, timeout):
+        operation, input_path, output_path, crossfade = args
+        seen.append((operation, crossfade, json.loads(Path(input_path).read_bytes())))
+        Path(output_path).write_bytes(b"verified staged video")
+        return {"frames": 720, "fps": 24}
+
+    monkeypatch.setattr(h3_posts.media_tools, "run_media_tool", render)
+    h3_posts.concat_segments(job.name, str(tmp_path / "ordered.mp4"), take=1)
+    assert seen[-1][1] == "25"
+    assert [s["overlap_frames"] for s in seen[-1][2]] == [0, 22]
+
+    # Reversing order disables overlap trimming on the reordered segment and reverts default crossfade to 0
+    h3_posts.concat_segments(job.name, str(tmp_path / "reversed.mp4"), take=1, order=["B", "A"])
+    assert seen[-1][1] == "0"
+    assert [s["overlap_frames"] for s in seen[-1][2]] == [0, 0]
+

@@ -456,7 +456,8 @@ def build_lora(root, *, card_id, lora_id, variants, local_path=None, hf_repo=Non
     return lora
 
 
-CONTINUATION_FRAMES = 56
+# Native H3 temporal guide overlap on the exact 17k+5 DiT grid (22 frames = 0.917s @ 24fps, 7 video latent tokens).
+CONTINUATION_FRAMES = 22
 
 
 def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps, refs,
@@ -486,7 +487,8 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
         )
     inputs = {}
     if mode == "i2v":
-        inputs["first_frame"] = add("LoadImage", image=refs["first_frame"])
+        if not tail_file:
+            inputs["first_frame"] = add("LoadImage", image=refs["first_frame"])
         if "last_frame" in refs:
             inputs["last_frame"] = add("LoadImage", image=refs["last_frame"])
     if mode in H3_REFERENCE_MODES:
@@ -501,13 +503,6 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
             inputs[f"ref_audios.ref_audio_{index}"] = add("LoadAudio", audio=refs[key])
         if audio_refs:
             inputs["audio_vae"] = audio_vae
-        if tail_file:
-            tail_index = len(video_refs)
-            previous = add("LoadVideo", file=tail_file)
-            inputs[f"ref_videos.ref_video_{tail_index}"] = add("GetVideoComponents", video=previous)
-            prompt = (f"Continue directly after the final frame of <Video {tail_index + 1}>. Preserve the final pose, screen positions, "
-                      "wardrobe state, props, camera direction and lighting. Continue the action already in progress.\n"
-                      + prompt)
         condition = add("MiniMaxH3ReferenceToVideo", clip=clip, vae=video_vae,
                         prompt=prompt, width=width, height=height, length=frames,
                         ref_image_size=ref_image_size, **inputs)
@@ -516,9 +511,22 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
                         height=height, length=frames, **inputs)
     conditioning = condition
     if tail_file:
-        last_frame = add("LoadImage", image=str(PurePosixPath(tail_file).with_suffix(".png")))
-        conditioning = add("MiniMaxH3AddGuide", positive=condition, vae=video_vae,
-                           latent=[condition[0], 1], image=last_frame, frame_idx=0)
+        # Native AV overlap: anchor the previous segment's lossless 22-frame video clip (+ lossless WAV audio
+        # when sound is enabled) directly onto frame_idx=0 of the target timeline via MiniMaxH3AddGuide.
+        tail_video = add("LoadVideo", file=tail_file)
+        tail_components = add("GetVideoComponents", video=tail_video)
+        guide_inputs = {
+            "positive": condition,
+            "vae": video_vae,
+            "latent": [condition[0], 1],
+            "image": [tail_components[0], 0],
+            "frame_idx": 0,
+        }
+        if not mute:
+            tail_audio = add("LoadAudio", audio=str(PurePosixPath(tail_file).with_suffix(".wav")))
+            guide_inputs["audio"] = tail_audio
+            guide_inputs["audio_vae"] = audio_vae
+        conditioning = add("MiniMaxH3AddGuide", **guide_inputs)
     resolved_scheduler = scheduler or ("beta" if mode in H3_REFERENCE_MODES else "simple")
     guider = add("BasicGuider", model=unet, conditioning=conditioning)
     sampler_node = add("KSamplerSelect", sampler_name=sampler)
@@ -617,13 +625,19 @@ def make_plan(root, args, settings):
             raise ValueError("A video batch must contain 2 to 8 segments")
     else:
         entries = [{"prompt": args.get("prompt", ""), "seconds": args.get("seconds", 5)}]
-    thirty_second_film = (native_reference and width > height and len(entries) == 2
-                          and all(isinstance(entry, dict) and entry.get("seconds") == 15 for entry in entries))
-    continuation = args.get("continuation", "previous_tail" if thirty_second_film else "independent")
+    # Automatically enable native 22-frame AV-overlap continuation for ANY multi-segment batch on
+    # native H3 reference cards (landscape, portrait, square, 2..8 segments) unless explicitly set to independent.
+    can_auto_continue = (
+        is_batch and native_reference
+        and all(isinstance(entry, dict) and type(entry.get("seconds")) in (int, float)
+                and round(entry["seconds"] * 24) >= CONTINUATION_FRAMES
+                for entry in entries[:-1])
+    )
+    continuation = args.get("continuation", "previous_tail" if can_auto_continue else "independent")
     if continuation not in ("independent", "previous_tail"):
         raise ValueError("continuation must be independent or previous_tail")
-    if continuation == "previous_tail" and not (is_batch and native_reference):
-        raise ValueError("previous_tail requires a batch on the native H3 reference-to-video card")
+    if continuation == "previous_tail" and not (is_batch and card.get("native_h3")):
+        raise ValueError("previous_tail requires a multi-segment batch on a native H3 model card")
     shots = []
     segment_ids = set()
     for index, entry in enumerate(entries):
@@ -637,7 +651,7 @@ def make_plan(root, args, settings):
             segment_ids.add(segment_id.lower())
         seconds = entry.get("seconds")
         if type(seconds) not in (int, float) or not 1 <= seconds <= ranges["max_seconds"]:
-            if not is_batch and native_reference and width > height and seconds == 30 and ranges["max_seconds"] == 15:
+            if not is_batch and native_reference and seconds == 30 and ranges["max_seconds"] == 15:
                 raise ValueError("For a 30-second H3 film, submit two 15-second prompts in segments in one Colab plan")
             raise ValueError("Duration or resolution exceeds the selected card's limits")
         seed = entry.get("seed", args.get("seed", 1))
@@ -646,13 +660,16 @@ def make_plan(root, args, settings):
         prompt = entry.get("prompt")
         if not isinstance(prompt, str) or len(prompt) > 30000 or not prompt.strip():
             raise ValueError("Enter a nonempty video prompt of up to 30000 characters")
-        edit_frames = round(seconds * 24)
-        if continuation == "previous_tail" and index < len(entries) - 1 and edit_frames < CONTINUATION_FRAMES:
-            raise ValueError("Segments feeding a continuation need at least 56 requested frames")
+        net_frames = round(seconds * 24)
+        continue_previous = continuation == "previous_tail" and index > 0
+        overlap_frames = CONTINUATION_FRAMES if continue_previous else 0
+        if continuation == "previous_tail" and index < len(entries) - 1 and net_frames < CONTINUATION_FRAMES:
+            raise ValueError(f"Segments feeding a continuation need at least {CONTINUATION_FRAMES} requested frames")
+        edit_frames = overlap_frames + net_frames
         frames = max(5, edit_frames)
         frames += (5 - frames) % 17
         shots.append({"id": entry.get("id"), "prompt": prompt, "frames": frames, "edit_frames": edit_frames,
-                      "seed": seed, "continue_previous": continuation == "previous_tail" and index > 0})
+                      "overlap_frames": overlap_frames, "seed": seed, "continue_previous": continue_previous})
     if takes > 1:
         # Keep each take's sequence adjacent so previous_tail can only read within that take.
         shots = [
@@ -687,7 +704,8 @@ def make_plan(root, args, settings):
                     "Reference video accepts image_1..image_9, video_1..video_3 and audio_1..audio_3; "
                     f"unexpected slot(s): {', '.join(sorted(unknown))}"
                 )
-            max_videos = 2 if continuation == "previous_tail" else 3
+            # MiniMaxH3AddGuide anchors continuation on the timeline directly without consuming a ref_videos slot.
+            max_videos = 3
             if (len(images) + len(videos) < 1 or len(images) > 9
                     or images != {f"image_{i+1}" for i in range(len(images))}
                     or any(PurePosixPath(refs[key]).suffix not in IMAGE_TYPES for key in images)):
@@ -804,7 +822,8 @@ def make_plan(root, args, settings):
             graph_entry = {"id": shot["id"], "graph": graph, "output_node": output_node}
             if tail_file:
                 graph_entry["previous_tail"] = {"file": tail_file, "frames": CONTINUATION_FRAMES,
-                                                "end_frame": shots[index - 1]["edit_frames"]}
+                                                "end_frame": shots[index - 1]["edit_frames"],
+                                                "include_audio": audio_mode != "mute"}
             graphs.append(graph_entry)
         workflows = {"segments": graphs} if is_batch else {k: graphs[0][k] for k in ("graph", "output_node")}
         model_uploads = dict(uploads)
@@ -892,11 +911,10 @@ def make_plan(root, args, settings):
                 )
         if warnings:
             plan["warnings"] = warnings
-    if thirty_second_film and continuation == "previous_tail":
-        plan["preserve_edit_duration"] = True
     if is_batch:
         plan["segments"] = [{"id": shot["id"], "frames": shot["frames"], "seconds": shot["frames"] / 24,
                              "edit_frames": shot["edit_frames"],
+                             **({"overlap_frames": shot["overlap_frames"]} if shot["overlap_frames"] else {}),
                              **({"segment_id": shot["segment_id"], "take": shot["take"]} if takes > 1 else {})}
                             for shot in shots]
     return plan

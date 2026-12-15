@@ -22,6 +22,7 @@ from h3_edit_trim import (
 AUDIO_RATE = 48000
 SAMPLES_PER_FRAME = AUDIO_RATE // FPS
 QUIET_PEAK = round(32768 * 10 ** (-48 / 20))
+DEFAULT_OVERLAP_CROSSFADE_MS = 25
 
 
 def decode_frames(source, probe, indexes):
@@ -47,7 +48,11 @@ def inspect_seams(segments, probes, *, preserve_duration=False):
         end = segment["edit_frames"]
         indexes = []
         if index > 0:
-            indexes.extend(range(min(2, end)))
+            overlap = int(segment.get("overlap_frames") or 0)
+            if 0 < overlap < end:
+                indexes.extend([overlap - 1, overlap])
+            else:
+                indexes.extend(range(min(2, end)))
         if index + 1 < len(segments):
             indexes.extend(range(max(0, end - 2), end))
         pictures.append(decode_frames(segment["source"], probe, indexes))
@@ -56,6 +61,25 @@ def inspect_seams(segments, probes, *, preserve_duration=False):
     joins = []
     for left, right, a, b in zip(segments, segments[1:], pictures, pictures[1:]):
         end = left["edit_frames"]
+        overlap = int(right.get("overlap_frames") or 0)
+        if 0 < overlap < right["edit_frames"]:
+            last = a[end - 1]
+            anchor_end = b[overlap - 1]
+            first_new = b[overlap]
+            anchor_exact = last == anchor_end
+            anchor_diff = 0.0 if anchor_exact else round(
+                sum(abs(x - y) for x, y in zip(last, anchor_end)) / len(last), 6)
+            seam_diff = 0.0 if last == first_new else round(
+                sum(abs(x - y) for x, y in zip(last, first_new)) / len(last), 6)
+            starts.append(overlap)
+            joins.append({
+                "from": left["id"], "to": right["id"], "mode": "av_overlap",
+                "overlap_frames": overlap, "exact_rgb_match": anchor_exact,
+                "overlap_tail_rgb_difference": anchor_diff,
+                "mean_rgb_difference": seam_diff,
+                "removed_incoming_frames": overlap,
+            })
+            continue
         last, first = a[end - 1], b[0]
         exact = last == first
         # An exact match surrounded by movement is a single shared seam frame.
@@ -110,16 +134,42 @@ def handle_peak(source, probe, begin, end, layout, channels):
 
 def select_crossfade(segments, probes, starts, joins, requested_ms, layout, channels):
     windows = {}
+    overlap_fades = {}
     for index, join in enumerate(joins):
-        join["audio_crossfade"] = {"status": "off", "requested_ms": requested_ms}
-        if not requested_ms:
+        if join.get("mode") == "av_overlap":
+            effective_ms = DEFAULT_OVERLAP_CROSSFADE_MS if requested_ms is None else requested_ms
+            if not effective_ms:
+                join["audio_crossfade"] = {"status": "off", "mode": "anchored_overlap", "requested_ms": 0}
+                continue
+            detail = {"status": "skipped", "mode": "anchored_overlap", "requested_ms": effective_ms,
+                      "reason": "missing_overlap_audio"}
+            join["audio_crossfade"] = detail
+            if not channels or not probes[index]["has_audio"] or not probes[index + 1]["has_audio"]:
+                continue
+            fade_samples = round(effective_ms * AUDIO_RATE / 1000)
+            left_samples = (segments[index]["edit_frames"] - starts[index]) * SAMPLES_PER_FRAME
+            right_anchor_samples = starts[index + 1] * SAMPLES_PER_FRAME
+            if not (1 <= fade_samples < left_samples and fade_samples < right_anchor_samples):
+                detail["reason"] = "fade_exceeds_overlap"
+                continue
+            _, _, left_ov = audio_range(probes[index], starts[index], segments[index]["edit_frames"])
+            _, _, right_ov = audio_range(probes[index + 1], 0, starts[index + 1])
+            if left_ov is None or right_ov is None:
+                continue
+            detail.pop("reason")
+            detail.update(status="applied", applied_ms=effective_ms, samples=fade_samples)
+            overlap_fades[index] = fade_samples
+            continue
+        effective_ms = 0 if requested_ms is None else requested_ms
+        join["audio_crossfade"] = {"status": "off", "requested_ms": effective_ms}
+        if not effective_ms:
             continue
         detail = join["audio_crossfade"]
         detail.update(status="skipped", reason="missing_clean_handles")
         if not channels:
             continue
         left, right = segments[index:index + 2]
-        length = Fraction(requested_ms * FPS, 1000)
+        length = Fraction(effective_ms * FPS, 1000)
         out_frame, in_frame = left["edit_frames"], starts[index + 1]
         if out_frame + length > left["frames"] or in_frame + length >= right["edit_frames"]:
             continue
@@ -132,12 +182,12 @@ def select_crossfade(segments, probes, starts, joins, requested_ms, layout, chan
             detail["reason"] = "handles_above_quiet_threshold"
             continue
         detail.pop("reason")
-        detail.update(status="applied", applied_ms=requested_ms, quiet_peak_threshold_dbfs=-48)
+        detail.update(status="applied", applied_ms=effective_ms, quiet_peak_threshold_dbfs=-48)
         windows[index] = length
-    return windows
+    return windows, overlap_fades
 
 
-def audio_segment_graph(index, probe, start, end, layout, crossfades):
+def audio_segment_graph(index, probe, start, end, layout, crossfades, overlap_fades, probes, starts):
     start_time, end_time, overlap = audio_range(probe, start, end)
     length = (end - start) * SAMPLES_PER_FRAME
     if overlap is None:
@@ -145,14 +195,15 @@ def audio_segment_graph(index, probe, start, end, layout, crossfades):
         return [source], float(end_time - start_time), 0.0
 
     filters = []
-    audio_in = f"[{index}:a:0]"
+    audio_in = f"[src_main{index}]" if (index - 1) in overlap_fades else f"[{index}:a:0]"
     if index in crossfades:
         tail = sample_filter(probe, end, end + crossfades[index], layout)
         filters.extend([f"{audio_in}asplit=2[main{index}][tail{index}]", f"[tail{index}]{tail}[handle{index}]"])
         audio_in = f"[main{index}]"
     main = sample_filter(probe, start, end, layout)
+    out_pad = f"[raw_a{index}]" if index in overlap_fades else f"[a{index}]"
     if index - 1 not in crossfades:
-        filters.append(f"{audio_in}{main}[a{index}]")
+        filters.append(f"{audio_in}{main}{out_pad}")
     else:
         n = int(crossfades[index - 1] * SAMPLES_PER_FRAME)
         filters.extend([
@@ -160,7 +211,20 @@ def audio_segment_graph(index, probe, start, end, layout, crossfades):
             f"[head{index}]atrim=end_sample={n},asetpts=N/SR/TB[begin{index}]",
             f"[rest{index}]atrim=start_sample={n},asetpts=N/SR/TB[after{index}]",
             f"[handle{index - 1}][begin{index}]acrossfade=ns={n}:c1=tri:c2=tri[blend{index}]",
-            f"[blend{index}][after{index}]concat=n=2:v=0:a=1,asetpts=N/SR/TB[a{index}]",
+            f"[blend{index}][after{index}]concat=n=2:v=0:a=1,asetpts=N/SR/TB{out_pad}",
+        ])
+    if index in overlap_fades:
+        # Crossfade left's final n samples with right's time-aligned anchored pre-seam [start_next - n .. start_next).
+        n = overlap_fades[index]
+        ov_total = starts[index + 1] * SAMPLES_PER_FRAME
+        filters.extend([
+            f"[src_ov{index + 1}]{sample_filter(probes[index + 1], 0, starts[index + 1], layout)},"
+            f"atrim=start_sample={ov_total - n}:end_sample={ov_total},asetpts=N/SR/TB[ov_in{index}]",
+            f"[raw_a{index}]asplit=2[body_src{index}][tail_src{index}]",
+            f"[body_src{index}]atrim=end_sample={length - n},asetpts=N/SR/TB[body{index}]",
+            f"[tail_src{index}]atrim=start_sample={length - n}:end_sample={length},asetpts=N/SR/TB[tail_ov{index}]",
+            f"[tail_ov{index}][ov_in{index}]acrossfade=ns={n}:c1=tri:c2=tri[blend_ov{index}]",
+            f"[body{index}][blend_ov{index}]concat=n=2:v=0:a=1,asetpts=N/SR/TB[a{index}]",
         ])
     return filters, float(overlap[0] - start_time), float(end_time - overlap[1])
 
@@ -188,13 +252,13 @@ def measure_audio_seams(output, joins, total_frames, channels):
         }
 
 
-def concat_segments(segments, output, *, crossfade_ms=0, preserve_duration=False):
+def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=False):
     """Render a single take directly from its original downloads into a fresh staging file."""
     if len(segments) < 2 or len({segment["take"] for segment in segments}) != 1:
         raise ValueError("Join at least two ordered H3 segments of the same take")
     if len({segment["id"] for segment in segments}) != len(segments):
         raise ValueError("Each H3 source segment may appear only once in a join")
-    if type(crossfade_ms) is not int or not 0 <= crossfade_ms <= 100:
+    if crossfade_ms is not None and (type(crossfade_ms) is not int or not 0 <= crossfade_ms <= 100):
         raise ValueError("Set crossfade_ms to a whole number between 0 and 100")
     output = Path(output).absolute()
     if output.suffix.lower() != ".mp4" or output.exists() or output.is_symlink():
@@ -213,9 +277,13 @@ def concat_segments(segments, output, *, crossfade_ms=0, preserve_duration=False
         raise ValueError("H3 joins support native mono or stereo audio")
     layout = "mono" if channels == 1 else "stereo"
     starts, joins = inspect_seams(segments, probes, preserve_duration=preserve_duration)
-    crossfades = select_crossfade(segments, probes, starts, joins, crossfade_ms, layout, channels)
+    crossfades, overlap_fades = select_crossfade(segments, probes, starts, joins, crossfade_ms, layout, channels)
 
     filters, spans = [], []
+    if channels:
+        for join_idx in sorted(overlap_fades):
+            right_idx = join_idx + 1
+            filters.append(f"[{right_idx}:a:0]asplit=2[src_ov{right_idx}][src_main{right_idx}]")
     frames = 0
     for index, (segment, probe, start) in enumerate(zip(segments, probes, starts)):
         end = segment["edit_frames"]
@@ -223,7 +291,8 @@ def concat_segments(segments, output, *, crossfade_ms=0, preserve_duration=False
                        f"settb=expr=1/{FPS},setpts=N,format=yuv420p[v{index}]")
         audio = None
         if channels:
-            local, leading, trailing = audio_segment_graph(index, probe, start, end, layout, crossfades)
+            local, leading, trailing = audio_segment_graph(
+                index, probe, start, end, layout, crossfades, overlap_fades, probes, starts)
             filters.extend(local)
             audio = {"leading_silence_seconds": leading, "trailing_silence_seconds": trailing}
         spans.append({**segment, "source_in_frame": start, "source_out_frame_exclusive": end,

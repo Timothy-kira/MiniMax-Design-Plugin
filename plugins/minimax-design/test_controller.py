@@ -269,19 +269,25 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("previous_tail", first)
         self.assertEqual(plan["segments"][0]["frames"], 277)
         self.assertEqual(plan["segments"][0]["edit_frames"], 264)
+        self.assertEqual(plan["segments"][1]["overlap_frames"], 22)
+        self.assertEqual(plan["segments"][1]["edit_frames"], 238)
+        self.assertEqual(plan["segments"][1]["frames"], 243)
         self.assertEqual(second["previous_tail"], {
-            "file": "continuation-tail-1.mp4", "frames": 56, "end_frame": 264})
+            "file": "continuation-tail-1.mp4", "frames": 22, "end_frame": 264, "include_audio": False})
         graph = second["graph"]
         guide = next(node["inputs"] for node in graph.values() if node["class_type"] == "MiniMaxH3AddGuide")
         self.assertEqual(guide["frame_idx"], 0)
-        self.assertEqual(graph[guide["image"][0]]["inputs"]["image"], "continuation-tail-1.png")
+        self.assertNotIn("audio", guide)
+        comp = graph[guide["image"][0]]
+        self.assertEqual(comp["class_type"], "GetVideoComponents")
+        self.assertEqual(graph[comp["inputs"]["video"][0]]["inputs"]["file"], "continuation-tail-1.mp4")
         condition = graph[guide["positive"][0]]["inputs"]
-        self.assertIn("ref_videos.ref_video_0", condition)
-        self.assertIn("Walk forward", condition["prompt"])
+        self.assertNotIn("ref_videos.ref_video_0", condition)
+        self.assertEqual(condition["prompt"], "Walk forward")
         for segment in (first, second):
             self.assertFalse(any(node["class_type"] == "VAEDecodeAudio" for node in segment["graph"].values()))
 
-    def test_30_second_reference_plan_defaults_to_continuation_only_in_landscape(self):
+    def test_30_second_reference_plan_defaults_to_continuation_across_aspect_ratios(self):
         ref = self.root / "ref.png"
         ref.write_bytes(b"reference upload")
         arguments = {"card": "h3-r2v", "width": 864, "height": 480, "takes": 1,
@@ -291,17 +297,24 @@ class ControllerTests(unittest.TestCase):
 
         plan = self.plan(**arguments, segments=segments)
         self.assertEqual(plan["continuation"], "previous_tail")
-        self.assertTrue(plan["preserve_edit_duration"])
-        self.assertEqual([item["edit_frames"] for item in plan["segments"]], [360, 360])
+        self.assertNotIn("preserve_edit_duration", plan)
+        self.assertEqual([item["edit_frames"] for item in plan["segments"]], [360, 382])
+        self.assertEqual([item.get("overlap_frames", 0) for item in plan["segments"]], [0, 22])
+        # Net delivered frames = 360 + (382 - 22) = 720 (exact 30.0s with zero duplicate frames)
+        self.assertEqual(sum(item["edit_frames"] - item.get("overlap_frames", 0) for item in plan["segments"]), 720)
         first, second = plan["candidates"][0]["segments"]
         self.assertNotIn("previous_tail", first)
-        self.assertEqual(second["previous_tail"]["end_frame"], 360)
-        self.assertEqual(sum(item["edit_frames"] for item in plan["segments"]), 720)
+        self.assertEqual(second["previous_tail"], {
+            "file": "continuation-tail-1.mp4", "frames": 22, "end_frame": 360, "include_audio": True})
+        guide = next(n["inputs"] for n in second["graph"].values() if n["class_type"] == "MiniMaxH3AddGuide")
+        self.assertEqual(second["graph"][guide["audio"][0]]["inputs"]["audio"], "continuation-tail-1.wav")
         independent = self.plan(**arguments, segments=segments, continuation="independent")
         self.assertEqual(independent["continuation"], "independent")
-        self.assertNotIn("preserve_edit_duration", independent)
+        self.assertEqual([item["edit_frames"] for item in independent["segments"]], [360, 360])
+        # Portrait multi-segment batches on h3-r2v ALSO auto-enable native AV-overlap continuation!
         portrait = self.plan(**(arguments | {"width": 480, "height": 864}), segments=segments)
-        self.assertEqual(portrait["continuation"], "independent")
+        self.assertEqual(portrait["continuation"], "previous_tail")
+        self.assertEqual(portrait["segments"][1]["overlap_frames"], 22)
         with self.assertRaisesRegex(ValueError, "two 15-second prompts in segments"):
             self.plan(**arguments, prompt="Entire film", seconds=30)
 
@@ -319,17 +332,21 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual({(item["variant"], item["gpu"], item["min_vram_gib"]) for item in plan["candidates"]},
                          {(variant, gpu, 72) for variant in ("full-bf16", "pruned-bf16")
                           for gpu in ("H100", "G4", "A100")})
-        self.assertEqual([(item["edit_frames"], item["frames"]) for item in plan["segments"]], [(360, 362)] * 4)
+        self.assertEqual([(item["edit_frames"], item["frames"], item.get("overlap_frames", 0))
+                          for item in plan["segments"]],
+                         [(360, 362, 0), (382, 396, 22), (360, 362, 0), (382, 396, 22)])
         for candidate in plan["candidates"]:
             by_path = {upload["local_path"]: upload["name"] for upload in candidate["uploads"]}
             for first, second in zip(candidate["segments"][::2], candidate["segments"][1::2]):
                 self.assertNotIn("previous_tail", first)
                 self.assertEqual(second["previous_tail"]["end_frame"], 360)
-                for segment in (first, second):
+                self.assertEqual(second["previous_tail"]["frames"], 22)
+                self.assertTrue(second["previous_tail"]["include_audio"])
+                for segment, expected_len in ((first, 362), (second, 396)):
                     graph = segment["graph"]
                     condition = next(node["inputs"] for node in graph.values()
                                      if node["class_type"] == "MiniMaxH3ReferenceToVideo")
-                    self.assertEqual((condition["width"], condition["height"], condition["length"]), (1920, 1088, 362))
+                    self.assertEqual((condition["width"], condition["height"], condition["length"]), (1920, 1088, expected_len))
                     for index, key in enumerate(("audio_1", "audio_2")):
                         loader = graph[condition[f"ref_audios.ref_audio_{index}"][0]]
                         self.assertEqual(loader["class_type"], "LoadAudio")
@@ -1645,7 +1662,9 @@ class ControllerTests(unittest.TestCase):
         path = controller.directory(receipt["job_id"]) / "plan.json"
         self.assertEqual(receipt["plan_sha256"], sha256(path))
         frozen = controller.read_json(path)
-        self.assertEqual(frozen["frames"], 503)
+        # Multi-segment h3-r2v auto-enables 22-frame AV-overlap continuation: seg1=277 (11s), seg2=243 (22+216=238->243)
+        self.assertEqual(frozen["continuation"], "previous_tail")
+        self.assertEqual(frozen["frames"], 520)
         candidate = frozen["candidates"][0]
         self.assertEqual([item["name"] for item in candidate["uploads"]], ["reference-1.png"])
         graphs = candidate["segments"]

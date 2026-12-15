@@ -939,20 +939,23 @@ def validate_mp4(path, deadline):
             raise RuntimeFailure("artifact", "成片无可识别的视频流或时长。")
 
 
-# Use PyAV from ComfyUI's own environment for frame-exact trimming and audio removal.
+# Use PyAV from ComfyUI's own environment for lossless AV continuation extraction and audio removal.
 MEDIA_PREP = r"""
 from fractions import Fraction
 from pathlib import Path
 import sys
+import wave
 
 import av
+import numpy as np
 
 operation, source, target = sys.argv[1:4]
 if operation == "tail":
     start, end = map(int, sys.argv[4:6])
+    want_audio = len(sys.argv) > 6 and sys.argv[6] == "with_audio"
     with av.open(source) as input_video, av.open(target, "w") as output_video:
         source_stream = input_video.streams.video[0]
-        stream = output_video.add_stream("libx264", rate=24, options={"preset": "fast", "crf": "8"})
+        stream = output_video.add_stream("libx264", rate=24, options={"preset": "ultrafast", "crf": "0"})
         stream.width, stream.height = source_stream.width, source_stream.height
         stream.pix_fmt = "yuv420p"
         count = 0
@@ -961,14 +964,52 @@ if operation == "tail":
                 break
             if index < start:
                 continue
-            if index == end - 1:
-                frame.to_image().save(Path(target).with_suffix(".png"))
             frame.pts, frame.time_base = count, Fraction(1, 24)
             output_video.mux(stream.encode(frame))
             count += 1
         output_video.mux(stream.encode())
     if count != end - start:
         raise ValueError(f"Continuation needs {end-start} frames, got {count}")
+    if want_audio:
+        audio_target = Path(target).with_suffix(".wav")
+        sr, ch = 48000, 2
+        with av.open(source) as av_in:
+            if av_in.streams.audio:
+                a_stream = av_in.streams.audio[0]
+                sr = a_stream.rate or 48000
+                ch = 2 if (a_stream.channels or 2) >= 2 else 1
+                resampler = av.AudioResampler(format="fltp", layout="stereo" if ch == 2 else "mono", rate=sr)
+                chunks = []
+                skip_neg = None
+                for aframe in av_in.decode(a_stream):
+                    t0 = (float(aframe.pts * aframe.time_base)
+                          if aframe.pts is not None and aframe.time_base is not None else None)
+                    for rf in resampler.resample(aframe):
+                        arr = rf.to_ndarray().T
+                        if skip_neg is None:
+                            skip_neg = min(arr.shape[0], round(-t0 * sr)) if (t0 is not None and t0 < 0) else 0
+                            if skip_neg:
+                                arr = arr[skip_neg:]
+                        if arr.shape[0]:
+                            chunks.append(arr)
+                for rf in resampler.resample(None):
+                    arr = rf.to_ndarray().T
+                    if arr.shape[0]:
+                        chunks.append(arr)
+                full = np.concatenate(chunks, axis=0) if chunks else np.zeros((0, ch), dtype=np.float32)
+            else:
+                full = np.zeros((0, ch), dtype=np.float32)
+        s0, s1 = round(start * sr / 24), round(end * sr / 24)
+        want_len = max(1, s1 - s0)
+        sliced = full[s0:s1]
+        if sliced.shape[0] < want_len:
+            sliced = np.concatenate([sliced, np.zeros((want_len - sliced.shape[0], ch), dtype=np.float32)], axis=0)
+        pcm16 = np.clip(np.round(sliced * 32767.0), -32768, 32767).astype("<i2")
+        with wave.open(str(audio_target), "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
 else:
     with av.open(source) as input_video:
         if input_video.streams.audio:
@@ -1222,8 +1263,11 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                     end = tail["end_frame"]
                     start = end - tail["frames"]
                     target = run_root / "input" / tail["file"]
-                    prepare_media(executable, "tail", previous_output, target, deadline, start, end)
-                    emit(config, "continuation_ready", start_frame=start, end_frame=end, **segment_fields)
+                    include_audio = bool(tail.get("include_audio", not mute))
+                    prepare_media(executable, "tail", previous_output, target, deadline,
+                                  start, end, "with_audio" if include_audio else "video_only")
+                    emit(config, "continuation_ready", start_frame=start, end_frame=end,
+                         include_audio=include_audio, **segment_fields)
                 log.flush()
                 log_offset = log_path.stat().st_size if log_path.is_file() else 0
                 source = render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline)

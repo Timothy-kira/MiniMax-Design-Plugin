@@ -51,7 +51,8 @@ def verified_segment(job, item, receipts, take):
         raise ValueError("The original H3 download lacks an integrity receipt")
     segment = {"id": item["id"], "segment_id": item.get("segment_id", item["id"]), "take": take,
                "source": str(path), "source_sha256": source_hash, "source_size_bytes": size,
-               "frames": item["frames"], "edit_frames": item["edit_frames"]}
+               "frames": item["frames"], "edit_frames": item["edit_frames"],
+               "overlap_frames": int(item.get("overlap_frames", 0))}
     check_source(segment)
     return segment
 
@@ -70,7 +71,7 @@ def publish_new(staged, destination):
         os.link(staged, destination)
 
 
-def render_edit(job, digest, operation, segments, output, *, crossfade_ms=0, preserve_duration=False):
+def render_edit(job, digest, operation, segments, output, *, crossfade_ms=None, preserve_duration=False):
     target = Path(output)
     if not target.is_absolute() or target.suffix.lower() != ".mp4":
         raise ValueError("Supply an absolute output path ending in .mp4")
@@ -82,7 +83,11 @@ def render_edit(job, digest, operation, segments, output, *, crossfade_ms=0, pre
         staged = Path(work) / "output.mp4"
         request = staged.with_suffix(".input.json")
         request.write_text(json.dumps(segments), encoding="utf-8")
-        arguments = [operation, str(request), str(staged), str(crossfade_ms)]
+        crossfade_arg = (
+            (25 if any(s.get("overlap_frames", 0) > 0 for s in segments) else 0)
+            if crossfade_ms is None else crossfade_ms
+        )
+        arguments = [operation, str(request), str(staged), str(crossfade_arg)]
         if preserve_duration:
             arguments.append("--preserve-duration")
         report = media_tools.run_media_tool("h3_edit_cli.py", arguments, timeout=110)
@@ -128,8 +133,9 @@ def trim_segment_to_edit_frames(job_id, segment_id, output, take=None):
     return render_edit(job, digest, "trim", [verified_segment(job, matches[0], receipts, take)], output)
 
 
-def concat_segments(job_id, output, take=None, order=None, crossfade_ms=0):
+def concat_segments(job_id, output, take=None, order=None, crossfade_ms=None):
     job, plan, digest, take, entries, receipts = _selection(job_id, take)
+    predecessors = {entries[i]["id"]: entries[i - 1]["id"] for i in range(1, len(entries))}
     if order is not None:
         aliases = {item.get("segment_id", item["id"]): item for item in entries}
         aliases.update({item["id"]: item for item in entries})
@@ -138,8 +144,12 @@ def concat_segments(job_id, output, take=None, order=None, crossfade_ms=0):
         entries = [aliases[key] for key in order]
     if len(entries) < 2 or len({item["id"] for item in entries}) != len(entries):
         raise ValueError("Choose at least two distinct segments from one take")
-    if type(crossfade_ms) is not int or not 0 <= crossfade_ms <= 100:
+    if crossfade_ms is not None and (type(crossfade_ms) is not int or not 0 <= crossfade_ms <= 100):
         raise ValueError("Choose an optional crossfade from 0 to 100 ms")
     segments = [verified_segment(job, item, receipts, take) for item in entries]
+    # Only drop overlap frames when a segment still follows its actual frozen continuation predecessor.
+    for index, segment in enumerate(segments):
+        if index == 0 or predecessors.get(segment["id"]) != segments[index - 1]["id"]:
+            segment["overlap_frames"] = 0
     return render_edit(job, digest, "concat", segments, output, crossfade_ms=crossfade_ms,
                        preserve_duration=plan.get("preserve_edit_duration", False))

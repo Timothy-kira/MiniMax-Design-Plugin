@@ -100,7 +100,8 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
        "Leave variant unset to let the worker run full-bf16 on H100/G4/A100-80GB and auto-adapt in-place to "
        "pruned-bf16/int8 if Colab allocates an A100-40GB. timeout_seconds accepts 60..86400s and can be adjusted "
        "live via update_video_timeout. Native H3 defaults to 3 takes; set takes=1 or 2 to override. "
-       "For a 30s landscape H3 film, pass two 15s segments (default continuation=previous_tail). "
+       "Multi-segment batches on h3-r2v/h3-r2v-1080 automatically enable native 22-frame AV-overlap continuation "
+       "(previous_tail) across all aspect ratios unless continuation='independent' is explicitly passed. "
        "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": RUNTIME_SHAPES_ENUM},
@@ -153,7 +154,9 @@ expose("trim_segment_to_edit_frames", lazy("h3_posts", "trim_segment_to_edit_fra
        "Render one exact H3 segment from its verified original and frozen edit_frames into a new MP4 with a local edit receipt.",
        {"job_id": STR, "segment_id": STR, "take": INT, "output": STR}, ["job_id", "segment_id", "output"])
 expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
-       "Join verified originals from one H3 take in frozen or explicitly supplied order. Returns exact edits, audio checks and seam measurements.",
+       "Join verified originals from one H3 take in frozen or explicitly supplied order. Automatically trims anchored "
+       "AV-overlap prefix frames and applies a 25ms sample-aligned audio crossfade across overlap seams (override via crossfade_ms). "
+       "Returns exact edits, audio checks and seam measurements.",
        {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
 expose("cancel_video", lazy("controller", "cancel_video", "colab"), "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])

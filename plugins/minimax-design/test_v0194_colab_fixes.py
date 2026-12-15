@@ -116,17 +116,46 @@ class V0194ColabFixesTests(unittest.TestCase):
 
         g2 = candidate["segments"][1]["graph"]
         cond2 = next(n["inputs"] for n in g2.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")
+        # Native AV-overlap uses MiniMaxH3AddGuide directly without consuming any ref_videos slot!
         self.assertIn("ref_videos.ref_video_0", cond2)
-        self.assertIn("ref_videos.ref_video_1", cond2)
-        tail_comp = g2[cond2["ref_videos.ref_video_1"][0]]
+        self.assertNotIn("ref_videos.ref_video_1", cond2)
+        guide2 = next(n["inputs"] for n in g2.values() if n["class_type"] == "MiniMaxH3AddGuide")
+        self.assertEqual(guide2["frame_idx"], 0)
+        tail_comp = g2[guide2["image"][0]]
+        self.assertEqual(tail_comp["class_type"], "GetVideoComponents")
         self.assertEqual(g2[tail_comp["inputs"]["video"][0]]["inputs"]["file"], "continuation-tail-1.mp4")
+        self.assertEqual(g2[guide2["audio"][0]]["inputs"]["audio"], "continuation-tail-1.wav")
+        self.assertIn("audio_vae", guide2)
 
-        # Validation: previous_tail reserves 1 of the 3 video slots
+        # All 3 user video reference slots remain usable even with previous_tail enabled!
         vid2 = self.root / "v2.mp4"
         vid3 = self.root / "v3.mp4"
-        vid2.write_bytes(b"v2")
-        vid3.write_bytes(b"v3")
-        with self.assertRaisesRegex(ValueError, "accepts up to 2 video files"):
+        vid4 = self.root / "v4.mp4"
+        for p in (vid2, vid3, vid4):
+            p.write_bytes(b"vid")
+        three_vids = model_cards.make_plan(
+            self.root,
+            {
+                "card": "h3-r2v",
+                "gpus": ["A100"],
+                "takes": 1,
+                "continuation": "previous_tail",
+                "references": {
+                    "image_1": str(img),
+                    "video_1": str(vid),
+                    "video_2": str(vid2),
+                    "video_3": str(vid3),
+                },
+                "segments": [
+                    {"id": "s1", "prompt": "a", "seconds": 5},
+                    {"id": "s2", "prompt": "b", "seconds": 5},
+                ],
+            },
+            {},
+        )
+        self.assertEqual(three_vids["continuation"], "previous_tail")
+        self.assertEqual(three_vids["segments"][1]["overlap_frames"], 22)
+        with self.assertRaisesRegex(ValueError, "accepts up to 3 video files"):
             model_cards.make_plan(
                 self.root,
                 {
@@ -139,6 +168,7 @@ class V0194ColabFixesTests(unittest.TestCase):
                         "video_1": str(vid),
                         "video_2": str(vid2),
                         "video_3": str(vid3),
+                        "video_4": str(vid4),
                     },
                     "segments": [
                         {"id": "s1", "prompt": "a", "seconds": 5},
@@ -679,6 +709,89 @@ class V0194ColabFixesTests(unittest.TestCase):
         with patch.dict(sys.modules, {"colab_cli": fake_pkg, "colab_cli.update_check": fake_upd}):
             managed_cli._silence_colab_update_check()
             self.assertIsNone(fake_upd.check_for_updates())
+
+    # ------------------------------------------------------------------
+    # 10. Native AV Overlap: 4x15s auto-continuation, h3-i2v/t2v & MEDIA_PREP
+    # ------------------------------------------------------------------
+    def test_native_av_overlap_auto_60s_h3_i2v_and_media_prep_lossless_extraction(self):
+        img = self.root / "char.png"
+        img.write_bytes(b"img")
+
+        # 4x15s portrait 9:16 on h3-r2v auto-enables previous_tail with exact 1440 delivered frames (60.0s)
+        plan_60 = self._plan_via_controller(
+            card="h3-r2v",
+            gpus=["A100"],
+            takes=1,
+            resolution="768p",
+            aspect_ratio="9:16",
+            references={"image_1": str(img)},
+            segments=[{"id": f"s{i}", "prompt": "<Picture 1> scene. No dialogue.", "seconds": 15} for i in range(1, 5)],
+        )
+        self.assertEqual(plan_60["continuation"], "previous_tail")
+        self.assertEqual([s.get("overlap_frames", 0) for s in plan_60["segments"]], [0, 22, 22, 22])
+        self.assertEqual([s["edit_frames"] for s in plan_60["segments"]], [360, 382, 382, 382])
+        self.assertEqual(sum(s["edit_frames"] - s.get("overlap_frames", 0) for s in plan_60["segments"]), 1440)
+        frozen = controller.read_json(controller.directory(plan_60["job_id"]) / "plan.json")
+        tails = [seg.get("previous_tail") for seg in frozen["candidates"][0]["segments"]]
+        self.assertIsNone(tails[0])
+        self.assertEqual([t["end_frame"] for t in tails[1:]], [360, 382, 382])
+        self.assertTrue(all(t["frames"] == 22 and t["include_audio"] is True for t in tails[1:]))
+
+        # h3-i2v also supports explicit previous_tail, omitting first_frame on seg2 so AddGuide owns frame_idx=0
+        i2v_plan = model_cards.make_plan(
+            self.root,
+            {
+                "card": "h3-i2v",
+                "gpus": ["A100"],
+                "takes": 1,
+                "continuation": "previous_tail",
+                "references": {"first_frame": str(img)},
+                "segments": [
+                    {"id": "a", "prompt": "shot 1", "seconds": 5},
+                    {"id": "b", "prompt": "shot 2", "seconds": 5},
+                ],
+            },
+            {},
+        )
+        g1, g2 = [s["graph"] for s in i2v_plan["candidates"][0]["segments"]]
+        c1 = next(n["inputs"] for n in g1.values() if n["class_type"] == "MiniMaxH3ImageToVideo")
+        c2 = next(n["inputs"] for n in g2.values() if n["class_type"] == "MiniMaxH3ImageToVideo")
+        self.assertIn("first_frame", c1)
+        self.assertNotIn("first_frame", c2)
+        self.assertTrue(any(n["class_type"] == "MiniMaxH3AddGuide" for n in g2.values()))
+
+        # Exercise actual runtime_remote.MEDIA_PREP "tail" extraction (lossless crf=0 video + exact 22-frame WAV)
+        import subprocess
+        import wave
+        import av
+        src_mp4 = self.root / "seg1.mp4"
+        scripts_dir = str(PLUGIN_DIR / "skills" / "edit-from-source" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from fast_media import ffmpeg as ffmpeg_path
+        ff = ffmpeg_path()
+        subprocess.run([
+            ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=2",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", str(src_mp4),
+        ], check=True)
+        out_tail = self.root / "continuation-tail-1.mp4"
+        subprocess.run(
+            [sys.executable, "-c", runtime_remote.MEDIA_PREP, "tail", str(src_mp4), str(out_tail), "26", "48", "with_audio"],
+            check=True,
+        )
+        self.assertTrue(out_tail.is_file())
+        with av.open(str(out_tail)) as reader:
+            frames = list(reader.decode(video=0))
+        self.assertEqual(len(frames), 22)
+        out_wav = out_tail.with_suffix(".wav")
+        self.assertTrue(out_wav.is_file())
+        with wave.open(str(out_wav), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 48000)
+            self.assertEqual(wf.getnchannels(), 2)
+            self.assertEqual(wf.getnframes(), 44000)
+
 
 
 if __name__ == "__main__":
