@@ -5,7 +5,7 @@
     "native_h3": true,
     "limits": {
       "max_seconds": 15,
-      "max_pixels": 1044480
+      "max_pixels": 1081344
     },
     "variants": [
       {
@@ -16,7 +16,8 @@
         "min_ram_gib": 65,
         "gpus": [
           "H100",
-          "G4"
+          "G4",
+          "A100"
         ],
         "steps": 20,
         "assets": {
@@ -186,7 +187,7 @@
     "native_h3": true,
     "limits": {
       "max_seconds": 15,
-      "max_pixels": 1044480
+      "max_pixels": 1081344
     },
     "variants": [
       {
@@ -197,7 +198,8 @@
         "min_ram_gib": 65,
         "gpus": [
           "H100",
-          "G4"
+          "G4",
+          "A100"
         ],
         "steps": 20,
         "assets": {
@@ -367,7 +369,7 @@
     "native_h3": true,
     "limits": {
       "max_seconds": 15,
-      "max_pixels": 1044480
+      "max_pixels": 1081344
     },
     "variants": [
       {
@@ -378,7 +380,8 @@
         "min_ram_gib": 65,
         "gpus": [
           "H100",
-          "G4"
+          "G4",
+          "A100"
         ],
         "steps": 20,
         "assets": {

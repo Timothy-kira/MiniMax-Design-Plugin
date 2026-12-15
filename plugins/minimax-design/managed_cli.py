@@ -111,6 +111,24 @@ def install_exec_compat(timeout_seconds, *, poll_stage=None):
     return True
 
 
+def _silence_colab_update_check():
+    """Avoid redundant PyPI update checks on every disposable Colab CLI exec/poll invocation."""
+    try:
+        from colab_cli import config as cli_config
+        for attr in ("check_for_updates", "maybe_check_for_updates", "notify_update"):
+            if callable(getattr(cli_config, attr, None)):
+                setattr(cli_config, attr, lambda *a, **kw: None)
+    except Exception:
+        pass
+    try:
+        from colab_cli import update_check as cli_update
+        for attr in ("check_for_updates", "maybe_check_for_updates", "notify_update", "run_update_check"):
+            if callable(getattr(cli_update, attr, None)):
+                setattr(cli_update, attr, lambda *a, **kw: None)
+    except Exception:
+        pass
+
+
 def wsl_exec(timeout_seconds, executable, args):
     from importlib.metadata import distribution
 
@@ -128,6 +146,7 @@ def wsl_exec(timeout_seconds, executable, args):
             or not script or script.value != "colab_cli.cli:main"):
         raise ValueError("The WSL venv must contain the official Colab CLI entry point")
     install_exec_compat(timeout_seconds)
+    _silence_colab_update_check()
     sys.argv[:] = [executable, *args]
     try:
         return script.load()()
@@ -162,8 +181,8 @@ class WSLExecCLI:
         if not wsl_exec_supported(profile):
             return self.legacy.run_colab(account, argv, timeout_seconds=timeout_seconds,
                                          stdin=stdin, on_output=on_output)
-        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 43200:
-            raise ValueError("Colab CLI timeout must be an integer from 1 to 43200 seconds")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 86400:
+            raise ValueError("Colab CLI timeout must be an integer from 1 to 86400 seconds")
         if stdin is not None and (not isinstance(stdin, str) or len(stdin.encode()) > self.legacy.MAX_STDIN_BYTES):
             raise ValueError("Remote stdin must be text within the fixed 16 MiB bound")
         arguments = self.legacy._validate_argv(profile, argv, stdin)
@@ -247,6 +266,7 @@ def run_installed(version, args, poll_timeout=None, *, pinned=False):
         return subprocess.call(prefix(version, poll_timeout) + args,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     sys.argv[:] = ["colab", *args]
+    _silence_colab_update_check()
     if poll_timeout is not None and install_exec_compat(poll_timeout, poll_stage=stage):
         try:
             return entry()

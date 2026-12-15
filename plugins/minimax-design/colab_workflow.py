@@ -77,7 +77,8 @@ def colab_overview(limit=10):
         accounts = {"items": [], "status": "unavailable", "error_type": type(error).__name__}
     local = controller.settings()
     return {"dependency": dependency, "accounts": accounts, "cards": controller.list_cards(),
-            "loras": controller.list_loras(), "recent": design_bridge.list_handoffs(limit)["items"],
+            "loras": controller.list_loras(), "history": controller.colab_history_summary(limit=max(20, int(limit or 10))),
+            "recent": design_bridge.list_handoffs(limit)["items"],
             "settings": {key: local.get(key) for key in ("gpus", "cache_dir", "wheelhouse", "drive_cache_relative", "offline")},
             "provider_checked": False}
 

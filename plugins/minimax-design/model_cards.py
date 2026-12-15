@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -26,12 +27,69 @@ MEDIA_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm",
                ".mp3", ".wav", ".flac", ".m4a"}
 IMAGE_TYPES = {".png", ".jpeg", ".jpg", ".webp"}
 AUDIO_TYPES = {".mp3", ".wav", ".flac", ".m4a"}
+VIDEO_TYPES = {".mp4", ".mov", ".webm"}
 H3_REFERENCE_MODES = {"r2v-images", "r2v-1080"}
 H3_SAMPLERS = {"res_multistep", "euler", "euler_ancestral", "uni_pc"}
 H3_SCHEDULERS = {"simple", "beta", "normal", "sgm_uniform"}
 H3_REF_IMAGE_SIZES = {"match", "max"}
 H3_1080_OUTPUT = (1920, 1080)
 H3_1080_CANVAS = (1920, 1088)
+H3_1080_PORTRAIT_OUTPUT = (1080, 1920)
+H3_1080_PORTRAIT_CANVAS = (1088, 1920)
+H3_1080_CANVAS_MAP = {
+    H3_1080_OUTPUT: H3_1080_CANVAS,
+    H3_1080_PORTRAIT_OUTPUT: H3_1080_PORTRAIT_CANVAS,
+}
+H3_OFFICIAL_RESOLUTIONS = {
+    "480p": {
+        "16:9": (864, 480),
+        "9:16": (480, 864),
+        "1:1": (640, 640),
+        "4:3": (640, 480),
+        "3:4": (480, 640),
+        "21:9": (1024, 448),
+    },
+    "768p": {
+        "16:9": (1344, 768),
+        "9:16": (768, 1344),
+        "1:1": (1024, 1024),
+        "4:3": (1024, 768),
+        "3:4": (768, 1024),
+        "21:9": (1536, 672),
+    },
+    "1080p": {
+        "16:9": H3_1080_OUTPUT,
+        "9:16": H3_1080_PORTRAIT_OUTPUT,
+    },
+}
+
+
+def official_resolutions_for_card(card):
+    """Return the official MiniMax H3 resolution presets supported by a model card."""
+    if not card.get("native_h3"):
+        return None
+    if card.get("mode") == "r2v-1080":
+        return {"1080p": {ar: list(dim) for ar, dim in H3_OFFICIAL_RESOLUTIONS["1080p"].items()}}
+    return {
+        tier: {ar: list(dim) for ar, dim in ratios.items()}
+        for tier in ("480p", "768p")
+        for ratios in (H3_OFFICIAL_RESOLUTIONS[tier],)
+    }
+
+
+def _nearest_official_resolution(card, width, height):
+    presets = official_resolutions_for_card(card) or {}
+    target_ar = width / max(1, height)
+    target_px = width * height
+    best = None
+    for tier, ratios in presets.items():
+        for ar, (pw, ph) in ratios.items():
+            if (pw, ph) == (width, height):
+                return {"tier": tier, "aspect_ratio": ar, "width": pw, "height": ph, "exact": True}
+            score = abs(math.log(max(1e-6, (pw / ph) / target_ar))) * 3.0 + abs(math.log(max(1e-6, (pw * ph) / max(1, target_px))))
+            if best is None or score < best[0]:
+                best = (score, {"tier": tier, "aspect_ratio": ar, "width": pw, "height": ph, "exact": False})
+    return best[1] if best else None
 SEEDANCE_TAG_RE = re.compile(r"@(?:图片|图|视频|音频|image|video|audio)\s*\d+", re.IGNORECASE)
 AUDIO_DISCIPLINE_RE = re.compile(
     r"(?:no dialogue|no speech|silent|silence|mute|ambient|room tone|soundscape|dialogue|says|speaks|voice|whisper|laugh|"
@@ -227,12 +285,31 @@ def list_lora_registrations(root):
 
 def load_cards(root):
     cards = load_model_cards(root)
-    for item in list(lora_registry(root, cards)):
+    registrations = list(lora_registry(root, cards))
+    for item in registrations:
         if item["active_variants"]:
             selection = {"asset": item["asset"], "variants": item["active_variants"]}
             if item.get("steps") is not None:
                 selection["steps"] = item["steps"]
             cards[item["card_id"]].setdefault("loras", {})[item["lora_id"]] = selection
+    # h3-r2v-1080 uses the exact same ref2va UNet weights as h3-r2v; mirror compatible registered LoRAs.
+    r2v_1080 = cards.get("h3-r2v-1080")
+    if r2v_1080 and r2v_1080.get("native_h3"):
+        targets_1080 = {v["id"]: v["assets"]["unet"]["sha256"] for v in r2v_1080["variants"]}
+        for item in registrations:
+            if item.get("card_id") != "h3-r2v" or not item["active_variants"]:
+                continue
+            if item["lora_id"] in r2v_1080.get("loras", {}):
+                continue
+            shared_variants = [
+                vid for vid in item["active_variants"]
+                if targets_1080.get(vid) == (item.get("unet_sha256") or {}).get(vid)
+            ]
+            if shared_variants:
+                selection = {"asset": item["asset"], "variants": shared_variants}
+                if item.get("steps") is not None:
+                    selection["steps"] = item["steps"]
+                r2v_1080.setdefault("loras", {})[item["lora_id"]] = selection
     return cards
 
 
@@ -384,7 +461,8 @@ CONTINUATION_FRAMES = 56
 
 def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps, refs,
                  *, mute=False, tail_file=None, sampler="res_multistep", scheduler=None,
-                 ref_image_size="match", shift_video=None, shift_audio=None):
+                 ref_image_size="match", shift_video=None, shift_audio=None,
+                 output_size=None):
     graph = {}
 
     def add(node, **inputs):
@@ -413,16 +491,21 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
             inputs["last_frame"] = add("LoadImage", image=refs["last_frame"])
     if mode in H3_REFERENCE_MODES:
         image_refs = sorted(key for key in refs if key.startswith("image_"))
+        video_refs = sorted(key for key in refs if key.startswith("video_"))
         for index, key in enumerate(image_refs):
             inputs[f"ref_images.ref_image_{index}"] = add("LoadImage", image=refs[key])
+        for index, key in enumerate(video_refs):
+            loaded_video = add("LoadVideo", file=refs[key])
+            inputs[f"ref_videos.ref_video_{index}"] = add("GetVideoComponents", video=loaded_video)
         for index, key in enumerate(audio_refs):
             inputs[f"ref_audios.ref_audio_{index}"] = add("LoadAudio", audio=refs[key])
         if audio_refs:
             inputs["audio_vae"] = audio_vae
         if tail_file:
+            tail_index = len(video_refs)
             previous = add("LoadVideo", file=tail_file)
-            inputs["ref_videos.ref_video_0"] = add("GetVideoComponents", video=previous)
-            prompt = ("Continue directly after the final frame of <Video 1>. Preserve the final pose, screen positions, "
+            inputs[f"ref_videos.ref_video_{tail_index}"] = add("GetVideoComponents", video=previous)
+            prompt = (f"Continue directly after the final frame of <Video {tail_index + 1}>. Preserve the final pose, screen positions, "
                       "wardrobe state, props, camera direction and lighting. Continue the action already in progress.\n"
                       + prompt)
         condition = add("MiniMaxH3ReferenceToVideo", clip=clip, vae=video_vae,
@@ -445,9 +528,9 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
                  noise=noise, latent_image=[condition[0], 1])
     images = add("VAEDecode", samples=latent, vae=video_vae)
     if mode == "r2v-1080":
-        output_width, output_height = H3_1080_OUTPUT
+        output_width, output_height = output_size or H3_1080_OUTPUT
         images = add("ImageCrop", image=images, width=output_width, height=output_height,
-                     x=0, y=(height - output_height) // 2)
+                     x=(width - output_width) // 2, y=(height - output_height) // 2)
     video_inputs = {"images": images, "fps": 24}
     if not mute:
         video_inputs["audio"] = add("VAEDecodeAudio", samples=latent, vae=audio_vae)
@@ -478,14 +561,35 @@ def bind(value, values):
 
 def make_plan(root, args, settings):
     card = load_cards(root)[args.get("card", "h3-t2v")]
-    ranges = card.get("limits", {"max_seconds": 15, "max_pixels": 768 * 1360})
+    ranges = card.get("limits", {"max_seconds": 15, "max_pixels": 1081344})
     is_h3_1080 = card.get("native_h3") and card["mode"] == "r2v-1080"
-    default_width, default_height = H3_1080_OUTPUT if is_h3_1080 else (480, 864)
-    width, height = args.get("width", default_width), args.get("height", default_height)
+    res_tier = args.get("resolution")
+    aspect_ratio = args.get("aspect_ratio")
+    if res_tier is not None or aspect_ratio is not None:
+        if not card.get("native_h3"):
+            raise ValueError("Official resolution and aspect_ratio presets apply only to native H3 cards")
+        tier = str(res_tier or ("1080p" if is_h3_1080 else "768p")).lower()
+        if tier not in H3_OFFICIAL_RESOLUTIONS:
+            raise ValueError("resolution must be one of: 480p, 768p, 1080p")
+        if tier == "1080p" and not is_h3_1080:
+            raise ValueError("Use card='h3-r2v-1080' for official 1080p direct generation (1920x1080 or 1080x1920)")
+        if is_h3_1080 and tier != "1080p":
+            raise ValueError("h3-r2v-1080 delivers 1080p; use card='h3-r2v' for 480p or 768p")
+        ar = str(aspect_ratio or "16:9")
+        tier_map = H3_OFFICIAL_RESOLUTIONS[tier]
+        if ar not in tier_map:
+            raise ValueError(f"Unsupported aspect_ratio '{ar}' for {tier}; choose one of: {', '.join(tier_map)}")
+        preset_w, preset_h = tier_map[ar]
+        if ("width" in args and args["width"] != preset_w) or ("height" in args and args["height"] != preset_h):
+            raise ValueError(f"Explicit width/height conflicts with official preset {tier} {ar} ({preset_w}x{preset_h})")
+        width, height = preset_w, preset_h
+    else:
+        default_width, default_height = H3_1080_OUTPUT if is_h3_1080 else (480, 864)
+        width, height = args.get("width", default_width), args.get("height", default_height)
     if is_h3_1080:
-        if any(type(x) is not int for x in (width, height)) or (width, height) != H3_1080_OUTPUT:
-            raise ValueError("The native 1080p card delivers fixed 1920x1080 landscape video")
-        canvas_width, canvas_height = H3_1080_CANVAS
+        if any(type(x) is not int for x in (width, height)) or (width, height) not in H3_1080_CANVAS_MAP:
+            raise ValueError("The native 1080p card delivers official 1920x1080 landscape or 1080x1920 portrait video")
+        canvas_width, canvas_height = H3_1080_CANVAS_MAP[(width, height)]
     else:
         if any(type(x) is not int or x < 32 or x % 32 for x in (width, height)):
             raise ValueError("Width and height must be positive multiples of 32")
@@ -573,19 +677,29 @@ def make_plan(root, args, settings):
         if card["mode"] == "i2v" and ("first_frame" not in refs or set(refs) - {"first_frame", "last_frame"}
                 or any(PurePosixPath(name).suffix not in IMAGE_TYPES for name in refs.values())):
             raise ValueError("I2V needs first_frame and accepts an optional last_frame image")
-        if card["mode"] == "r2v-images" and (not 1 <= len(refs) <= 9
-                or set(refs) != {f"image_{i+1}" for i in range(len(refs))}
-                or any(PurePosixPath(name).suffix not in IMAGE_TYPES for name in refs.values())):
-            raise ValueError("Reference video requires one to nine images numbered image_1, image_2, …")
-        if is_h3_1080:
+        if native_reference:
             images = {key for key in refs if key.startswith("image_")}
-            audio = refs.keys() - images
-            if (not 1 <= len(images) <= 9 or images != {f"image_{i+1}" for i in range(len(images))}
+            videos = {key for key in refs if key.startswith("video_")}
+            audios = {key for key in refs if key.startswith("audio_")}
+            unknown = refs.keys() - images - videos - audios
+            if unknown:
+                raise ValueError(
+                    "Reference video accepts image_1..image_9, video_1..video_3 and audio_1..audio_3; "
+                    f"unexpected slot(s): {', '.join(sorted(unknown))}"
+                )
+            max_videos = 2 if continuation == "previous_tail" else 3
+            if (len(images) + len(videos) < 1 or len(images) > 9
+                    or images != {f"image_{i+1}" for i in range(len(images))}
                     or any(PurePosixPath(refs[key]).suffix not in IMAGE_TYPES for key in images)):
-                raise ValueError("Native 1080p needs one to nine images numbered image_1, image_2, …")
-            if (len(audio) > 3 or audio != {f"audio_{i+1}" for i in range(len(audio))}
-                    or any(PurePosixPath(refs[key]).suffix not in AUDIO_TYPES for key in audio)):
-                raise ValueError("Native 1080p accepts up to three audio files numbered audio_1, audio_2, …")
+                raise ValueError("Reference video requires one to nine images numbered image_1, image_2, … (or a video reference)")
+            if (len(videos) > max_videos or videos != {f"video_{i+1}" for i in range(len(videos))}
+                    or any(PurePosixPath(refs[key]).suffix not in VIDEO_TYPES for key in videos)):
+                raise ValueError(f"Reference video accepts up to {max_videos} video files numbered video_1, video_2, …")
+            if (len(audios) > 3 or audios != {f"audio_{i+1}" for i in range(len(audios))}
+                    or any(PurePosixPath(refs[key]).suffix not in AUDIO_TYPES for key in audios)):
+                raise ValueError("Reference video accepts up to three audio files numbered audio_1, audio_2, …")
+            if len(refs) > 12:
+                raise ValueError("MiniMax H3 Ref2VA accepts at most 12 reference files in total")
     gpus = args.get("gpus", settings.get("gpus", ["H100", "G4", "A100", "L4"]))
     if not gpus or len(gpus) != len(set(gpus)) or any(g not in GPU_MEMORY for g in gpus):
         raise ValueError("Provide ordered, unique supported Colab GPU names")
@@ -622,9 +736,10 @@ def make_plan(root, args, settings):
     resolved_scheduler = scheduler or ("beta" if native_reference else "simple")
 
     candidates = []
-    # Colab can allocate an 80 GiB A100 under the same name as the 40 GiB model.
-    # Only this experimental card plans for that upper bound; the worker checks free VRAM.
-    planning_vram = {**GPU_MEMORY, "A100": 80} if is_h3_1080 else GPU_MEMORY
+    # Colab allocates both 80 GiB and 40 GiB A100 GPUs under the same "A100" name.
+    # Plan native H3 against the 80 GiB upper bound; the worker checks actual free VRAM on the allocated
+    # VM and automatically adapts in-place to the highest-ranked compatible variant if a 40 GiB A100 arrives.
+    planning_vram = {**GPU_MEMORY, "A100": 80} if card.get("native_h3") else GPU_MEMORY
     variants = sorted(card["variants"], key=lambda v: (PRECISION[v["precision"]], v.get("quality_rank", 0)), reverse=True)
     for variant in variants:
         if chosen and chosen != variant["id"]:
@@ -635,6 +750,8 @@ def make_plan(root, args, settings):
                     and gpu in variant.get("gpus", gpus)]
         if not eligible:
             continue
+        # Prefer GPUs whose guaranteed VRAM fits the variant before optimistic high-VRAM SKUs (e.g. A100 80G vs 40G).
+        eligible.sort(key=lambda gpu: 0 if GPU_MEMORY[gpu] >= variant["min_vram_gib"] else 1)
         assets = copy.deepcopy(variant["assets"])
         for name in requested_loras:
             assets[f"lora.{name}"] = copy.deepcopy(card["loras"][name]["asset"])
@@ -668,7 +785,8 @@ def make_plan(root, args, settings):
                     [(names[f"lora.{k}"], s) for k, s in requested_loras.items()], steps, refs,
                     mute=audio_mode == "mute", tail_file=tail_file,
                     sampler=sampler, scheduler=resolved_scheduler, ref_image_size=ref_image_size,
-                    shift_video=shift_video, shift_audio=shift_audio)
+                    shift_video=shift_video, shift_audio=shift_audio,
+                    output_size=(width, height) if is_h3_1080 else None)
             else:
                 template = card["graph"]
                 declared = bindings_used(template)
@@ -710,6 +828,9 @@ def make_plan(root, args, settings):
             "width": width, "height": height, "candidates": candidates,
             "audio_mode": audio_mode, "continuation": continuation, "takes": takes}
     if card.get("native_h3"):
+        nearest_res = _nearest_official_resolution(card, width, height)
+        if nearest_res and nearest_res["exact"]:
+            plan["official_resolution"] = {"tier": nearest_res["tier"], "aspect_ratio": nearest_res["aspect_ratio"]}
         plan["sampling"] = {
             "sampler": sampler,
             "scheduler": resolved_scheduler,
@@ -718,6 +839,12 @@ def make_plan(root, args, settings):
             **({"shift_audio": float(shift_audio)} if shift_audio is not None else {}),
         }
         warnings = []
+        if nearest_res and not nearest_res["exact"]:
+            warnings.append(
+                f"Resolution {width}x{height} is non-standard for MiniMax H3; nearest official preset is "
+                f"{nearest_res['tier']} {nearest_res['aspect_ratio']} ({nearest_res['width']}x{nearest_res['height']}). "
+                "Prefer passing resolution='480p'|'768p'|'1080p' and aspect_ratio='16:9'|'9:16'|'1:1'|'4:3'|'3:4'|'21:9'."
+            )
         if native_reference and any(
             SEEDANCE_TAG_RE.search(shot["prompt"]) and not re.search(r"<(?:Picture|Video|Audio)\s+\d+>", shot["prompt"])
             for shot in shots

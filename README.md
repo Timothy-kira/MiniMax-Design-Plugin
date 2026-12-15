@@ -5,15 +5,14 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 智能按需唤醒/释放、BGM 响度自动对齐、防膨胀转码与异构智能拼接、Colab H3/LoRA 诊断与无头 macOS 零依赖安装（0.1.93）
+## H3 模型卡多模态参考与官方清晰度预设、A100 显存自动适配、历史决策、僵尸占位自愈与动态超时控制（0.1.94）
 
-- **运行时智能按需唤醒与空闲自动释放（零常驻占用）**：新增 `runtime_lifecycle.py`，MCP 启动与 `tools/list` 保持全工具立即可见但延迟导入全部 19 个功能模块（启动零多余模块导入、零常驻线程池）；空闲超时后自动回收并发池、关闭空闲 Design HTTP/Doubao 连接（不关闭 `MiniMax Design.exe`）、限量裁剪 `source-cache` 并触发跨平台物理内存回收；UVR 音频模型、Whisper 对白识别模型与白模 OpenGL GPU 渲染上下文均在用完后于 `finally` 即时销毁释放。
-- **BGM 默认响度绝不盖过人声 & 跨段自动对齐**：`process_audio_bgm`（`replace_bgm` / `mix_bgm`）未显式传 `bgm_gain_db` 时默认启用 `auto_align_bgm=true`，流式测量有效人声响度并强制 BGM 低于人声至少 `bgm_headroom_db`（默认 `10 dB`），同时自动记忆并跨段对齐同组/同目录后续片段的 BGM 响度基线（亦支持 `reference_bgm_path` / `reference_bgm_db` 或显式 `bgm_gain_db` 覆盖）。
-- **防视频体积膨胀（3 MB → 12 MB）、修复 `color=0` 崩溃与异构 SPS/PPS 智能最小重编码拼接**：全平台编码路线（`libx264` / `h264_amf` / `h264_nvenc` / `h264_qsv` / `h264_videotoolbox` / `h264_vaapi`）新增源码率感知高质量 VBV 限幅，保持高画质同时杜绝已压缩素材重编码 4 倍暴涨；统一清洗非法 `color=0`/`2`/`3` 色彩标记避免 `x264` 报错；新增 `concat_edit_videos`（CLI：`fast_media.py concat`），参数一致走零重编码流复制，异构规格（如 `Main@4.2 color=0` + `High@4.0 bt709`）仅按锚点规格单次重编码不匹配片段、匹配片段零重编码并逐帧验证接缝。
-- **真实帧率与 59 fps / VFR 录屏精确抽帧**：`probe_edit_media` / `fast_media.py metadata` 与 `overview` 直接返回实测 `fps`、`nb_frames`、`is_vfr`、`profile`、`level` 与 `bit_rate`；`fast_media.py frames` 新增 `--time` 与 `--window START END [--step]` 基于真实 PTS 索引取帧，彻底杜绝把 59 fps 录屏误按 25 fps 算错帧号。
-- **Design 闭项 `PROJECT_NOT_OPEN` 自动恢复与本地素材一键入画布**：`design_bridge.py` 与 `doubao_design_server.py` 遇到 `PROJECT_NOT_OPEN` 自动重拉项目并重新打开目标项目重试；`ensure_design` 支持按 `project_id`/`project_name` 直接打开目标项目；新增 `deliver_asset_to_design` 支持自动打开未开项目、按文件魔数修正误命名图片后缀（如 JPEG 存为 `.png`）并直接导入指定画布。
-- **Colab H3 采样/参考图控制与 LoRA 诊断**：`plan_video` 新增 `sampler`、`scheduler`（参考生视频默认 `beta`）、`ref_image_size`（支持 `max` 保留高分辨率参考细节）及 `shift_video`/`shift_audio`（注入 `MiniMaxH3SigmaShift`）；自动拦截并提示 `@图片N` 误写、无对白声场缺失导致的乱说话风险及 Markdown 表头噪声；`register_lora` 检查本地 `.safetensors` 是否补丁 `audio_patch_proj`/`audio_out` 音频头及 `adaln` 层；远端 `runtime_remote.py` 在渲染后自动扫描 `comfy.log` 报告未加载的 LoRA 权重键。
-- **无头 macOS 零 Xcode Command Line Tools 一键安装**：移除 `.mcp.json` / `mcp_config.json` 中的 `--no-python-downloads`，新增跨平台 `install.sh`（自动安装静态 `uv` 并通过 `uv run --no-project --python 3.12` 自动拉取独立 Python，彻底绕开无 GUI 环境下 Apple `/usr/bin/python3` 占位存根与 Xcode CLT 弹窗限制）；同时修复 Windows WMI 后台守护进程继承当前环境变量的问题。
+- **H3 官方清晰度档位预设（不再手填非标准像素）**：`list_cards` 与 `plan_video` 完整内置 MiniMax H3 官方 32px 对齐清晰度表，支持直接传 `resolution`（`480p` / `768p` / `1080p`）与 `aspect_ratio`（`16:9` / `9:16` / `1:1` / `4:3` / `3:4` / `21:9`）：`768p` 原生锚点（`1344×768`、`768×1344`、`1024×1024`、`1024×768`、`768×1024`、`1536×672`）、`480p` 试拍档（`864×480`、`480×864` 等）及 `h3-r2v-1080` 横/竖屏直出（`1920×1080` / `1080×1920`，32px 画布采样后无损裁 4px）；手填非标准像素（如 `1280×736`）时自动提示最接近的官方档位，且将 `h3-t2v`/`h3-i2v`/`h3-r2v` 的 `max_pixels` 提升至 `1081344` 以完整容纳 768p `1:1`（`1024×1024`）与 `21:9`（`1536×672`）。
+- **统一 `h3-r2v` 与 `h3-r2v-1080` 多模态参考及 LoRA 共享**：修复 `h3-r2v` 拒绝 `audio_1..3` 音频参考的限制，两张参考生视频卡统一支持官方 Ref2VA 多模态输入（`image_1..9` + `video_1..3` + `audio_1..3`，总数 ≤ 12，接续模式自动保留尾帧视频槽位并将尾帧顺延至 `<Video N+1>`）；同时登记在 `h3-r2v` 且匹配相同底模 `unet_sha256` 的 LoRA 自动共享至 `h3-r2v-1080`。
+- **A100-80G 规划 + A100-40G 原地自动降级适配与历史运行辅助决策**：所有原生 H3 卡将 `A100` 纳入 `full-bf16` 规划（默认仍优先保证 80 GiB 的 `H100`/`G4`）；若 Colab 实际分到 `A100-40GB`，预检识别真实可用显存后在**同一台已分配 VM 上原地切换**到最高兼容变体（如 `pruned-bf16` / `full-int8`）并记录 `variant_adapted_to_hardware` 事件，不再报错或浪费重排。`colab_overview` 新增 `history` 汇总、`plan_video` 返回 `history_hints`（含各卡型成功率、A100 40G/80G 分布、历史步速及每段耗时估算），估算超过 `timeout_seconds` 时提前预警。
+- **解除 3 小时本地超时硬上限 & 运行中随时动态调超时**：`plan_video` 与远端 runner 超时上限统一提升至 **86400 秒（24 小时）**，默认按清晰度与段数自动估算（768p/1080p `1800 + 3600×段数`，480p `1800 + 1800×段数`）；新增 MCP 工具 **`update_video_timeout`**，可在作业运行期间随时通过 `extend_seconds` 或 `timeout_seconds` 动态延长/调整时限，不破坏冻结的 `plan_sha256`，并通过轮询实时写入远端 `deadline-override.json` 同步刷新 `LiveDeadline` 与 `COMFY_GUARD`。
+- **本地僵尸占位自动审计与满额自愈**：修复长期滞留的 `review_pending`/`cleanup_pending`/孤儿任务死占本地算力槽位的缺陷；`audit_video_claims` 显式标出 `stale_claim` 与 `reconcilable`，`reconcile_video_claim` 支持校平此类任务，`start_video` 本地满额时先向原账号实时查证云端实例确实不存在后自动释放过期僵尸占位（绝不触碰活跃会话）。
+- **冷启动下载、环境安装与长轮询全面提速加固**：大模型权重（≥ 512 MiB）冷启动自动启用 4 路并发 HTTP Range 下载（完整 SHA-256 校验，不支持 Range 时自动回退单流断点续传）；Colab 环境安装优先尝试 `uv pip install`（失败回退 `pip`）；静默一次性 CLI 调用的冗余 PyPI 更新检查；后台日志轮询连续失败容忍由 8 次提升至 **16 次**并采用可取消的指数退避（5→10→20→30 秒）与 18 秒空读节奏，显著降低长渲染期间因 Colab 隧道抖动引发的误中断。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 

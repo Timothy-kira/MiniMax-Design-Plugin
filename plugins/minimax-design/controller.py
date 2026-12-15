@@ -24,8 +24,8 @@ import managed_cli
 import relax_dependency
 from job_log import RunLog, LogCursor
 from model_cards import (
-    GPU_MEMORY, HERE, SHA256, build_lora, list_lora_registrations, load_cards, make_plan, read_json, sha256,
-    validate_card,
+    GPU_MEMORY, HERE, SHA256, build_lora, list_lora_registrations, load_cards, make_plan,
+    official_resolutions_for_card, read_json, sha256, validate_card,
 )
 
 LEGACY_ROOT = Path.home() / ".h3-colab"
@@ -50,6 +50,8 @@ COLAB_BACKEND_RETRY_BACKOFF_MAX = 30
 COLAB_THROTTLE_BACKOFF = 60
 COLAB_SETUP_RESERVE = 900
 COLAB_RENDER_RESERVE_PER_SECOND = 72
+MAX_TIMEOUT_SECONDS = 86400
+POLL_MAX_CONSECUTIVE_FAILURES = 16
 GENERATION_PRELUDE_BACKOFF = (5, 15, 30, 60, 120)
 CLI_TRANSPORTS = ("auto", "native", "configured")
 RUNTIME_SHAPES = ("auto", "standard", "high_mem")
@@ -264,12 +266,222 @@ def snapshot_profile(profile):
 
 
 def list_cards():
-    return [{"id": card["id"], "mode": card.get("mode", "custom"), "native_h3": bool(card.get("native_h3")),
-             "variants": [{"id": v["id"], "precision": v["precision"], "min_vram_gib": v["min_vram_gib"],
-                           "min_ram_gib": v["min_ram_gib"],
-                           "components": {key: asset["path"] for key, asset in v["assets"].items()}}
-                          for v in card["variants"]],
-             "loras": list(card.get("loras", {}))} for card in load_cards(ROOT).values()]
+    items = []
+    for card in load_cards(ROOT).values():
+        entry = {
+            "id": card["id"],
+            "mode": card.get("mode", "custom"),
+            "native_h3": bool(card.get("native_h3")),
+            "limits": card.get("limits"),
+            "variants": [{"id": v["id"], "precision": v["precision"], "min_vram_gib": v["min_vram_gib"],
+                          "min_ram_gib": v["min_ram_gib"], "gpus": list(v.get("gpus", [])),
+                          "components": {key: asset["path"] for key, asset in v["assets"].items()}}
+                         for v in card["variants"]],
+            "loras": list(card.get("loras", {})),
+        }
+        official = official_resolutions_for_card(card)
+        if official is not None:
+            entry["official_resolutions"] = official
+        items.append(entry)
+    return items
+
+
+def _median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return round(ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0, 2)
+
+
+def colab_history_summary(limit=30):
+    """Aggregate recent local Colab job performance, GPU availability and A100 VRAM observations without network I/O."""
+    jobs_root = ROOT / "jobs"
+    if not jobs_root.is_dir():
+        return {"scanned_jobs": 0, "gpu_stats": {}, "profiles": [], "recent_runs": []}
+    candidates = []
+    try:
+        for entry in os.scandir(jobs_root):
+            if entry.is_dir() and JOB_ID.fullmatch(entry.name):
+                try:
+                    candidates.append((entry.stat().st_mtime, Path(entry.path)))
+                except OSError:
+                    continue
+    except OSError:
+        return {"scanned_jobs": 0, "gpu_stats": {}, "profiles": [], "recent_runs": []}
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    gpu_stats = {}
+    profiles = {}
+    recent_runs = []
+    scanned = 0
+    for _, job_dir in candidates[:max(1, min(int(limit), 80))]:
+        status_path = job_dir / "status.json"
+        plan_path = job_dir / "plan.json"
+        if not status_path.is_file() or not plan_path.is_file():
+            continue
+        try:
+            st = read_json(status_path)
+            pl = read_json(plan_path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(st, dict) or not isinstance(pl, dict):
+            continue
+        scanned += 1
+        phase = st.get("phase", "")
+        card_id = pl.get("card", "")
+        width, height = pl.get("width"), pl.get("height")
+        res_key = f"{width}x{height}" if width and height else ""
+        gpu = st.get("gpu")
+        variant = st.get("variant")
+        segs = len(pl.get("segments") or []) or 1
+        if len(recent_runs) < 10:
+            recent_runs.append({
+                "job_id": job_dir.name,
+                "card": card_id,
+                "resolution": res_key,
+                "gpu": gpu,
+                "variant": variant,
+                "phase": phase,
+                "segments": segs,
+                "timeout_seconds": pl.get("timeout_seconds"),
+                "updated_at": st.get("updated_at"),
+                **({"error": str(st["error"])[:140]} if st.get("error") else {}),
+            })
+        if gpu:
+            g = gpu_stats.setdefault(gpu, {
+                "completed": 0, "failed": 0, "cancelled": 0,
+                "accelerator_rejected": 0, "backend_503_events": 0, "observed_vram_gib": {},
+            })
+            if phase == "completed":
+                g["completed"] += 1
+            elif phase == "cancelled":
+                g["cancelled"] += 1
+            elif phase in {"failed", "review_pending", "cleanup_pending"}:
+                g["failed"] += 1
+        alloc_sec = setup_sec = seg_sec = step_sec = None
+        events_path = job_dir / "events.jsonl"
+        if events_path.is_file():
+            try:
+                alloc_start = alloc_end = env_start = assets_end = None
+                for raw in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw.strip():
+                        continue
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    ename = ev.get("event")
+                    at = ev.get("at")
+                    if ename == "queue_hook" and ev.get("phase") == "allocating" and alloc_start is None and at:
+                        alloc_start = at
+                    elif ename == "queue_hook" and ev.get("phase") == "allocated" and at:
+                        alloc_end = at
+                    elif ename == "environment_setup_started" and env_start is None and at:
+                        env_start = at
+                    elif ename == "assets_ready" and at:
+                        assets_end = at
+                    elif ename == "gpu_verified" and gpu:
+                        vram = ev.get("vram_gib")
+                        if isinstance(vram, (int, float)) and vram > 0:
+                            bucket = f"{int(round(vram))}GB"
+                            gpu_stats[gpu]["observed_vram_gib"][bucket] = gpu_stats[gpu]["observed_vram_gib"].get(bucket, 0) + 1
+                    elif ename == "gpu_unavailable" and ev.get("gpu"):
+                        gg = gpu_stats.setdefault(ev["gpu"], {
+                            "completed": 0, "failed": 0, "cancelled": 0,
+                            "accelerator_rejected": 0, "backend_503_events": 0, "observed_vram_gib": {},
+                        })
+                        if ev.get("kind") == "accelerator_rejected":
+                            gg["accelerator_rejected"] += 1
+                    elif ename == "allocation_failed" and ev.get("http_status") == 503 and gpu:
+                        gpu_stats[gpu]["backend_503_events"] += 1
+                if alloc_start and alloc_end and alloc_end >= alloc_start:
+                    alloc_sec = alloc_end - alloc_start
+                if env_start and assets_end and assets_end >= env_start:
+                    setup_sec = assets_end - env_start
+            except OSError:
+                pass
+        # Extract real step speed & per-segment render duration from run.log sampling heartbeats (fast tail scan).
+        log_path = job_dir / "run.log"
+        if log_path.is_file() and phase in {"completed", "cancelled", "failed"}:
+            try:
+                size = log_path.stat().st_size
+                with log_path.open("rb") as fh:
+                    if size > 262144:
+                        fh.seek(size - 262144)
+                    tail_txt = fh.read().decode("utf-8", errors="replace")
+                step_first = {}
+                max_steps_seen = None
+                for line in tail_txt.splitlines():
+                    idx = line.find(MARK)
+                    if idx < 0:
+                        continue
+                    try:
+                        m = json.loads(line[idx + len(MARK):])
+                    except ValueError:
+                        continue
+                    if m.get("phase") == "sampling_heartbeat" and isinstance(m.get("step"), int) and isinstance(m.get("elapsed_seconds"), (int, float)):
+                        step_first.setdefault((m.get("segment_id"), m["step"]), float(m["elapsed_seconds"]))
+                        if isinstance(m.get("max_steps"), int):
+                            max_steps_seen = m["max_steps"]
+                # Compute linear step delta across steps >= 1 within each segment.
+                by_seg = {}
+                for (sid, step_num), elapsed in step_first.items():
+                    if step_num >= 1:
+                        by_seg.setdefault(sid, []).append((step_num, elapsed))
+                deltas = []
+                for points in by_seg.values():
+                    points.sort()
+                    if len(points) >= 2 and points[-1][0] > points[0][0]:
+                        deltas.append((points[-1][1] - points[0][1]) / (points[-1][0] - points[0][0]))
+                if deltas:
+                    step_sec = _median(deltas)
+                    if max_steps_seen:
+                        seg_sec = round(step_sec * max_steps_seen + 240.0, 1)
+            except OSError:
+                pass
+        if card_id and gpu and variant and res_key:
+            pkey = (card_id, gpu, variant, res_key)
+            prof = profiles.setdefault(pkey, {
+                "card": card_id, "gpu": gpu, "variant": variant, "resolution": res_key,
+                "completed": 0, "failed": 0, "alloc_secs": [], "setup_secs": [],
+                "step_secs": [], "seg_secs": [], "last_run_at": 0,
+            })
+            if phase == "completed":
+                prof["completed"] += 1
+            elif phase in {"failed", "review_pending", "cleanup_pending"}:
+                prof["failed"] += 1
+            if alloc_sec is not None:
+                prof["alloc_secs"].append(alloc_sec)
+            if setup_sec is not None:
+                prof["setup_secs"].append(setup_sec)
+            if step_sec is not None:
+                prof["step_secs"].append(step_sec)
+            if seg_sec is not None:
+                prof["seg_secs"].append(seg_sec)
+            prof["last_run_at"] = max(prof["last_run_at"], float(st.get("updated_at") or 0))
+
+    summarized_profiles = []
+    for prof in sorted(profiles.values(), key=lambda p: p["last_run_at"], reverse=True)[:12]:
+        med_seg = _median(prof["seg_secs"])
+        summarized_profiles.append({
+            "card": prof["card"],
+            "gpu": prof["gpu"],
+            "variant": prof["variant"],
+            "resolution": prof["resolution"],
+            "completed": prof["completed"],
+            "failed": prof["failed"],
+            "median_alloc_seconds": _median(prof["alloc_secs"]),
+            "median_setup_seconds": _median(prof["setup_secs"]),
+            "median_seconds_per_step": _median(prof["step_secs"]),
+            "estimated_minutes_per_segment": round(med_seg / 60.0, 1) if med_seg else None,
+            "last_run_at": prof["last_run_at"],
+        })
+    return {
+        "scanned_jobs": scanned,
+        "gpu_stats": gpu_stats,
+        "profiles": summarized_profiles,
+        "recent_runs": recent_runs,
+    }
 
 
 def register_card(path, replace=False):
@@ -557,12 +769,14 @@ def plan_video(**arguments):
     if cli_transport == "native" and profile.get("network_route_spec"):
         raise ValueError("Native Colab CLI cannot use this profile's explicitly configured network route")
     segment_count = len(plan.get("segments", ())) or 1
+    pixels = int(plan["width"]) * int(plan["height"])
+    per_segment_default = 3600 if pixels >= 900_000 else 1800
     default_timeout = (COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
-                       if preflight_only else min(10800, 1200 + 1500 * segment_count))
+                       if preflight_only else min(43200, 1800 + per_segment_default * segment_count))
     timeout = arguments.get("timeout_seconds", default_timeout)
-    setup = arguments.get("setup_timeout_seconds", min(timeout, 1200) if type(timeout) is int else 1200)
-    if type(timeout) is not int or type(setup) is not int or not 60 <= setup <= timeout <= 10800:
-        raise ValueError("Expected 60 ≤ setup_timeout_seconds ≤ timeout_seconds ≤ 10800")
+    setup = arguments.get("setup_timeout_seconds", min(timeout, 1800) if type(timeout) is int else 1800)
+    if type(timeout) is not int or type(setup) is not int or not 60 <= setup <= timeout <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"Expected 60 ≤ setup_timeout_seconds ≤ timeout_seconds ≤ {MAX_TIMEOUT_SECONDS}")
     runtime_options = {k: config[k] for k in ("cache_dir", "offline", "wheelhouse", "asset_workers") if k in config}
     plan["drive_cache_relative"] = config.get("drive_cache_relative", "")
     for key in ("cache_dir", "wheelhouse"):
@@ -585,6 +799,26 @@ def plan_video(**arguments):
                                 "runtime_shape": runtime_shape, "hold_for_generation": hold_for_generation,
                                 "audio_mode": plan["audio_mode"], "continuation": plan["continuation"],
                                 "takes": plan["takes"], **batch})
+    history_hints = None
+    if not preflight_only:
+        hist = colab_history_summary(limit=25)
+        res_key = f"{plan['width']}x{plan['height']}"
+        cand_gpus = {c["gpu"] for c in plan["candidates"]}
+        matching = [p for p in hist["profiles"] if p["card"] == plan["card"] and p["resolution"] == res_key and p["gpu"] in cand_gpus]
+        relevant_gpus = {g: hist["gpu_stats"][g] for g in sorted(cand_gpus) if g in hist["gpu_stats"]}
+        if matching or relevant_gpus:
+            history_hints = {"gpu_stats": relevant_gpus, "matching_profiles": matching[:4]}
+            timed = [p["estimated_minutes_per_segment"] for p in matching if p.get("estimated_minutes_per_segment")]
+            if timed:
+                est_total_s = int(max(timed) * 60 * segment_count + 900)
+                history_hints["estimated_total_seconds"] = est_total_s
+                if est_total_s > timeout:
+                    plan.setdefault("warnings", []).append(
+                        f"Based on local history ({max(timed):.1f} min/segment × {segment_count} segments + setup), "
+                        f"estimated runtime (~{est_total_s}s) exceeds timeout_seconds ({timeout}s). "
+                        "Consider raising timeout_seconds (up to 86400s) or splitting segments; you can also call "
+                        "update_video_timeout while running."
+                    )
     return {k: plan[k] for k in ("job_id", "card", "loras", "width", "height", "seconds", "account",
                                  "timeout_seconds", "setup_timeout_seconds", "preflight_only", "cli_transport",
                                  "runtime_shape", "hold_for_generation", "queue_hook", "audio_mode", "continuation",
@@ -598,7 +832,9 @@ def plan_video(**arguments):
         "setup_mode": "drive_cache" if plan["drive_cache_relative"] else "offline_cache" if runtime_options.get("offline") else
                       "persistent_cache" if runtime_options.get("cache_dir") else "cold_boot",
         "charged": False, **batch,
+        **({"official_resolution": plan["official_resolution"]} if "official_resolution" in plan else {}),
         **({"sampling": plan["sampling"]} if "sampling" in plan else {}),
+        **({"history_hints": history_hints} if history_hints else {}),
         **({"warnings": plan["warnings"]} if plan.get("warnings") else {})}
 
 
@@ -690,11 +926,76 @@ def capacity_message(capacity):
             f"active claims at check: {holders or 'none'}. No allocation request was submitted by this attempt.")
 
 
+def _timeout_override_path(job):
+    return job / "timeout-override.json"
+
+
+def _effective_deadline(job, base_deadline):
+    """Read live dynamic timeout extension/override if present without mutating frozen plan.json."""
+    path = _timeout_override_path(job)
+    if path.is_file():
+        try:
+            data = read_json(path)
+            raw = data.get("deadline_epoch") if isinstance(data, dict) else None
+            if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+                return float(raw)
+        except (OSError, ValueError):
+            pass
+    return float(base_deadline)
+
+
+def update_video_timeout(job_id, *, timeout_seconds=None, extend_seconds=None, reason=""):
+    """Dynamically adjust or extend a live Colab job's timeout without altering its frozen plan_sha256."""
+    if (timeout_seconds is None) == (extend_seconds is None):
+        raise ValueError("Provide exactly one of timeout_seconds or extend_seconds")
+    job = directory(job_id)
+    state = status(job_id)
+    if state["phase"] in {"completed", "failed", "cancelled"}:
+        raise ValueError(f"Cannot adjust timeout on finished job in phase '{state['phase']}'")
+    plan = read_json(job / "plan.json")
+    now = time.time()
+    started_file = job / "started"
+    started_epoch = started_file.stat().st_mtime if started_file.is_file() else now
+    current_deadline = _effective_deadline(job, started_epoch + float(plan["timeout_seconds"]))
+    if extend_seconds is not None:
+        if type(extend_seconds) is not int or not 1 <= extend_seconds <= MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"extend_seconds must be an integer from 1 to {MAX_TIMEOUT_SECONDS}")
+        new_deadline = min(started_epoch + MAX_TIMEOUT_SECONDS, max(now, current_deadline) + extend_seconds)
+    else:
+        if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout_seconds must be an integer from 60 to {MAX_TIMEOUT_SECONDS}")
+        new_deadline = started_epoch + timeout_seconds
+        if new_deadline <= now + 30:
+            raise ValueError("New timeout_seconds would expire immediately; choose a larger value or use cancel_video")
+    effective_total = max(60, int(round(new_deadline - started_epoch)))
+    record = {
+        "job_id": job_id,
+        "deadline_epoch": new_deadline,
+        "effective_timeout_seconds": effective_total,
+        "updated_at": now,
+        "reason": str(reason or "").strip()[:240],
+    }
+    save(_timeout_override_path(job), record)
+    update(job, state["phase"], effective_timeout_seconds=effective_total, effective_deadline=new_deadline)
+    log_event(job, "timeout_updated", effective_timeout_seconds=effective_total,
+              deadline_epoch=new_deadline, remaining_seconds=max(0, int(new_deadline - now)),
+              reason=record["reason"])
+    return {
+        "job_id": job_id,
+        "phase": state["phase"],
+        "effective_timeout_seconds": effective_total,
+        "effective_deadline": new_deadline,
+        "remaining_seconds": max(0, int(new_deadline - now)),
+        "override_path": str(_timeout_override_path(job)),
+    }
+
+
 def audit_video_claims(job_id):
-    """Inspect local claims for the account of one saved plan."""
+    """Inspect local claims for the account of one saved plan, including stale review/orphaned claims."""
     plan = read_json(directory(job_id) / "plan.json")
     _, _, pool = backend()
     report = colab_capacity(plan, pool)
+    now = time.time()
     for slot in report["active_claims"]:
         owned_job = slot["job_id"]
         if slot["external"] or not JOB_ID.fullmatch(owned_job):
@@ -704,18 +1005,30 @@ def audit_video_claims(job_id):
             state = read_json(job / "status.json")
             lease = read_json(job / "lease.json") if (job / "lease.json").is_file() else {}
             claim = read_json(job / "claim.json")
+            owned_plan = read_json(job / "plan.json") if (job / "plan.json").is_file() else {}
             if claim["id"] != slot["claim_id"]:
                 slot["local_evidence"] = "claim_mismatch"
                 continue
             slot["job_phase"] = state["phase"]
-            if state["phase"] in {"completed", "failed", "cancelled"}:
+            heartbeat = job / "monitor-heartbeat"
+            hb_age = int(max(0, now - (heartbeat.stat().st_mtime if heartbeat.is_file() else float(state.get("updated_at") or 0))))
+            slot["heartbeat_age_seconds"] = hb_age
+            slot["runtime_released"] = state.get("runtime_released")
+            slot["lease_released"] = lease.get("released")
+            slot["review_decision"] = (state.get("runtime_review") or {}).get("decision")
+            budget = int(owned_plan.get("timeout_seconds") or 10800)
+            is_terminal = state["phase"] in {"completed", "failed", "cancelled"}
+            is_stale_retained = state["phase"] in {"review_pending", "cleanup_pending"} and hb_age > 180
+            is_orphaned_expired = hb_age > 180 and slot["age_seconds"] > budget + 600
+            if is_terminal:
                 slot["terminal_job_with_active_claim"] = True
-                slot["runtime_released"] = state.get("runtime_released")
-                slot["lease_released"] = lease.get("released")
-                slot["review_decision"] = (state.get("runtime_review") or {}).get("decision")
                 slot["inconsistent_release"] = (slot["runtime_released"] is True
                                                 and (slot["lease_released"] is False
                                                      or slot["review_decision"] == "pending"))
+            if is_terminal or is_stale_retained or is_orphaned_expired:
+                slot["reconcilable"] = hb_age > 180
+                if is_stale_retained or is_orphaned_expired:
+                    slot["stale_claim"] = True
                 slot["evidence_paths"] = [str(job / name) for name in
                                           ("status.json", "lease.json", "claim.json", "events.jsonl")
                                           if (job / name).is_file()]
@@ -725,33 +1038,38 @@ def audit_video_claims(job_id):
 
 
 def reconcile_video_claim(job_id, claim_id, confirm=False):
-    """Release the exact terminal job's internal claim after a live read-only Colab check."""
+    """Release an exact terminal, review_pending, cleanup_pending or stale orphaned job's internal claim after live Colab absence verification."""
     if confirm is not True:
         raise ValueError("Set confirm=true after reviewing the local audit and exact claim ID")
     job = directory(job_id)
     state = read_json(job / "status.json")
     phase = state["phase"]
-    if phase not in {"completed", "failed", "cancelled"}:
-        raise ValueError("Claim reconciliation applies only to terminal jobs")
     heartbeat = job / "monitor-heartbeat"
-    if heartbeat.exists() and time.time() - heartbeat.stat().st_mtime < 180:
+    hb_recent = heartbeat.exists() and time.time() - heartbeat.stat().st_mtime < 180
+    if hb_recent:
         raise ValueError("The job monitor was recently active; wait until it no longer owns cleanup")
     plan_path = job / "plan.json"
     plan_hash = sha256(plan_path)
-    if (job / "started").read_text(encoding="utf-8").strip() != plan_hash:
+    started_path = job / "started"
+    if not started_path.is_file() or started_path.read_text(encoding="utf-8").strip() != plan_hash:
         raise ValueError("The running plan no longer matches the approved plan")
     plan = read_json(plan_path)
+    stale_nonterminal = (phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending"}
+                         and time.time() - float(state.get("updated_at") or 0) > 180)
+    if phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending"} and not stale_nonterminal:
+        raise ValueError("Claim reconciliation applies only to terminal, review/cleanup, or stale orphaned jobs")
     claim = read_json(job / "claim.json")
     if claim["id"] != claim_id:
         raise ValueError("Provide the claim ID recorded for this job")
     lease_path = job / "lease.json"
-    lease = read_json(lease_path)
-    session = lease["session"]
+    lease = read_json(lease_path) if lease_path.is_file() else None
+    session = lease["session"] if isinstance(lease, dict) and lease.get("session") else None
     review = state.get("runtime_review") or {}
-    if (not re.fullmatch(re.escape(job_id) + r"-[1-9][0-9]*", session)
-            or any(name and name != session for name in (state.get("session"), review.get("session")))
-            or not allocation_has_settled(lease)):
-        raise ValueError("The job's exact session or allocation deadline cannot be verified")
+    if lease is not None:
+        if (not session or not re.fullmatch(re.escape(job_id) + r"-[1-9][0-9]*", session)
+                or any(name and name != session for name in (state.get("session"), review.get("session")))
+                or not allocation_has_settled(lease)):
+            raise ValueError("The job's exact session or allocation deadline cannot be verified")
 
     _, _, pool = backend()
     report = pool.status(provider="colab", account_id=plan["profile_id"])
@@ -765,34 +1083,77 @@ def reconcile_video_claim(job_id, claim_id, confirm=False):
 
     _, transport, _ = identity(plan, job)
     account = plan["account"]
-    named = transport.run_colab(account, ["status", "-s", session], timeout_seconds=15)
     sessions = transport.run_colab(account, ["sessions"], timeout_seconds=20)
-    absence = provider_session_absence(sessions, session)
     has_sibling = any(line.startswith(f"[{job_id}-")
                       for line in clean_cli_text(sessions.get("stdout")).splitlines())
-    if not explicit_session_missing(named, session) or not absence or has_sibling:
-        raise ValueError("Colab did not confirm all assignments for this job are absent; the claim stays active")
-    if (read_json(job / "status.json") != state or read_json(lease_path) != lease
+    if session is not None:
+        named = transport.run_colab(account, ["status", "-s", session], timeout_seconds=15)
+        absence = provider_session_absence(sessions, session)
+        if not explicit_session_missing(named, session) or not absence or has_sibling:
+            raise ValueError("Colab did not confirm all assignments for this job are absent; the claim stays active")
+    else:
+        absence = provider_session_absence(sessions, f"{job_id}-1")
+        if not absence or has_sibling:
+            raise ValueError("Colab did not confirm all assignments for this job are absent; the claim stays active")
+    if (read_json(job / "status.json") != state
+            or (lease_path.is_file() and read_json(lease_path) != lease)
             or sha256(plan_path) != plan_hash or read_json(job / "claim.json") != claim):
         raise ValueError("Local job records changed during the provider check; audit again")
+    final_phase = phase if phase in {"completed", "failed", "cancelled"} else "failed"
     receipt_path = job / "claim-release-evidence.json"
     save(receipt_path, {"checked_at": time.time(), "job_id": job_id, "claim_id": claim_id, "session": session,
-                        "terminal_phase": phase, "named_session_status": "not_found",
-                        "server_sessions": absence, "previous_lease_released": lease["released"],
+                        "previous_phase": phase, "terminal_phase": final_phase,
+                        "named_session_status": "not_found" if session else "no_session_issued",
+                        "server_sessions": absence, "previous_lease_released": lease["released"] if lease else None,
                         "previous_runtime_released": state.get("runtime_released"),
                         "previous_review_decision": review.get("decision")})
-    save(lease_path, {**lease, "released": True, "release_evidence": absence})
+    if lease is not None:
+        save(lease_path, {**lease, "released": True, "release_evidence": absence})
     corrections = {"runtime_released": True, "claim_release_evidence": str(receipt_path)}
     if review.get("decision") == "pending":
         corrections["runtime_review"] = {**review, "decision": "provider_absence_confirmed"}
-    update(job, phase, **corrections)
-    result = pool.release(claim_id, phase, job_id, evidence={
+    update(job, final_phase, **corrections)
+    result = pool.release(claim_id, final_phase, job_id, evidence={
         "confirmed": True, "source": "provider", "reference": str(receipt_path),
-        "observed_state": phase, "remote_request_issued": True,
+        "observed_state": final_phase, "remote_request_issued": bool(lease),
     })
     log_event(job, "claim_reconciled", claim_id=claim_id, session=session, evidence=absence)
     return {"status": result["status"], "claim_id": claim_id, "usage": result["usage"],
             "evidence_path": str(receipt_path), "remote_task_stopped": False}
+
+
+def _auto_reconcile_stale_claims(plan, pool):
+    """Best-effort live provider verification to clear dead/expired local zombie claims when capacity is full."""
+    reconciled = []
+    capacity = colab_capacity(plan, pool)
+    now = time.time()
+    for slot in capacity["active_claims"]:
+        owned_job = slot["job_id"]
+        if slot["external"] or not JOB_ID.fullmatch(owned_job):
+            continue
+        job = directory(owned_job)
+        try:
+            state = read_json(job / "status.json")
+            owned_plan = read_json(job / "plan.json")
+            heartbeat = job / "monitor-heartbeat"
+            hb_age = now - (heartbeat.stat().st_mtime if heartbeat.is_file() else float(state.get("updated_at") or 0))
+            if hb_age <= 180:
+                continue
+            budget = int(owned_plan.get("timeout_seconds") or 10800)
+            phase = state.get("phase", "")
+            stale_enough = (
+                phase in {"completed", "failed", "cancelled", "cleanup_pending"}
+                or (phase == "review_pending" and slot["age_seconds"] > max(3600, budget))
+                or slot["age_seconds"] > budget + 600
+            )
+            if not stale_enough:
+                continue
+            res = reconcile_video_claim(owned_job, slot["claim_id"], confirm=True)
+            log_event(job, "claim_auto_reconciled", claim_id=slot["claim_id"], triggered_by=plan.get("job_id"))
+            reconciled.append({"job_id": owned_job, "claim_id": slot["claim_id"], "status": res["status"]})
+        except Exception:
+            continue
+    return reconciled
 
 
 def start_video(job_id, plan_sha256, authorize_cloud):
@@ -804,6 +1165,11 @@ def start_video(job_id, plan_sha256, authorize_cloud):
     plan = read_json(job / "plan.json")
     _, _, pool = backend()
     capacity = colab_capacity(plan, pool)
+    auto_reconciled = []
+    if capacity["total"] >= capacity["limit"]:
+        auto_reconciled = _auto_reconcile_stale_claims(plan, pool)
+        if auto_reconciled:
+            capacity = colab_capacity(plan, pool)
     if capacity["total"] >= capacity["limit"]:
         raise RuntimeError(capacity_message(capacity))
     with (job / "started").open("x", encoding="utf-8") as receipt:
@@ -821,7 +1187,8 @@ def start_video(job_id, plan_sha256, authorize_cloud):
         raise
     return {"job_id": job_id, "phase": "queued", "monitor_pid": process.pid,
             "status_path": str(job / "status.json"), "log_path": str(job / "run.log"),
-            "queue_hook_path": str(job / "queue-hook.json") if plan.get("queue_hook", "events") != "off" else None}
+            "queue_hook_path": str(job / "queue-hook.json") if plan.get("queue_hook", "events") != "off" else None,
+            **({"auto_reconciled_claims": auto_reconciled} if auto_reconciled else {})}
 
 
 def cancel_video(job_id):
@@ -1081,12 +1448,22 @@ def named_session_idle(reply, session):
     return named_session_state(reply, session) == "IDLE"
 
 
-def detached_log_request(remote_root, offset, wait_seconds=0):
-    """Read new, complete log lines within the CLI reply budget."""
+def detached_log_request(remote_root, offset, wait_seconds=0, deadline_epoch=None):
+    """Read new, complete log lines within the CLI reply budget, optionally pushing a live deadline override."""
+    override_snippet = ""
+    if deadline_epoch is not None:
+        override_snippet = (
+            "import json as _j\n"
+            f"_ov = Path({remote_root!r}) / 'deadline-override.json'\n"
+            "_ov.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"_tmp = _ov.with_suffix('.tmp')\n"
+            f"_tmp.write_text(_j.dumps({{'deadline_epoch': {float(deadline_epoch)!r}}}), encoding='utf-8')\n"
+            "_tmp.replace(_ov)\n"
+        )
     return f"""
 from pathlib import Path
 import time
-root = Path({remote_root!r})
+{override_snippet}root = Path({remote_root!r})
 offset = {offset}
 exit_path = root / 'remote.exit'
 log = root / 'remote.log'
@@ -1654,13 +2031,17 @@ def _run_worker(job, plan, run_log):
         if (job / "cancel").exists():
             raise InterruptedError("Cancellation requested")
 
-    deadline = time.time() + plan["timeout_seconds"]
+    base_deadline = time.time() + plan["timeout_seconds"]
+    def live_deadline():
+        return _effective_deadline(job, base_deadline)
+
     exhausted = set()
+    tried_gpus = set()
     allocation_retried = set()
     session_counter = 0
     for index, item in enumerate(plan["candidates"]):
         check_cancel()
-        if item["gpu"] in exhausted or time.time() >= deadline - COLAB_PREFLIGHT_RESERVE:
+        if item["gpu"] in exhausted or item["gpu"] in tried_gpus or time.time() >= live_deadline() - COLAB_PREFLIGHT_RESERVE:
             continue
         session_counter += 1
         session = f"{job.name}-{session_counter}"
@@ -1702,7 +2083,7 @@ def _run_worker(job, plan, run_log):
             check_cancel()
             started = time.time()
             # Give CLI 0.8's assignment GET/POST and first same-hash reconciliation time to finish.
-            alloc_timeout = min(COLAB_ALLOCATION_TIMEOUT, math.floor(deadline - started) - COLAB_PREFLIGHT_RESERVE)
+            alloc_timeout = min(COLAB_ALLOCATION_TIMEOUT, math.floor(live_deadline() - started) - COLAB_PREFLIGHT_RESERVE)
             if alloc_timeout < 1:
                 raise TimeoutError("Video job budget expired before Colab allocation")
             lease = {"session": session, "released": False, "new_outcome": "unknown",
@@ -1738,7 +2119,7 @@ def _run_worker(job, plan, run_log):
                 retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
                 backoff = (COLAB_THROTTLE_BACKOFF if throttled
                            else min(COLAB_BACKEND_RETRY_BACKOFF_MAX, 15 * (2 ** alloc_attempt)))
-                remaining = deadline - time.time()
+                remaining = live_deadline() - time.time()
                 # A 503 from the assignment backend is the normal answer while a contended GPU shape has
                 # no capacity, and the streak can last for hours. Keep probing for as long as a late
                 # allocation could still set up and render every segment inside this job's budget.
@@ -1777,7 +2158,7 @@ def _run_worker(job, plan, run_log):
                 retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
                 backoff = min(60, 15 * (2 ** alloc_attempt))
                 if (alloc_attempt < max_alloc_attempts - 1
-                        and deadline - time.time() >= retry_budget + backoff):
+                        and live_deadline() - time.time() >= retry_budget + backoff):
                     check_cancel()
                     log_event(job, "allocation_retry", gpu=item["gpu"], previous_session=session,
                               reason="request_not_issued", backoff_seconds=backoff,
@@ -1803,18 +2184,18 @@ def _run_worker(job, plan, run_log):
             if transport_failure:
                 retry_budget = COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE + COLAB_PREFLIGHT_RESERVE
                 wait_for_settle = (alloc_attempt < max_alloc_attempts - 1 and item["gpu"] not in allocation_retried
-                                   and deadline - max(time.time(), lease["allocation_deadline"]) >= retry_budget)
+                                   and live_deadline() - max(time.time(), lease["allocation_deadline"]) >= retry_budget)
                 if wait_for_settle:
                     log_event(job, "allocation_reconciling", session=session, reason=transport_failure["kind"],
                               allocation_deadline=lease["allocation_deadline"])
-                if recover_pending_allocation(job, transport, plan, lease, deadline, wait_for_settle, check_cancel):
+                if recover_pending_allocation(job, transport, plan, lease, live_deadline(), wait_for_settle, check_cancel):
                     update(job, "allocating", clear=("allocation_failure",))
                     emit_queue_hook(job, plan, "allocated", session=session, gpu=item["gpu"], attempt=session_counter,
                                     recovered=True)
                     break
                 if wait_for_settle:
                     check_cancel()
-                    if confirm_unallocated(job, transport, plan, lease) and deadline - time.time() >= retry_budget:
+                    if confirm_unallocated(job, transport, plan, lease) and live_deadline() - time.time() >= retry_budget:
                         allocation_retried.add(item["gpu"])
                         log_event(job, "allocation_retry", gpu=item["gpu"], previous_session=session,
                                   reason=transport_failure["kind"], release_evidence=lease["release_evidence"])
@@ -1828,9 +2209,10 @@ def _run_worker(job, plan, run_log):
             raise RuntimeError("Colab allocation failed or its outcome could not be verified. Check run.log.")
         if rejected_gpu:
             continue
+        tried_gpus.add(item["gpu"])
         pool.update(claim["id"], "running", job.name)
         check_cancel()
-        if time.time() > deadline - COLAB_PREFLIGHT_RESERVE:
+        if time.time() > live_deadline() - COLAB_PREFLIGHT_RESERVE:
             raise TimeoutError("Video job has insufficient time for Colab preflight after allocation")
         update(job, "preflight", session=session)
         preflight_stage = "hardware_storage"
@@ -1841,11 +2223,40 @@ def _run_worker(job, plan, run_log):
         result = remote_exec(initial, 35)
         if (result["exit_code"] != 0 and not markers.get("failed") and not markers.get("preflight_ready")
                 and (result["exit_code"] == 124 or exec_connection_lost(result))
-                and time.time() < deadline - 45):
+                and time.time() < live_deadline() - 45):
             check_cancel()
             log_event(job, "preflight_retry", session=session, exit_code=result["exit_code"])
             time.sleep(2)
             result = remote_exec(initial, 35)
+        # If Colab allocated a smaller-VRAM GPU of the same family (e.g. A100-40GB instead of A100-80GB),
+        # automatically adapt in-place to the highest-ranked fitting candidate on THIS ALREADY-ALLOCATED VM!
+        failed_marker = markers.get("failed") or {}
+        if (failed_marker.get("error_kind") == "capacity_mismatch"
+                and isinstance(failed_marker.get("free_vram_gib"), (int, float))
+                and isinstance(failed_marker.get("ram_gib"), (int, float))):
+            actual_vram = float(failed_marker["free_vram_gib"])
+            actual_ram = float(failed_marker["ram_gib"])
+            adapted = next(
+                (cand for cand in plan["candidates"][index + 1:]
+                 if cand["gpu"] == item["gpu"]
+                 and cand["min_vram_gib"] <= actual_vram
+                 and cand["min_ram_gib"] <= actual_ram),
+                None,
+            )
+            if adapted is not None:
+                prev_variant = item["variant"]
+                item = adapted
+                remote_config = generation_config(job, plan, item, nonce)
+                log_event(job, "variant_adapted_to_hardware", session=session, gpu=item["gpu"],
+                          hardware=failed_marker.get("gpu"), free_vram_gib=actual_vram, ram_gib=actual_ram,
+                          from_variant=prev_variant, to_variant=item["variant"])
+                update(job, "preflight", session=session, variant=item["variant"], precision=item["precision"],
+                       error=None)
+                markers.clear()
+                retry_initial = preflight_config()
+                if plan.get("drive_cache_relative"):
+                    retry_initial["assets"] = []
+                result = remote_exec(retry_initial, 35)
         require_remote(markers, result, "Hardware and storage preflight")
         if not markers.get("gpu_verified") or not markers.get("preflight_ready"):
             raise RuntimeError("Colab did not report a completed hardware and storage preflight")
@@ -1888,7 +2299,7 @@ def _run_worker(job, plan, run_log):
             mkdir_cmd = ["exec", "-s", session, "--timeout", "25"]
             mkdir_stdin = "from pathlib import Path\nPath(" + repr(remote) + ").mkdir(parents=True,exist_ok=True)\n"
             mkdir_reply = call(mkdir_cmd, 35, stdin=mkdir_stdin)
-            if (mkdir_reply["exit_code"] == 124 or exec_connection_lost(mkdir_reply)) and time.time() < deadline - 45:
+            if (mkdir_reply["exit_code"] == 124 or exec_connection_lost(mkdir_reply)) and time.time() < live_deadline() - 45:
                 check_cancel()
                 log_event(job, "upload_mkdir_retry", session=session, exit_code=mkdir_reply["exit_code"])
                 time.sleep(2)
@@ -1897,14 +2308,14 @@ def _run_worker(job, plan, run_log):
             def upload_with_retry(local_path, remote_path, label):
                 for attempt in range(2):
                     check_cancel()
-                    remaining = min(600, math.floor(deadline - time.time()))
+                    remaining = min(600, math.floor(live_deadline() - time.time()))
                     if remaining < 10:
                         raise TimeoutError("Video generation deadline reached during uploads")
                     reply = call(["upload", "-s", session, str(local_path), remote_path],
                                  remaining, on_output=stream)
                     if reply["exit_code"] == 0:
                         return
-                    if attempt == 0 and (reply["exit_code"] == 124 or exec_connection_lost(reply)) and time.time() < deadline - 30:
+                    if attempt == 0 and (reply["exit_code"] == 124 or exec_connection_lost(reply)) and time.time() < live_deadline() - 30:
                         log_event(job, "upload_retry", session=session, target=remote_path, exit_code=reply["exit_code"])
                         time.sleep(2)
                         continue
@@ -1939,7 +2350,7 @@ def _run_worker(job, plan, run_log):
         active_plan = plan
         if plan.get("hold_for_generation"):
             check_cancel()
-            remaining = math.floor(deadline - time.time())
+            remaining = math.floor(live_deadline() - time.time())
             if remaining < 20:
                 raise TimeoutError("Video generation deadline reached before retained setup")
             preflight_stage = None
@@ -1958,7 +2369,7 @@ def _run_worker(job, plan, run_log):
             request_path = job / "resume.json"
             while True:
                 check_cancel()
-                if time.time() >= deadline - 20:
+                if time.time() >= live_deadline() - 20:
                     raise TimeoutError("Retained Colab runtime reached its generation deadline")
                 if request_path.is_file():
                     try:
@@ -1991,7 +2402,7 @@ def _run_worker(job, plan, run_log):
         approval = job / "started"
         active_id, active_digest = (request["job_id"], request["plan_sha256"]) if plan.get("hold_for_generation") else (
             job.name, approval.read_text().strip() if approval.is_file() else None)
-        checkpoint = {"session": session, "deadline": deadline, "gpu": item["gpu"], "variant": item["variant"],
+        checkpoint = {"session": session, "deadline": live_deadline(), "gpu": item["gpu"], "variant": item["variant"],
                       "plan_job_id": active_id, "plan_sha256": active_digest}
         return generate_on_session(job, plan, active_plan, remote_config, checkpoint, source, call,
                                    check_cancel, stream, flush_sampling, markers, output_events, reconnecting)
@@ -2052,9 +2463,12 @@ def remote_stream(job, session, nonce, run_log, markers, output_events, reconnec
 def generate_on_session(job, plan, active_plan, remote_config, checkpoint, source, call, check_cancel,
                         stream, flush_sampling, markers, output_events, reconnecting):
     session = checkpoint["session"]
-    deadline = checkpoint["deadline"]
+    base_deadline = checkpoint["deadline"]
+    def cur_deadline():
+        return _effective_deadline(job, base_deadline)
+
     check_cancel()
-    remaining = math.floor(deadline - time.time())
+    remaining = math.floor(cur_deadline() - time.time())
     if remaining < 20:
         raise TimeoutError("Video generation deadline reached before setup")
     update(job, "generating", generation_transport=None, error=None, runtime_review=None)
@@ -2066,12 +2480,14 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
         offset = 0
         poll_failures = 0
         quiet = False
+        pushed_deadline = base_deadline
         while True:
             check_cancel()
-            if time.time() >= deadline:
+            eff_deadline = cur_deadline()
+            if time.time() >= eff_deadline:
                 return {"exit_code": 124, "stdout": "", "stderr": "Detached generation deadline reached"}
             # Observe quiet runs in one remote invocation. New output or exit wakes it early.
-            wait = max(0, min(48 if quiet else 24, int(deadline - time.time()) - 10))
+            wait = max(0, min(48 if quiet else 24, int(eff_deadline - time.time()) - 10))
             poll_started = time.monotonic()
             ticket = uuid.uuid4().hex
             received_at = {}
@@ -2083,25 +2499,35 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
                         event = "remote_started_seconds" if line == begin else "page_received_seconds"
                         received_at.setdefault(event, round(time.monotonic() - poll_started, 3))
 
-            source = (managed_cli.POLL_SCRIPT + f"print('{begin}', flush=True)\n"
-                      + detached_log_request(remote_root, offset, wait)
-                      + f"\nprint('\\n{end}', flush=True)\n")
+            push_epoch = eff_deadline if abs(eff_deadline - pushed_deadline) >= 1.0 else None
+            poll_src = (managed_cli.POLL_SCRIPT + f"print('{begin}', flush=True)\n"
+                        + detached_log_request(remote_root, offset, wait, deadline_epoch=push_epoch)
+                        + f"\nprint('\\n{end}', flush=True)\n")
             reply = call(["exec", "-s", session, "--timeout", str(20 + wait)], 30 + wait,
-                         stdin=source, on_output=observe_page)
+                         stdin=poll_src, on_output=observe_page)
             elapsed = time.monotonic() - poll_started
             page, began = detached_poll_page(reply, ticket)
             if page is None:
                 poll_failures += 1
+                backoff = min(30, 5 * (2 ** min(poll_failures - 1, 3)))
                 log_event(job, "generation_poll_retry", session=session, attempt=poll_failures,
                           exit_code=reply["exit_code"], offset=offset, remote_wait_seconds=wait,
+                          backoff_seconds=backoff,
                           **poll_failure_details(reply, began, elapsed), **received_at)
-                if poll_failures >= 8:
+                if poll_failures >= POLL_MAX_CONSECUTIVE_FAILURES:
                     if reply["exit_code"] == 0:
-                        raise RuntimeError("Incomplete detached log receipt after eight consecutive failed reads. "
+                        raise RuntimeError(f"Incomplete detached log receipt after {POLL_MAX_CONSECUTIVE_FAILURES} consecutive failed reads. "
                                            "See generation_poll_retry in events.jsonl.")
                     return reply
-                time.sleep(5)
+                sleep_left = float(backoff)
+                while sleep_left > 0:
+                    check_cancel()
+                    step = min(1.0, sleep_left)
+                    time.sleep(step)
+                    sleep_left -= step
                 continue
+            if push_epoch is not None:
+                pushed_deadline = push_epoch
             if reply["exit_code"] != 0:
                 log_event(job, "generation_poll_receipt_recovered", session=session, offset=offset,
                           exit_code=reply["exit_code"], stage="after_remote_receipt",
@@ -2133,12 +2559,15 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
             quiet = offset == previous_offset and not more
             if not more:
                 # A partial log line may still return immediately without advancing the cursor.
-                pause = max(0, 12 - (time.monotonic() - poll_started)) if quiet else 12
-                time.sleep(min(pause, max(0, deadline - time.time())))
+                cadence = 18 if quiet else 12
+                pause = max(0, cadence - (time.monotonic() - poll_started)) if quiet else 12
+                time.sleep(min(pause, max(0, cur_deadline() - time.time())))
 
     def run_generation(budget):
-        inner_cfg = {**remote_config, "timeout_seconds": budget,
-                     "setup_timeout_seconds": min(budget, plan["setup_timeout_seconds"])}
+        eff = cur_deadline()
+        inner_cfg = {**remote_config, "timeout_seconds": min(MAX_TIMEOUT_SECONDS, max(60, int(budget))),
+                     "deadline_epoch": eff,
+                     "setup_timeout_seconds": min(max(60, int(budget)), plan["setup_timeout_seconds"])}
         if budget >= 600:
             runner_src = "CONFIG = " + repr(inner_cfg) + "\n" + source
             launch_cfg = {**inner_cfg, "detached": True,
@@ -2158,7 +2587,7 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
                 if markers or not disconnected_in_exec_prelude(reply):
                     break
                 # Reserve time for the IDLE query, a viable render budget and CLI shutdown.
-                if deadline - time.time() < delay + 15 + 20 + 8:
+                if cur_deadline() - time.time() < delay + 15 + 20 + 8:
                     break
                 until = time.monotonic() + delay
                 while (sleep := until - time.monotonic()) > 0:
@@ -2167,7 +2596,7 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
                 check_cancel()
                 if not named_session_idle(call(["status", "-s", session], 15), session):
                     break
-                budget = math.floor(deadline - time.time()) - 8
+                budget = math.floor(cur_deadline() - time.time()) - 8
                 if budget < 20:
                     break
                 check_cancel()
@@ -2180,13 +2609,13 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
                 last = status(job.name).get("remote_marker", {}).get("phase")
                 batch_list = [entry["id"] for entry in active_plan.get("segments", [])]
                 session_st = named_session_state(call(["status", "-s", session], 15), session)
-                if session_st == "BUSY" and deadline - time.time() >= 60:
+                if session_st == "BUSY" and cur_deadline() - time.time() >= 60:
                     log_event(job, "generation_transport_waiting", session=session, remote_phase=last)
-                    while session_st == "BUSY" and deadline - time.time() >= 45:
+                    while session_st == "BUSY" and cur_deadline() - time.time() >= 45:
                         check_cancel()
-                        time.sleep(min(10, max(1, deadline - time.time() - 45)))
+                        time.sleep(min(10, max(1, cur_deadline() - time.time() - 45)))
                         session_st = named_session_state(call(["status", "-s", session], 15), session)
-                if session_st == "IDLE" and deadline - time.time() >= 45:
+                if session_st == "IDLE" and cur_deadline() - time.time() >= 45:
                     outcome_probe = probe_remote_preparation_or_outputs(call, session, job.name, batch_list)
                     if outcome_probe["outputs"]:
                         already_done = {item["id"] for item in downloaded}
@@ -2209,13 +2638,13 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
                         return
                     if (last in PREPARING_GENERATION and "sampling" not in markers
                             and "output_ready" not in markers and "detached_started" not in markers
-                            and deadline - time.time() >= 75
+                            and cur_deadline() - time.time() >= 75
                             and outcome_probe["can_resume"]):
                         check_cancel()
                         reconnecting.set()
                         log_event(job, "generation_transport_retry", session=session, stage="preparation",
                                   remote_phase=last)
-                        reply = run_generation(math.floor(deadline - time.time()))
+                        reply = run_generation(math.floor(cur_deadline() - time.time()))
             if exec_connection_lost(reply) and "failed" not in markers:
                 stage = "cli_prelude" if confirmed_prelude else (
                     "script_dispatched" if markers else "dispatch_unconfirmed")
@@ -2241,10 +2670,16 @@ def generate_on_session(job, plan, active_plan, remote_config, checkpoint, sourc
     downloaded = []
     threading.Thread(target=generate, name="colab-render", daemon=True).start()
     while True:
-        try:
-            artifact = output_events.get(timeout=max(0, deadline + 16 - time.time()))
-        except Empty as error:
-            raise TimeoutError("Colab did not report a completed output before the deadline") from error
+        while True:
+            wait_left = cur_deadline() + 16 - time.time()
+            if wait_left <= 0:
+                raise TimeoutError("Colab did not report a completed output before the deadline")
+            try:
+                artifact = output_events.get(timeout=min(5.0, wait_left))
+                break
+            except Empty:
+                check_cancel()
+                continue
         if artifact is None:
             if "error" in result:
                 raise result["error"]
@@ -2393,8 +2828,9 @@ def release_reviewed_runtime(job, plan):
 def monitor(job, plan, *, resume_request=None):
     log_event(job, "monitor_started", pid=os.getpid())
     worker = background("resume-worker" if resume_request else "worker", job, "worker.log")
-    expires = (resume_request["checkpoint"]["deadline"] + 16 if resume_request
-               else time.time() + plan["timeout_seconds"] + 160)
+    base_deadline = (resume_request["checkpoint"]["deadline"] if resume_request
+                     else time.time() + plan["timeout_seconds"])
+    guard_pad = 16 if resume_request else 160
     seen = set()
     last_observation = time.time()
     reason = ""
@@ -2418,7 +2854,8 @@ def monitor(job, plan, *, resume_request=None):
                 log_event(job, "no_log_progress", duration_seconds=300)
                 seen.add("stalled")
             cancelled = (job / "cancel").exists()
-            if cancelled or time.time() > expires:
+            effective_expires = _effective_deadline(job, base_deadline) + guard_pad
+            if cancelled or time.time() > effective_expires:
                 reason = "cancelled" if cancelled else "deadline"
                 worker.kill()
                 worker.wait(timeout=12)

@@ -371,18 +371,25 @@ class ControllerTests(unittest.TestCase):
         refs = {"image_1": str(picture)}
         with self.assertRaisesRegex(ValueError, "selected card's limits"):
             self.plan(card="h3-r2v", references=refs, width=1920, height=1088)
-        with self.assertRaisesRegex(ValueError, "Reference video requires"):
-            self.plan(card="h3-r2v", references={**refs, "audio_1": str(voice)})
-        with self.assertRaisesRegex(ValueError, "fixed 1920x1080"):
+        # h3-r2v shares the same Ref2VA multimodal contract (images + audio + video) as h3-r2v-1080.
+        r2v_audio = self.plan(card="h3-r2v", references={**refs, "audio_1": str(voice)}, gpus=["A100"])
+        self.assertEqual(r2v_audio["card"], "h3-r2v")
+        with self.assertRaisesRegex(ValueError, "1920x1080.*1080x1920"):
             self.plan(card="h3-r2v-1080", references=refs, width=1920, height=1088)
         with self.assertRaisesRegex(ValueError, "No selected GPU"):
             self.plan(card="h3-r2v-1080", references=refs, gpus=["L4"])
+        # A100 may allocate 80 GiB on Colab, so full-bf16 is plannable on A100 (auto-adapts if 40 GiB arrives),
+        # whereas L4 (22 GiB) is still rejected for full-bf16.
+        a100_full = self.plan(card="h3-r2v", references=refs, gpus=["A100"], variant="full-bf16")
+        self.assertEqual((a100_full["candidates"][0]["gpu"], a100_full["candidates"][0]["variant"]), ("A100", "full-bf16"))
         with self.assertRaisesRegex(ValueError, "No selected GPU"):
-            self.plan(card="h3-r2v", references=refs, gpus=["A100"], variant="full-bf16")
+            self.plan(card="h3-r2v", references=refs, gpus=["L4"], variant="full-bf16")
         with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
             self.plan(card="h3-r2v-1080", references={**refs, "audio_2": str(voice)})
         with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
             self.plan(card="h3-r2v-1080", references={**refs, "audio_1": str(picture)})
+        with self.assertRaisesRegex(ValueError, "audio files numbered audio_1"):
+            self.plan(card="h3-r2v", references={**refs, "audio_2": str(voice)})
 
     def test_h3_single_clip_defaults_to_three_seeded_outputs(self):
         plan = make_plan(self.root, {"prompt": "Open the door", "seed": 42}, {})
@@ -1735,11 +1742,16 @@ class ControllerTests(unittest.TestCase):
         with patch.object(provider, "run_colab", side_effect=remote), patch.object(controller.time, "sleep"):
             self.exercise(plan, provider, "failed", raises="Incomplete detached log receipt")
         self.assertEqual(len(dispatched), 1)
-        self.assertEqual(calls, dispatched * 8)
+        limit = controller.POLL_MAX_CONSECUTIVE_FAILURES
+        self.assertEqual(calls, dispatched * limit)
         events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
         retries = [e for e in events if e["event"] == "generation_poll_retry"]
-        self.assertEqual([e["attempt"] for e in retries], list(range(1, 9)))
+        self.assertEqual([e["attempt"] for e in retries], list(range(1, limit + 1)))
         self.assertEqual({(e["reason"], e["offset"]) for e in retries}, {("incomplete_receipt", 0)})
+        self.assertEqual(retries[0]["backoff_seconds"], 5)
+        self.assertEqual(retries[1]["backoff_seconds"], 10)
+        self.assertEqual(retries[2]["backoff_seconds"], 20)
+        self.assertEqual(retries[3]["backoff_seconds"], 30)
 
     def test_batch_downloads_each_segment_and_releases_one_session_after_the_batch(self):
         provider = ColabFixture()

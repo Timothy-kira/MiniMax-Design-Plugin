@@ -48,9 +48,10 @@ GPU_MODELS = {
 
 
 class RuntimeFailure(Exception):
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, *, details=None):
         super().__init__(message)
         self.kind = kind
+        self.details = details or {}
 
 
 def error_kind(failure):
@@ -59,6 +60,29 @@ def error_kind(failure):
     if isinstance(failure, subprocess.TimeoutExpired):
         return "timeout"
     return type(failure).__name__
+
+
+class LiveDeadline:
+    """Wall-clock deadline that honors dynamic /content/<job_id>/deadline-override.json extensions."""
+
+    def __init__(self, deadline_epoch, override_path=None):
+        self.deadline_epoch = float(deadline_epoch)
+        self.override_path = Path(override_path) if override_path else None
+        self._last_check = 0.0
+
+    def effective_epoch(self):
+        now = time.monotonic()
+        if self.override_path is not None and now - self._last_check >= 3.0:
+            self._last_check = now
+            data = read_json(self.override_path)
+            if isinstance(data, dict):
+                raw = data.get("deadline_epoch")
+                if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+                    self.deadline_epoch = float(raw)
+        return self.deadline_epoch
+
+    def seconds_left(self):
+        return self.effective_epoch() - time.time()
 
 
 class SetupBudget:
@@ -77,7 +101,10 @@ def remaining(deadline, cap=None):
         if deadline.cancelled.is_set():
             raise RuntimeFailure("setup_cancelled", "另一项并行准备失败，停止剩余准备。")
         deadline = deadline.end
-    seconds = deadline - time.monotonic()
+    if isinstance(deadline, LiveDeadline):
+        seconds = deadline.seconds_left()
+    else:
+        seconds = deadline - time.monotonic()
     if seconds <= 0:
         raise RuntimeFailure("timeout", "运行阶段超时。")
     return min(seconds, cap) if cap else seconds
@@ -87,6 +114,8 @@ def within(deadline, seconds):
     limit = time.monotonic() + seconds
     if isinstance(deadline, SetupBudget):
         return SetupBudget(min(deadline.end, limit), deadline.cancelled)
+    if isinstance(deadline, LiveDeadline):
+        return min(time.monotonic() + max(0.0, deadline.seconds_left()), limit)
     return min(deadline, limit)
 
 
@@ -257,7 +286,11 @@ def verify_gpu(config, deadline):
         raise RuntimeFailure("capacity_mismatch", f"实际 GPU 与申请的 {config['gpu']} 不符。")
     free, total, name, uuid = max(devices)
     if free < minimum_vram or ram < minimum_ram:
-        raise RuntimeFailure("capacity_mismatch", f"{name} 可用显存 {free:.1f} GiB、系统内存 {ram:.1f} GiB，低于模型卡要求。")
+        raise RuntimeFailure(
+            "capacity_mismatch",
+            f"{name} 可用显存 {free:.1f} GiB、系统内存 {ram:.1f} GiB，低于模型卡要求。",
+            details={"gpu": name, "vram_gib": round(total, 2), "free_vram_gib": round(free, 2), "ram_gib": round(ram, 2)},
+        )
     emit(config, "gpu_verified", gpu=name, vram_gib=round(total, 2), free_vram_gib=round(free, 2), ram_gib=round(ram, 2))
     return uuid
 
@@ -365,8 +398,111 @@ class ModelRedirect(HTTPRedirectHandler):
         return super().redirect_request(request, fp, code, message, headers, newurl)
 
 
+PARALLEL_DOWNLOAD_MIN_BYTES = 512 * 1024 * 1024
+PARALLEL_DOWNLOAD_STREAMS = 4
+
+
+def _download_model_parallel(url, partial, expected_size, deadline, progress, *, verify_hash=False):
+    """Download a large file via bounded parallel HTTP Range streams when supported by the server."""
+    verify_public_resolution(url)
+    opener = build_opener(ProxyHandler({}), ModelRedirect())
+    probe_req = Request(url, headers={"User-Agent": "minimax-design-colab/1.0", "Range": "bytes=0-0", "Accept-Encoding": "identity"})
+    with opener.open(probe_req, timeout=remaining(deadline, 12)) as probe:
+        if probe.status != 206:
+            return False, None
+        match = re.fullmatch(r"bytes 0-0/(\d+)", probe.headers.get("Content-Range", ""))
+        if not match or int(match.group(1)) != expected_size:
+            return False, None
+        probe.read(1)
+    if shutil.disk_usage(partial.parent).free < expected_size:
+        raise RuntimeFailure("storage", "模型缓存磁盘空间不足。")
+    streams = PARALLEL_DOWNLOAD_STREAMS
+    chunk_span = math.ceil(expected_size / streams)
+    ranges = [(i * chunk_span, min(expected_size - 1, (i + 1) * chunk_span - 1)) for i in range(streams) if i * chunk_span < expected_size]
+    with partial.open("wb") as prealloc:
+        prealloc.truncate(expected_size)
+    progress_lock = __import__("threading").Lock()
+    state = {"done": 0, "last_bytes": 0, "last_update": time.monotonic()}
+    fd = os.open(str(partial), os.O_RDWR | getattr(os, "O_BINARY", 0))
+    use_pwrite = hasattr(os, "pwrite")
+    write_lock = __import__("threading").Lock()
+
+    def fetch_range(start, end):
+        pos = start
+        for attempt in range(2):
+            try:
+                req = Request(url, headers={
+                    "User-Agent": "minimax-design-colab/1.0",
+                    "Accept-Encoding": "identity",
+                    "Range": f"bytes={pos}-{end}",
+                })
+                range_opener = build_opener(ProxyHandler({}), ModelRedirect())
+                with range_opener.open(req, timeout=remaining(deadline, 20)) as resp:
+                    if resp.status != 206:
+                        raise RuntimeFailure("asset_source", f"并发分片返回 HTTP {resp.status}。")
+                    while data := resp.read1(BUFFER_SIZE):
+                        remaining(deadline)
+                        if pos + len(data) > end + 1:
+                            raise RuntimeFailure("asset_integrity", "模型分片下载超出范围。")
+                        if use_pwrite:
+                            written = 0
+                            while written < len(data):
+                                written += os.pwrite(fd, data[written:], pos + written)
+                        else:
+                            with write_lock:
+                                os.lseek(fd, pos, os.SEEK_SET)
+                                view = memoryview(data)
+                                written = 0
+                                while written < len(data):
+                                    written += os.write(fd, view[written:])
+                        pos += len(data)
+                        with progress_lock:
+                            state["done"] += len(data)
+                            now = time.monotonic()
+                            if state["done"] - state["last_bytes"] >= 512 * 1024**2 or now - state["last_update"] >= 20:
+                                progress(state["done"], expected_size)
+                                state["last_bytes"], state["last_update"] = state["done"], now
+                if pos == end + 1:
+                    return
+                if attempt:
+                    raise RuntimeFailure("asset_source", "并发分片提前中断。")
+            except RuntimeFailure as err:
+                if attempt or err.kind in ("timeout", "setup_cancelled", "storage", "asset_integrity"):
+                    raise
+                time.sleep(remaining(deadline, 1.0))
+            except (HTTPException, OSError):
+                if attempt:
+                    raise
+                time.sleep(remaining(deadline, 1.0))
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futures = [pool.submit(fetch_range, start, end) for start, end in ranges]
+            for fut in futures:
+                fut.result()
+    finally:
+        os.close(fd)
+    if partial.stat().st_size != expected_size:
+        raise RuntimeFailure("asset_integrity", "并发下载后的模型文件大小不一致。")
+    return True, (digest(partial, deadline) if verify_hash else None)
+
+
 def download_model(url, partial, expected_size, deadline, progress, *, verify_hash=False):
     """Resume only when the server confirms the same byte range and total size."""
+    offset = partial.stat().st_size if partial.exists() else 0
+    if offset == 0 and expected_size and expected_size >= PARALLEL_DOWNLOAD_MIN_BYTES:
+        try:
+            used_parallel, parallel_hash = _download_model_parallel(
+                url, partial, expected_size, deadline, progress, verify_hash=verify_hash
+            )
+            if used_parallel:
+                return parallel_hash
+        except RuntimeFailure as error:
+            if error.kind in ("storage", "timeout", "setup_cancelled"):
+                raise
+            partial.unlink(missing_ok=True)
+        except (HTTPException, OSError):
+            partial.unlink(missing_ok=True)
     offset = partial.stat().st_size if partial.exists() else 0
     hasher = None
     if verify_hash:
@@ -662,18 +798,32 @@ def prepare_comfy(config, cache, run_root, deadline):
         executable, installer = create_comfy_venv(env_root / "venv", deadline, log)
         constraints = env_root / "constraints.txt"
         constraints.write_text("\n".join(f"{name}=={version}" for name, version in versions.items()) + "\n", encoding="ascii")
-        pip = [*installer, "install", "--disable-pip-version-check", "--no-input", "--timeout", "15", "--retries", "1", "--cache-dir", cache / "pip", "--constraint", constraints]
-        if wheelhouse:
-            pip.extend(["--no-index", "--find-links", wheelhouse])
-        for attempt in range(2):
+        uv_bin = shutil.which("uv") if not wheelhouse and not config.get("offline") else None
+        uv_installed = False
+        if uv_bin:
             try:
-                command([*pip, "--requirement", checkout / "requirements.txt"], deadline, log=log,
-                        stage="安装 ComfyUI Python 依赖")
-                break
-            except RuntimeFailure:
-                if attempt or wheelhouse or config.get("offline"):
+                command(
+                    [uv_bin, "pip", "install", "--python", executable, "--constraint", constraints,
+                     "--requirement", checkout / "requirements.txt"],
+                    deadline, log=log, stage="使用 uv 快速安装 ComfyUI Python 依赖",
+                )
+                uv_installed = True
+            except RuntimeFailure as error:
+                if error.kind in ("timeout", "setup_cancelled"):
                     raise
-                time.sleep(remaining(deadline, 2.0))
+        if not uv_installed:
+            pip = [*installer, "install", "--disable-pip-version-check", "--no-input", "--timeout", "15", "--retries", "1", "--cache-dir", cache / "pip", "--constraint", constraints]
+            if wheelhouse:
+                pip.extend(["--no-index", "--find-links", wheelhouse])
+            for attempt in range(2):
+                try:
+                    command([*pip, "--requirement", checkout / "requirements.txt"], deadline, log=log,
+                            stage="安装 ComfyUI Python 依赖")
+                    break
+                except RuntimeFailure:
+                    if attempt or wheelhouse or config.get("offline"):
+                        raise
+                    time.sleep(remaining(deadline, 2.0))
         command([executable, "-c", "import torch, torchvision, av, aiohttp, safetensors"], within(deadline, 35),
                 log=log, stage="导入 ComfyUI Python 依赖")
         write_json(receipt, identity)
@@ -842,22 +992,37 @@ def prepare_media(executable, operation, source, target, deadline, *frame_range)
 
 
 COMFY_GUARD = """
-import os, signal, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 
-pid, expires = int(sys.argv[1]), float(sys.argv[2])
+pid = int(sys.argv[1])
+expires_epoch = float(sys.argv[2])
+override_path = Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
 state = Path(f'/proc/{pid}/stat')
 def identity():
     return state.read_text().rsplit(') ', 1)[1].split()[19]
+def effective_epoch():
+    global expires_epoch
+    if override_path and override_path.is_file():
+        try:
+            data = json.loads(override_path.read_text(encoding='utf-8'))
+            raw = data.get('deadline_epoch')
+            if isinstance(raw, (int, float)) and raw > 0:
+                expires_epoch = float(raw)
+        except Exception:
+            pass
+    return expires_epoch
 try:
     original = identity()
-    while time.monotonic() < expires:
+    while True:
+        left = effective_epoch() - time.time()
+        if left <= 0:
+            break
         if identity() != original:
             break
-        time.sleep(min(0.5, max(0, expires - time.monotonic())))
-    else:
-        if identity() == original and os.getpgid(pid) == pid:
-            os.killpg(pid, signal.SIGKILL)
+        time.sleep(min(2.0, max(0.2, left)))
+    if time.time() >= effective_epoch() and identity() == original and os.getpgid(pid) == pid:
+        os.killpg(pid, signal.SIGKILL)
 except (FileNotFoundError, ProcessLookupError):
     pass
 """
@@ -1032,7 +1197,9 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
         guard = None
         reaped = True
         try:
-            guard = subprocess.Popen([sys.executable, "-c", COMFY_GUARD, str(process.pid), str(deadline)],
+            guard_epoch = deadline.effective_epoch() if isinstance(deadline, LiveDeadline) else (time.time() + max(0.0, deadline - time.monotonic()))
+            override_arg = str(deadline.override_path) if isinstance(deadline, LiveDeadline) and deadline.override_path else ""
+            guard = subprocess.Popen([sys.executable, "-c", COMFY_GUARD, str(process.pid), str(guard_epoch), override_arg],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
             while True:
@@ -1099,17 +1266,18 @@ def run(config):
         raise RuntimeFailure("configuration", "准备模式须为布尔值，且与预检模式互斥。")
     timeout = int(config["timeout_seconds"])
     setup_timeout = int(config["setup_timeout_seconds"])
-    if not 1 <= timeout <= 43200 or not 1 <= setup_timeout <= timeout:
+    if not 1 <= timeout <= 86400 or not 1 <= setup_timeout <= timeout:
         raise RuntimeFailure("configuration", "运行与准备阶段的时间预算无效。")
     started = time.monotonic()
-    deadline = started + timeout
+    content_root = COLAB_CONTENT_ROOT
+    run_root = content_root / name
+    deadline_epoch = float(config.get("deadline_epoch") or (time.time() + timeout))
+    deadline = LiveDeadline(deadline_epoch, override_path=run_root / "deadline-override.json")
     if config.get("preflight_only"):
         setup_timeout = min(setup_timeout, 30)
     setup_deadline = SetupBudget(started + setup_timeout)
     device = verify_gpu(config, setup_deadline)
     verify_torch(device, setup_deadline)
-    content_root = COLAB_CONTENT_ROOT
-    run_root = content_root / name
     configured_cache = config.get("cache_dir")
     cache = Path(configured_cache or run_root / "cache")
     if not cache.is_absolute() or ".." in cache.parts or cache == Path("/"):
@@ -1209,5 +1377,6 @@ if "CONFIG" in globals():
     except BaseException as failure:
         kind = error_kind(failure)
         text = str(failure) if isinstance(failure, RuntimeFailure) else kind
-        emit(CONFIG, "failed", error_kind=kind, message=text)
+        extra = failure.details if isinstance(failure, RuntimeFailure) else {}
+        emit(CONFIG, "failed", error_kind=kind, message=text, **extra)
         raise RuntimeError(text) from None

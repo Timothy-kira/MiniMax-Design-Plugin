@@ -93,18 +93,23 @@ expose("register_lora", lazy("controller", "register_lora", "colab"), "Register 
         "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "steps": INT},
        ["card_id", "lora_id", "variants"])
 expose("plan_video", lazy("controller", "plan_video", "colab"),
-       "Freeze a local plan with assets, LoRAs and GPU candidates. Choose h3-r2v-1080 for experimental native "
-       "1920x1080 landscape delivery with image_1 through image_9 and optional audio_1 through audio_3 references. "
-       "Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. "
-       "For a complete 30-second landscape H3 reference film, submit two 15-second segments with separate prompts "
-       "in the same plan. Their default continuation is previous_tail. Join each chosen take with concat_segments. "
-       "Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. "
+       "Freeze a local plan with assets, LoRAs and GPU candidates. All native H3 Ref2VA cards (h3-r2v and "
+       "h3-r2v-1080) accept image_1..image_9, optional video_1..video_3 and optional audio_1..audio_3 references "
+       "(up to 12 files total) and share compatible ref2va LoRAs. Prefer official H3 resolution presets via "
+       "resolution ('480p'|'768p'|'1080p') + aspect_ratio ('16:9'|'9:16'|'1:1'|'4:3'|'3:4'|'21:9'). "
+       "Leave variant unset to let the worker run full-bf16 on H100/G4/A100-80GB and auto-adapt in-place to "
+       "pruned-bf16/int8 if Colab allocates an A100-40GB. timeout_seconds accepts 60..86400s and can be adjusted "
+       "live via update_video_timeout. Native H3 defaults to 3 takes; set takes=1 or 2 to override. "
+       "For a 30s landscape H3 film, pass two 15s segments (default continuation=previous_tail). "
        "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": RUNTIME_SHAPES_ENUM},
         "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
         "continuation": {"type": "string", "enum": ["independent", "previous_tail"]},
-        "prompt": STR, "width": INT, "height": INT, "seconds": NUM, "seed": INT,
+        "prompt": STR,
+        "resolution": {"type": "string", "enum": ["480p", "768p", "1080p"]},
+        "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]},
+        "width": INT, "height": INT, "seconds": NUM, "seed": INT,
         "takes": {"type": "integer", "minimum": 1, "maximum": 3},
         "segments": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
             "type": "object", "properties": {"id": {"type": "string", "pattern": SEGMENT_ID_PATTERN},
@@ -152,6 +157,10 @@ expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
        {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
 expose("cancel_video", lazy("controller", "cancel_video", "colab"), "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])
+expose("update_video_timeout", lazy("controller", "update_video_timeout", "colab"),
+       "Dynamically extend or adjust timeout on a planned or live running Colab video job (up to 86400s) without "
+       "altering its frozen plan_sha256. Pushes the updated deadline to both the local monitor and the live Colab VM.",
+       {"job_id": STR, "timeout_seconds": INT, "extend_seconds": INT, "reason": STR}, ["job_id"])
 expose("audit_video_claims", lazy("controller", "audit_video_claims", "colab"),
        "Inspect local Colab capacity and terminal jobs with still-active claims for one saved plan.",
        {"job_id": STR}, ["job_id"])
