@@ -2,11 +2,11 @@
 import json
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 
 import os
 from pathlib import Path
 from read_tools import LOCAL_READS, DESIGN_READS
+from runtime_lifecycle import LIFECYCLE
 
 with open(os.path.join(os.path.dirname(__file__), "plugin.json"), encoding="utf-8") as manifest:
     PLUGIN_VERSION = json.load(manifest)["version"]
@@ -79,14 +79,6 @@ def is_design_read(packet):
 
 
 def main():
-    def check_update():
-        import controller
-        try:
-            controller.check_cli_update_on_startup()
-        except Exception as error:
-            controller.save(controller.ROOT / "cli-update.json", {"error": str(error)})
-
-    threading.Thread(target=check_update, daemon=True).start()
     output_lock = threading.Lock()
 
     def respond(packet):
@@ -127,7 +119,8 @@ def main():
         params = packet["params"]
         args = params.get("arguments") or {}
         key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt",
-               "export_video_screenshots": "directory", "align_edit_timeline": "output"}.get(params["name"])
+               "export_video_screenshots": "directory", "align_edit_timeline": "output",
+               "concat_edit_videos": "output"}.get(params["name"])
         if key and isinstance(args, dict) and isinstance(args.get(key), str):
             try:
                 identity = os.path.normcase(str(Path(args[key]).resolve()))
@@ -136,18 +129,14 @@ def main():
             with writes[hash(identity) % len(writes)]:
                 respond(packet)
         elif params["name"] in {"preview_rough_cut", "render_edit_segment", "confirm_rough_cut", "align_edit_timeline",
-                                "process_audio_bgm"}:
+                                "process_audio_bgm", "concat_edit_videos"}:
             respond(packet)
         else:
             with legacy_edit:
                 respond(packet)
 
     read_workers = min(6, max(4, os.cpu_count() or 4))
-    with (ThreadPoolExecutor(max_workers=1) as operations, ThreadPoolExecutor(max_workers=1) as job_controls,
-          ThreadPoolExecutor(max_workers=1) as design_reads,
-          ThreadPoolExecutor(max_workers=1) as batches,
-          ThreadPoolExecutor(max_workers=read_workers) as local_reads, ThreadPoolExecutor(max_workers=1) as asset_reads,
-          ThreadPoolExecutor(max_workers=2) as media_edits, ThreadPoolExecutor(max_workers=1) as imports):
+    try:
         for line in sys.stdin.buffer:
             try:
                 packet = json.loads(line)
@@ -164,38 +153,41 @@ def main():
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "find_local_assets", "clear_local_asset_index", "upsert_audio_assets", "scan_device_media"
             }:
-                asset_reads.submit(respond, packet)
+                LIFECYCLE.submit("asset_reads", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":
-                batches.submit(respond, packet)
+                LIFECYCLE.submit("batches", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "import_device_media":
-                imports.submit(respond, packet)
+                LIFECYCLE.submit("imports", 1, respond, packet)
             elif (isinstance(packet.get("params"), dict) and packet["params"].get("name") == "process_audio_bgm"
                   and isinstance(packet["params"].get("arguments"), dict)
                   and (packet["params"]["arguments"].get("mode") == "cancel"
                        or packet["params"]["arguments"].get("execution") == "background")):
-                job_controls.submit(respond, packet)
+                LIFECYCLE.submit("job_controls", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
-                "concat_segments", "burn_approved_subtitles", "export_edit_subtitles",
+                "concat_segments", "concat_edit_videos", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
                 "preview_rough_cut", "confirm_rough_cut", "render_edit_segment", "export_video_screenshots",
                 "process_audio_bgm",
             }:
-                media_edits.submit(respond_edit, packet)
+                LIFECYCLE.submit("media_edits", 2, respond_edit, packet)
             elif is_local_read(packet):
-                local_reads.submit(respond, packet)
+                LIFECYCLE.submit("local_reads", read_workers, respond, packet)
             elif is_design_read(packet):
-                design_reads.submit(respond, packet)
+                LIFECYCLE.submit("design_reads", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "start_video", "cancel_video", "resume_video", "review_runtime", "retry_cleanup",
-                "prepare_video_watch", "authorize_video_watch", "deliver_video_to_design", "reconcile_video_claim",
+                "prepare_video_watch", "authorize_video_watch", "deliver_video_to_design", "deliver_asset_to_design",
+                "reconcile_video_claim",
                 "start_device_import", "cancel_device_import", "resume_device_import", "remove_device_import_job",
                 "prepare_audio_separation_model",
             }:
                 # Existing jobs have frozen plans; start/cancel/review retain FIFO ordering.
-                job_controls.submit(respond, packet)
+                LIFECYCLE.submit("job_controls", 1, respond, packet)
             else:
-                operations.submit(respond, packet)
+                LIFECYCLE.submit("operations", 1, respond, packet)
+    finally:
+        LIFECYCLE.shutdown()
 
 
 if __name__ == "__main__":

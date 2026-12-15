@@ -990,6 +990,30 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
         stop_ws.set()
 
 
+def parse_lora_log_diagnostics(log_path, offset=0):
+    """Inspect newly written ComfyUI log lines for unloaded LoRA keys."""
+    try:
+        with Path(log_path).open("r", encoding="utf-8", errors="replace") as stream:
+            if offset > 0:
+                stream.seek(offset)
+            text = stream.read()
+    except OSError:
+        return None
+    unloaded = []
+    for line in text.splitlines():
+        if "lora key not loaded" in line.lower():
+            _, _, key = line.partition(":")
+            key_text = key.strip() or line.strip()
+            unloaded.append(key_text)
+    if not unloaded:
+        return None
+    return {
+        "unloaded_key_count": len(unloaded),
+        "sample_unloaded_keys": unloaded[:8],
+        "has_audio_head_keys": any("audio_patch_proj" in k or "audio_out" in k for k in unloaded),
+    }
+
+
 def render(config, checkout, executable, run_root, device, setup_deadline, deadline):
     workflows = render_workflows(config)
     port = local_port()
@@ -1033,7 +1057,13 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                     target = run_root / "input" / tail["file"]
                     prepare_media(executable, "tail", previous_output, target, deadline, start, end)
                     emit(config, "continuation_ready", start_frame=start, end_frame=end, **segment_fields)
+                log.flush()
+                log_offset = log_path.stat().st_size if log_path.is_file() else 0
                 source = render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline)
+                log.flush()
+                lora_diag = parse_lora_log_diagnostics(log_path, log_offset)
+                if lora_diag:
+                    segment_fields["lora_diagnostics"] = lora_diag
                 if mute:
                     silent = source.with_name(source.stem + "-muted.mp4")
                     prepare_media(executable, "mute", source, silent, deadline)

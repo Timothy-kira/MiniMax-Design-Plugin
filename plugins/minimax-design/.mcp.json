@@ -8,7 +8,6 @@
       "args": [
         "run",
         "--no-project",
-        "--no-python-downloads",
         "--python",
         ">=3.11",
         "python",

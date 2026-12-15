@@ -65,6 +65,8 @@ python -X utf8 -B scripts/separate_audio.py process --spec "<任务JSON路径>"
 
 ## 常见失败与处理
 
+- **BGM 默认响度不盖过人声 & 跨段自动对齐（工作流默认生效）**：在 `replace_bgm` 和 `mix_bgm` 模式下，只要未显式传入 `bgm_gain_db`，工具默认开启 `auto_align_bgm=true`：自动流式测量源片/人声有效门限响度，强制把新 BGM 压在人声之下至少 `bgm_headroom_db`（默认 `10.0 dB`），并把本目录/同 `bgm_loudness_group` 的首段 BGM 有效响度记入基线；后续同一集/同一组的第 2、3… 段音频会自动向首段 BGM 响度对齐（也可显式传 `reference_bgm_path` 或 `reference_bgm_db` 锚定），且始终保持 BGM 绝不大于人声。仅当用户明确要求自定义音量时才传 `bgm_gain_db` 覆盖。
+- **推理模型即时释放**：UVR 推理与硬件探针在 `try...finally` 内立即销毁会话并触发跨平台内存回收（Windows `EmptyWorkingSet` / Linux `malloc_trim`），不在后台常驻占内存。
 - **缺少依赖（`missing_dependencies`）**：MCP 进程本身不强依赖音频库，工作进程会自动扫描本机 Python 或 `MINIMAX_MEDIA_PYTHON`；若仍缺失，按 `dependency_guidance.install_command` 在对应解释器安装 `onnxruntime av numpy scipy soundfile`（或设置 `MINIMAX_MEDIA_PYTHON` 指向已有环境）。
 - **无音轨视频**：明确提示源文件不包含可用音频流，不会产生空文件。
 - **网络中断或下载损坏**：断点已保存在 `.part` 中，网络恢复后再次调用 `prepare_audio_separation_model(authorized=true)` 会自动从断点续传并切换备用镜像；若 SHA-256 校验不通过会自动删除损坏文件，绝不覆盖或留存假模型。

@@ -1,16 +1,36 @@
 """Transcribe local dialogue, with cached source-time results and optional review windows."""
 
 import argparse
+import ctypes
+import gc
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
 import math
+import os
 from pathlib import Path
 import shutil
+import sys
 from time import perf_counter
 
 from fast_media import ffmpeg, transcode
 from media_index import atomic_write, digest
+
+
+def _trim_process_memory():
+    """Release freed Whisper/CTranslate2 pages back to the OS immediately after inference."""
+    gc.collect()
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessWorkingSetSize(ctypes.c_void_p(k32.GetCurrentProcess()), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 SAMPLE_RATE = 16000
 CACHE_VERSION = 2
@@ -189,37 +209,45 @@ def transcribe(
         "recognize": 0,
     }
     results = {}
-    if any(hit is None for _, _, hit in entries):
-        import numpy as np
+    samples = None
+    recognizer = None
+    try:
+        if any(hit is None for _, _, hit in entries):
+            import numpy as np
 
-        decoded_at = perf_counter()
-        pcm = decode_audio(source, stream)
-        samples = np.frombuffer(pcm, dtype="<f4")
-        timings["decode"] = round(perf_counter() - decoded_at, 3)
-        loaded_at = perf_counter()
-        recognizer = load_model(model)
-        timings["load_model"] = round(perf_counter() - loaded_at, 3)
-    for window, path, hit in entries:
-        if hit is None:
-            began = perf_counter()
-            first, stop = window or (0, len(samples))
-            if window is not None and first >= len(samples):
-                raise ValueError("Review starts outside the decoded audio stream")
-            spoken_language = (
-                results[None]["language"] if window is not None else language
-            )
-            hit = recognize(
-                recognizer, samples, first, stop, spoken_language, beam_size
-            )
-            data = json.dumps(hit, ensure_ascii=False).encode()
-            atomic_write(path, data)
-            timings["recognize"] += perf_counter() - began
-            reused = False
-        else:
-            reused = True
-        results[window] = {**hit, "cache_hit": reused, "cache_path": str(path)}
-        if window is not None:
-            results[window]["window"] = [bound / SAMPLE_RATE for bound in window]
+            decoded_at = perf_counter()
+            pcm = decode_audio(source, stream)
+            samples = np.frombuffer(pcm, dtype="<f4")
+            timings["decode"] = round(perf_counter() - decoded_at, 3)
+            loaded_at = perf_counter()
+            recognizer = load_model(model)
+            timings["load_model"] = round(perf_counter() - loaded_at, 3)
+        for window, path, hit in entries:
+            if hit is None:
+                began = perf_counter()
+                first, stop = window or (0, len(samples))
+                if window is not None and first >= len(samples):
+                    raise ValueError("Review starts outside the decoded audio stream")
+                spoken_language = (
+                    results[None]["language"] if window is not None else language
+                )
+                hit = recognize(
+                    recognizer, samples, first, stop, spoken_language, beam_size
+                )
+                data = json.dumps(hit, ensure_ascii=False).encode()
+                atomic_write(path, data)
+                timings["recognize"] += perf_counter() - began
+                reused = False
+            else:
+                reused = True
+            results[window] = {**hit, "cache_hit": reused, "cache_path": str(path)}
+            if window is not None:
+                results[window]["window"] = [bound / SAMPLE_RATE for bound in window]
+    finally:
+        if recognizer is not None or samples is not None:
+            recognizer = None
+            samples = None
+            _trim_process_memory()
     timings["recognize"] = round(timings["recognize"], 3)
     timings["total"] = round(perf_counter() - started, 3)
     return {

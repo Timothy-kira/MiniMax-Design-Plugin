@@ -7,7 +7,16 @@ from pathlib import Path
 import sys
 
 from fast_media import call, ffmpeg
-from h3_edit_trim import FPS, FRAME_TICK, PICTURE_CODEC, audio_filter, media_receipt, probe_video, video_interval
+from h3_edit_trim import (
+    FPS,
+    FRAME_TICK,
+    PICTURE_CODEC,
+    audio_filter,
+    media_receipt,
+    picture_codec_args,
+    probe_video,
+    video_interval,
+)
 
 
 AUDIO_RATE = 48000
@@ -235,7 +244,7 @@ def concat_segments(segments, output, *, crossfade_ms=0, preserve_duration=False
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror", "-copyts", *inputs,
         "-filter_complex_threads", "4", "-filter_complex", ";".join(filters), "-map", "[picture]",
-        "-r", str(FPS), "-fps_mode", "cfr", *PICTURE_CODEC, *audio_args,
+        "-r", str(FPS), "-fps_mode", "cfr", *picture_codec_args([segment["source"] for segment in segments]), *audio_args,
         "-movflags", "+faststart", str(output),
     ])
     observed = probe_video(output)

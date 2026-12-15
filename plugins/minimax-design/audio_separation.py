@@ -989,13 +989,18 @@ def process_audio_bgm(
     harmonic_weight: float = 1.25,
     crossfade_seconds: float = 0.1,
     new_bgm_path: str | None = None,
-    bgm_gain_db: float = -12.0,
+    bgm_gain_db: float | None = None,
     voice_gain_db: float = 0.0,
     bgm_start: float = 0.0,
     bgm_fade_in: float = 0.5,
     bgm_fade_out: float = 1.0,
     bgm_loop: bool = True,
     bgm_region_only: bool = False,
+    auto_align_bgm: bool | None = None,
+    bgm_headroom_db: float = 10.0,
+    reference_bgm_path: str | None = None,
+    reference_bgm_db: float | None = None,
+    bgm_loudness_group: str | None = None,
 ) -> dict:
     """Unified workflow entry point for separate / remove_bgm / replace_bgm / mix_bgm / cancel."""
     if mode not in VALID_MODES:
@@ -1030,6 +1035,7 @@ def process_audio_bgm(
         or type(bgm_loop) is not bool
         or type(bgm_region_only) is not bool
         or type(separate_sfx) is not bool
+        or (auto_align_bgm is not None and type(auto_align_bgm) is not bool)
     ):
         raise ValueError("布尔参数类型无效")
     if num_threads is not None and (type(num_threads) is not int or not 1 <= num_threads <= 32):
@@ -1048,7 +1054,19 @@ def process_audio_bgm(
     sfx_gain = _validate_finite_num(sfx_gain, "sfx_gain", lo=0.0, hi=4.0)
     harmonic_weight = _validate_finite_num(harmonic_weight, "harmonic_weight", lo=0.1, hi=10.0)
     crossfade_seconds = _validate_finite_num(crossfade_seconds, "crossfade_seconds", lo=0.0, hi=5.0)
-    bgm_gain_db = _validate_finite_num(bgm_gain_db, "bgm_gain_db", lo=-60.0, hi=24.0)
+    explicit_bgm_gain = bgm_gain_db is not None
+    if explicit_bgm_gain:
+        bgm_gain_db = _validate_finite_num(bgm_gain_db, "bgm_gain_db", lo=-60.0, hi=24.0)
+    effective_auto_align = (not explicit_bgm_gain) if auto_align_bgm is None else auto_align_bgm
+    bgm_headroom_db = _validate_finite_num(bgm_headroom_db, "bgm_headroom_db", lo=0.0, hi=36.0)
+    if reference_bgm_db is not None:
+        reference_bgm_db = _validate_finite_num(reference_bgm_db, "reference_bgm_db", lo=-60.0, hi=0.0)
+    ref_bgm_path: Path | None = None
+    if reference_bgm_path is not None:
+        ref_bgm_path = Path(reference_bgm_path).expanduser()
+        if not ref_bgm_path.is_absolute() or not ref_bgm_path.is_file():
+            raise ValueError(f"reference_bgm_path 必须是已存在的绝对路径：{ref_bgm_path}")
+        ref_bgm_path = ref_bgm_path.resolve()
     voice_gain_db = _validate_finite_num(voice_gain_db, "voice_gain_db", lo=-60.0, hi=24.0)
     bgm_start = _validate_finite_num(bgm_start, "bgm_start", lo=0.0)
     bgm_fade_in = _validate_finite_num(bgm_fade_in, "bgm_fade_in", lo=0.0, hi=30.0)
@@ -1177,6 +1195,14 @@ def process_audio_bgm(
     eff_end = end if end is not None else total_dur
     region_dur = max(0.0, eff_end - eff_start) if total_dur > 0 else 0.0
 
+    target_anchor_dir = (out_video_path or out_audio_path or src_path).resolve().parent
+    loudness_group_key = (
+        bgm_loudness_group.strip()
+        if isinstance(bgm_loudness_group, str) and bgm_loudness_group.strip()
+        else os.path.normcase(str(target_anchor_dir))
+    )
+    baseline_file = audio_home() / "bgm-loudness-baselines.json"
+
     spec = {
         "mode": mode,
         "source": str(src_path),
@@ -1204,7 +1230,14 @@ def process_audio_bgm(
         "harmonic_weight": harmonic_weight,
         "crossfade_seconds": crossfade_seconds,
         "new_bgm_path": str(bgm_path) if bgm_path else None,
-        "bgm_gain_db": bgm_gain_db,
+        "bgm_gain_db": bgm_gain_db if explicit_bgm_gain else -12.0,
+        "bgm_gain_explicit": explicit_bgm_gain,
+        "auto_align_bgm": effective_auto_align,
+        "bgm_headroom_db": bgm_headroom_db,
+        "reference_bgm_path": str(ref_bgm_path) if ref_bgm_path else None,
+        "reference_bgm_db": reference_bgm_db,
+        "bgm_loudness_group": loudness_group_key,
+        "bgm_baseline_file": str(baseline_file),
         "voice_gain_db": voice_gain_db,
         "bgm_start": bgm_start,
         "bgm_fade_in": bgm_fade_in,

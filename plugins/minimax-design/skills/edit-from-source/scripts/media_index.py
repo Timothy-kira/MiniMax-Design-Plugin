@@ -181,10 +181,52 @@ def _read_record(path):
         return {}
 
 
+_WRITE_COUNTER = 0
+_PRUNE_INTERVAL = 32
+_SOURCE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_SOURCE_CACHE_MAX_FILES = 1024
+
+
+def _maybe_prune_cache(folder):
+    global _WRITE_COUNTER
+    _WRITE_COUNTER += 1
+    if _WRITE_COUNTER % _PRUNE_INTERVAL != 0:
+        return
+    try:
+        entries = []
+        total = 0
+        with os.scandir(folder) as scan:
+            for item in scan:
+                try:
+                    if not item.is_file(follow_symlinks=False):
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((st.st_mtime_ns, st.st_size, item.path))
+                total += st.st_size
+        if len(entries) <= _SOURCE_CACHE_MAX_FILES and total <= _SOURCE_CACHE_MAX_BYTES:
+            return
+        entries.sort()
+        count = len(entries)
+        for _, size, file_path in entries:
+            if count <= _SOURCE_CACHE_MAX_FILES and total <= _SOURCE_CACHE_MAX_BYTES:
+                break
+            try:
+                os.unlink(file_path)
+                total -= size
+                count -= 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 def _write_record(path, record):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, json.dumps(record).encode())
+        _maybe_prune_cache(path.parent)
     except OSError:
         # The cache is optional. A full digest or the computed color result stays valid.
         pass
@@ -304,7 +346,7 @@ def cached_metadata(source, probe_fn, cache=None):
         if not stamp[1] or not stamp[-1]:
             return probe_fn(source)
         signature = _signature(stream, stamp)
-    version = 1
+    version = 2
     record = Path(cache) / ("m-" + _key(source)[:24] + ".json")
     saved = _read_record(record)
     info = saved.get("metadata")

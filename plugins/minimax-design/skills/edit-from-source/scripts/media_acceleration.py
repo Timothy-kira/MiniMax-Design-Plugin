@@ -249,13 +249,132 @@ def _hardware(threads):
     }
 
 
-def build_routes(requested, workload, codec_options, threads):
+def _quantize_kbps(kbps):
+    """Snap VBV rate caps to clean tiers for stable caching and predictable sizing."""
+    tiers = (800, 1200, 1800, 2500, 3500, 5000, 7000, 9500, 13000, 18000)
+    for tier in tiers:
+        if kbps <= tier:
+            return tier
+    return tiers[-1]
+
+
+def probe_source_bitrate_bps(media, source=None, video_stream=None):
+    """Estimate the source video stream bitrate in bits/sec without extra decoding."""
+    if not isinstance(media, dict):
+        return None
+    streams = media.get("streams") or []
+    video = video_stream or next(
+        (s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")),
+        None,
+    )
+    if video:
+        raw = video.get("bit_rate")
+        try:
+            val = int(float(raw))
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    fmt = media.get("format") or {}
+    audio_bps = 0
+    has_audio = False
+    for stream in streams:
+        if stream.get("codec_type") == "audio":
+            has_audio = True
+            try:
+                ab = int(float(stream.get("bit_rate") or 0))
+                if ab > 0:
+                    audio_bps += ab
+            except (TypeError, ValueError):
+                pass
+    if has_audio and audio_bps == 0:
+        audio_bps = 192_000
+    total_bps = None
+    try:
+        raw_total = int(float(fmt.get("bit_rate") or 0))
+        if raw_total > 0:
+            total_bps = raw_total
+    except (TypeError, ValueError):
+        pass
+    if total_bps is None and source is not None:
+        try:
+            dur = float((video or {}).get("duration") or fmt.get("duration") or 0)
+            size_bytes = Path(source).stat().st_size
+            if math.isfinite(dur) and dur > 0 and size_bytes > 0:
+                total_bps = int(size_bytes * 8 / dur)
+        except (OSError, TypeError, ValueError):
+            pass
+    if total_bps is None or total_bps <= 0:
+        return None
+    return max(200_000, total_bps - min(audio_bps, total_bps // 2))
+
+
+def adapt_codec_options(name, base_options, workload, *, source_bitrate_bps=None, width=None, height=None):
+    """Keep high quality without bloating already-compressed web/AI video sources.
+
+    Camera originals (>= 16 Mbps), tiny test frames (< 100k px), or unknown-bitrate sources
+    keep the base studio options. Already-compressed real videos (< 16 Mbps) use quality-targeted
+    VBV rate control so encoders preserve crisp detail/subtitles without allocating 3-4x bits
+    to re-encode old noise.
+    """
+    if workload == "proxy" or source_bitrate_bps is None or source_bitrate_bps >= 16_000_000:
+        return list(base_options)
+    if width and height and (int(width) * int(height)) < 100_000:
+        return list(base_options)
+    is_sub = workload in SUBTITLE_WORKLOADS
+    headroom = 1.45 if is_sub else 1.25
+    floor_kbps = 1200 if is_sub else 800
+    raw_kbps = max(floor_kbps, round(source_bitrate_bps * headroom / 1000.0))
+    max_k = _quantize_kbps(min(18000, raw_kbps))
+    buf_k = max_k * 2
+    target_k = max(400, round(max_k * 0.85))
+    if name == "libx264":
+        return ["-preset", "fast", "-crf", "17" if is_sub else "18", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+    if name == "h264_amf":
+        return ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "18" if is_sub else "19",
+                "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+    if name == "h264_nvenc":
+        return ["-preset", "p5" if is_sub else "p4", "-tune", "hq", "-rc", "vbr",
+                "-cq", "18" if is_sub else "19", "-b:v", "0", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+    if name == "h264_qsv":
+        return ["-global_quality", "18" if is_sub else "19", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+    if name == "h264_videotoolbox":
+        return ["-q:v", "70" if is_sub else "65", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k", "-allow_sw", "0"]
+    if name == "h264_vaapi":
+        return ["-rc_mode", "VBR", "-b:v", f"{target_k}k", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+    return list(base_options)
+
+
+def _calibration_route_key(route):
+    """Mask dynamic VBV caps so one hardware calibration serves all compressed bitrate tiers."""
+    normalized = []
+    skip_next = False
+    for token in route.output_args:
+        if skip_next:
+            normalized.append("<vbv>")
+            skip_next = False
+            continue
+        normalized.append(token)
+        if token in {"-maxrate", "-bufsize"}:
+            skip_next = True
+    return {
+        "name": route.name,
+        "input_args": list(route.input_args),
+        "output_args": normalized,
+        "video_filter": route.video_filter,
+    }
+
+
+def build_routes(requested, workload, codec_options, threads, *, source_bitrate_bps=None, width=None, height=None):
     def make(name, decoder=(), devices=(), video_filter=""):
         options = codec_options[name]
         if workload == "proxy":
             options = PROXY_OPTIONS[name]
         elif workload in SUBTITLE_WORKLOADS:
             options = SUBTITLE_EXPORT_OPTIONS.get(name, options)
+        options = adapt_codec_options(
+            name, options, workload, source_bitrate_bps=source_bitrate_bps, width=width, height=height
+        )
         pixel_format = (
             "vaapi"
             if name == "h264_vaapi"
@@ -552,7 +671,7 @@ def calibrated_routes(
             stream.get("pix_fmt"),
             size,
             length,
-            [vars(route) for route in routes],
+            [_calibration_route_key(route) for route in routes],
         ]
         if workload in SUBTITLE_WORKLOADS:
             key.append(subtitle_filter("sample.ass"))

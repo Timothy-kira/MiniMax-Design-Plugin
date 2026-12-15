@@ -1,25 +1,9 @@
-"""Compute tool schemas and implementations, loaded on discovery or use."""
+"""Compute tool schemas and implementations, loaded lazily on first use."""
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import audio_library
-import audio_separation
-import cleanup_tools
-import colab_workflow
-import controller
-import device_import
-import device_import_jobs
-import editorial_tools
-import episode_index
-import h3_posts
-import local_assets
-import media_tools
-import design_bridge
-import prompt_bindings
-import relax_dependency
-import series_cleanup
-from runtime_remote import SEGMENT_ID
 from read_tools import BATCHABLE, LOCAL_READS
+from runtime_lifecycle import lazy
 
 STR = {"type": "string"}
 BOOL = {"type": "boolean"}
@@ -51,13 +35,20 @@ MUSIC_ICON = {
     "oneOf": [{"required": ["y"]}, {"required": ["lyric_center_y"]}],
     "additionalProperties": False,
 }
-CLI_TRANSPORT = {"type": "string", "enum": list(controller.CLI_TRANSPORTS)}
-QUEUE_HOOK = {"type": "string", "enum": list(controller.QUEUE_HOOK_MODES)}
+CLI_TRANSPORT = {"type": "string", "enum": ["auto", "native", "configured"]}
+QUEUE_HOOK = {"type": "string", "enum": ["events", "notify", "off"]}
+RUNTIME_SHAPES_ENUM = ["auto", "standard", "high_mem"]
+GPU_MEMORY_ENUM = ["G4", "H100", "A100", "L4", "T4"]
+AUDIO_KINDS_ENUM = ["bgm", "sfx"]
+SEGMENT_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
 TEXT_LIST = {"type": "array", "items": STR}
 FINGERPRINT = {"enum": ["strict", "trusted-local"]}
 OBJECT_LIST = {"type": "array", "items": DICT}
 WATCH_PHASES = {"type": "array", "minItems": 1, "uniqueItems": True,
-                "items": {"type": "string", "enum": list(controller.WATCH_PHASES)}}
+                "items": {"type": "string", "enum": [
+                    "awaiting_generation", "review_pending", "cleanup_pending",
+                    "failed", "completed", "cancelled",
+                ]}}
 
 
 def mapping(value):
@@ -76,32 +67,32 @@ def expose(name, handler, description, properties=None, required=()):
         TOOLS[name][1]["annotations"] = {"readOnlyHint": True}
 
 
-expose("relax_dependency_status", relax_dependency.dependency_status,
+expose("relax_dependency_status", lazy("relax_dependency", "dependency_status", "colab"),
        "Read the paired Relax Agent version, local installation and next action for this host. No network or installation.")
-expose("setup_relax_dependency", relax_dependency.setup_relax_dependency,
+expose("setup_relax_dependency", lazy("relax_dependency", "setup_relax_dependency", "colab"),
        "Ensure the paired Relax Agent version for Colab. Existing older versions update automatically. When a fresh installation needs authorization, ask the user with the host questionnaire and pass authorized=true only after a positive response.",
        {"authorized": BOOL})
-expose("doctor", controller.doctor, "Check the local Colab transport, login and runtime configuration without starting cloud compute. Live checks use the selected cli_transport.",
+expose("doctor", lazy("controller", "doctor", "colab"), "Check the local Colab transport, login and runtime configuration without starting cloud compute. Live checks use the selected cli_transport.",
        {"name": STR, "live": BOOL, "cli_transport": CLI_TRANSPORT})
-expose("check_colab_cli_update", controller.check_cli_update, "Check the upstream official Colab CLI release and validate the best available version without allocating compute.",
+expose("check_colab_cli_update", lazy("controller", "check_cli_update", "colab"), "Check the upstream official Colab CLI release and validate the best available version without allocating compute.",
        {"name": STR, "cli_transport": CLI_TRANSPORT})
-expose("configure_runtime", controller.configure_runtime, "Read or update local-only runtime settings, including preferred GPUs and optional pre-mounted caches.",
+expose("configure_runtime", lazy("controller", "configure_runtime", "colab"), "Read or update local-only runtime settings, including preferred GPUs and optional pre-mounted caches.",
        {"gpus": {"type": "array", "items": STR},
         "cache_dir": STR, "drive_cache_relative": STR, "wheelhouse": STR, "offline": BOOL, "asset_workers": INT,
         "design_executable": STR, "queue_hook": QUEUE_HOOK})
-expose("colab_accounts", controller.account, "List, add, sign in, verify, select, rename or remove saved Colab accounts, or read usage. Use ADC file paths only; auth returns the official interactive sign-in command.",
+expose("colab_accounts", lazy("controller", "account", "colab"), "List, add, sign in, verify, select, rename or remove saved Colab accounts, or read usage. Use ADC file paths only; auth returns the official interactive sign-in command.",
        {"action": {"type": "string", "enum": ["list", "add", "auth", "verify", "use", "rename", "remove", "usage"]},
         "name": STR, "new_name": STR, "expected_email": STR, "credential_file": STR, "config_path": STR,
         "transport": {"enum": ["wsl", "native"]}, "cli_transport": CLI_TRANSPORT, "distribution": STR, "executable": STR})
-expose("list_cards", controller.list_cards, "List available Colab model cards, weight variants and LoRAs.")
-expose("register_card", controller.register_card, "Install a user-supplied local model-card JSON. No GPU is allocated.",
+expose("list_cards", lazy("controller", "list_cards", "colab"), "List available Colab model cards, weight variants and LoRAs.")
+expose("register_card", lazy("controller", "register_card", "colab"), "Install a user-supplied local model-card JSON. No GPU is allocated.",
        {"path": STR, "replace": BOOL}, ["path"])
-expose("list_loras", controller.list_loras, "List independently registered LoRAs with their compatible model cards and active variants.")
-expose("register_lora", controller.register_lora, "Register a local or Hugging Face safetensors LoRA independently of an existing native H3 model card. Explicitly select compatible variants. No GPU is allocated and remote weights are not downloaded.",
+expose("list_loras", lazy("controller", "list_loras", "colab"), "List independently registered LoRAs with their compatible model cards and active variants.")
+expose("register_lora", lazy("controller", "register_lora", "colab"), "Register a local or Hugging Face safetensors LoRA independently of an existing native H3 model card. Explicitly select compatible variants. No GPU is allocated and remote weights are not downloaded.",
        {"card_id": STR, "lora_id": STR, "variants": {"type": "array", "items": STR}, "replace": BOOL,
         "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "steps": INT},
        ["card_id", "lora_id", "variants"])
-expose("plan_video", controller.plan_video,
+expose("plan_video", lazy("controller", "plan_video", "colab"),
        "Freeze a local plan with assets, LoRAs and GPU candidates. Choose h3-r2v-1080 for experimental native "
        "1920x1080 landscape delivery with image_1 through image_9 and optional audio_1 through audio_3 references. "
        "Native H3 defaults to three takes per clip in one GPU session; set takes=1 or takes=2 to override. "
@@ -110,87 +101,93 @@ expose("plan_video", controller.plan_video,
        "Each continuous take runs its own ordered sequence. cli_transport supports configured, native, and auto. "
        "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
-        "runtime_shape": {"type": "string", "enum": list(controller.RUNTIME_SHAPES)},
+        "runtime_shape": {"type": "string", "enum": RUNTIME_SHAPES_ENUM},
         "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
         "continuation": {"type": "string", "enum": ["independent", "previous_tail"]},
         "prompt": STR, "width": INT, "height": INT, "seconds": NUM, "seed": INT,
         "takes": {"type": "integer", "minimum": 1, "maximum": 3},
         "segments": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
-            "type": "object", "properties": {"id": {"type": "string", "pattern": SEGMENT_ID.pattern},
+            "type": "object", "properties": {"id": {"type": "string", "pattern": SEGMENT_ID_PATTERN},
                                               "prompt": STR, "seconds": NUM, "seed": INT},
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
-        "gpus": {"type": "array", "items": {"type": "string", "enum": list(controller.GPU_MEMORY)}},
+        "gpus": {"type": "array", "items": {"type": "string", "enum": GPU_MEMORY_ENUM}},
         "variant": STR, "loras": mapping(NUM), "references": mapping(STR),
         "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
                                       "required": ["project_id", "version_id"], "additionalProperties": False}),
         "bindings": DICT, "steps": INT,
+        "sampler": {"type": "string", "enum": ["res_multistep", "euler", "euler_ancestral", "uni_pc"]},
+        "scheduler": {"type": "string", "enum": ["simple", "beta", "normal", "sgm_uniform"]},
+        "ref_image_size": {"type": "string", "enum": ["match", "max"]},
+        "shift_video": NUM, "shift_audio": NUM,
         "preflight_only": BOOL, "hold_for_generation": BOOL, "queue_hook": QUEUE_HOOK,
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
-expose("start_video", controller.start_video, "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
+expose("start_video", lazy("controller", "start_video", "colab"), "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
-expose("video_status", controller.status, "Read the local persisted status, release receipt and verified paths, including already downloaded segments of an unfinished batch.",
+expose("video_status", lazy("controller", "status", "colab"), "Read the local persisted status, release receipt and verified paths, including already downloaded segments of an unfinished batch.",
        {"job_id": STR}, ["job_id"])
-expose("colab_overview", colab_workflow.colab_overview,
+expose("colab_overview", lazy("colab_workflow", "colab_overview", "colab"),
        "Read local Relax readiness, account verification, model cards, LoRAs, cache settings and recent handoffs together. Does not contact Colab.",
        {"limit": INT})
-expose("job_report", colab_workflow.job_report,
+expose("job_report", lazy("colab_workflow", "job_report", "colab"),
        "Report download receipts and verified provider release evidence separately. Rehash originals only when verify_outputs is requested.",
        {"job_id": STR, "verify_outputs": BOOL}, ["job_id"])
-expose("prepare_video_watch", controller.prepare_video_watch,
+expose("prepare_video_watch", lazy("controller", "prepare_video_watch", "colab"),
        "Prepare native current-chat notifications for selected video job phases using Relax Agent. "
        "Pass the returned watch_id and config SHA to the host's kaggle_stage_watch start action.",
        {"job_id": STR, "watch_id": STR, "thread_id": STR, "authorization_receipt": STR,
         "phases": WATCH_PHASES,
         "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
        ["job_id", "watch_id", "thread_id", "authorization_receipt", "phases"])
-expose("authorize_video_watch", colab_workflow.authorize_video_watch,
+expose("authorize_video_watch", lazy("colab_workflow", "authorize_video_watch", "colab"),
        "Record an explicit human grant for this exact host thread and freeze the watch. Use the user's actual words. Does not start or deliver the watch.",
        {"job_id": STR, "watch_id": STR, "thread_id": STR, "phases": WATCH_PHASES, "user_request": STR,
         "authorization_source": {"enum": ["user_message", "questionnaire"]},
         "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
        ["job_id", "watch_id", "thread_id", "phases", "user_request", "authorization_source"])
-expose("trim_segment_to_edit_frames", h3_posts.trim_segment_to_edit_frames,
+expose("trim_segment_to_edit_frames", lazy("h3_posts", "trim_segment_to_edit_frames", "edit"),
        "Render one exact H3 segment from its verified original and frozen edit_frames into a new MP4 with a local edit receipt.",
        {"job_id": STR, "segment_id": STR, "take": INT, "output": STR}, ["job_id", "segment_id", "output"])
-expose("concat_segments", h3_posts.concat_segments,
+expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
        "Join verified originals from one H3 take in frozen or explicitly supplied order. Returns exact edits, audio checks and seam measurements.",
        {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
-expose("cancel_video", controller.cancel_video, "Cancel one owned run and release its exact Colab session.",
+expose("cancel_video", lazy("controller", "cancel_video", "colab"), "Cancel one owned run and release its exact Colab session.",
        {"job_id": STR}, ["job_id"])
-expose("audit_video_claims", controller.audit_video_claims,
+expose("audit_video_claims", lazy("controller", "audit_video_claims", "colab"),
        "Inspect local Colab capacity and terminal jobs with still-active claims for one saved plan.",
        {"job_id": STR}, ["job_id"])
-expose("reconcile_video_claim", controller.reconcile_video_claim,
+expose("reconcile_video_claim", lazy("controller", "reconcile_video_claim", "colab"),
        "Reconcile the exact terminal job's internal claim after a fresh Colab absence check. Never stops a session.",
        {"job_id": STR, "claim_id": STR, "confirm": BOOL}, ["job_id", "claim_id", "confirm"])
-expose("review_runtime", controller.review_runtime, "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
+expose("review_runtime", lazy("controller", "review_runtime", "colab"), "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
        {"job_id": STR, "action": {"type": "string", "enum": ["inspect", "keep", "release"]}, "reason": STR},
        ["job_id", "action"])
-expose("resume_video", controller.resume_video, "Submit a frozen plan after retained setup, or resume the exact approved plan after a verified pre-dispatch disconnect.",
+expose("resume_video", lazy("controller", "resume_video", "colab"), "Submit a frozen plan after retained setup, or resume the exact approved plan after a verified pre-dispatch disconnect.",
        {"job_id": STR, "plan_job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL},
        ["job_id", "plan_job_id", "plan_sha256", "authorize_cloud"])
-expose("retry_cleanup", controller.retry_cleanup, "Recover and release the exact owned session from an unresolved or interrupted job.",
+expose("retry_cleanup", lazy("controller", "retry_cleanup", "colab"), "Recover and release the exact owned session from an unresolved or interrupted job.",
        {"job_id": STR}, ["job_id"])
-expose("design_projects", design_bridge.list_projects, "Read the local MiniMax Design project list.")
-expose("ensure_design", design_bridge.ensure_design, "Start the installed local MiniMax Design app when needed, wait for its MCP, and verify list_projects.")
-expose("list_task_handoffs", design_bridge.list_handoffs,
+expose("design_projects", lazy("design_bridge", "list_projects", "design"), "Read the local MiniMax Design project list.")
+expose("ensure_design", lazy("design_bridge", "ensure_design", "design"),
+       "Start the installed local MiniMax Design app when needed, wait for its MCP, verify list_projects, and optionally open/switch to a target project by project_id or project_name.",
+       {"project_id": STR, "project_name": STR})
+expose("list_task_handoffs", lazy("design_bridge", "list_handoffs", "design"),
        "Find recent Design handoffs and Colab jobs from any MCP client using the same local state directory.",
        {"limit": INT})
-expose("design_asset_search", design_bridge.design_asset_search,
+expose("design_asset_search", lazy("design_bridge", "design_asset_search", "design"),
        "Search compositions and their member names in one Design project. Keep filters unchanged when following nextCursor.",
        {"project_id": STR, "text": STR, "type": STR, "attributes": mapping(STR),
         "lifecycle": {"type": "array", "items": {"enum": ["active", "archived", "deleted"]}},
         "order": {"type": "object", "properties": {"by": {"enum": ["createdAt", "updatedAt", "position"]},
                   "direction": {"enum": ["asc", "desc"]}}, "required": ["by", "direction"]},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR}, ["project_id"])
-expose("design_asset_members", design_bridge.design_asset_members,
+expose("design_asset_members", lazy("design_bridge", "design_asset_members", "design"),
        "Read composition members in one project, batching native reads, following member cursors and preserving per-item results in input order.",
        {"project_id": STR, "composition_ids": TEXT_LIST}, ["project_id", "composition_ids"])
-expose("probe_edit_media", media_tools.probe_edit_media,
+expose("probe_edit_media", lazy("media_tools", "probe_edit_media", "edit"),
        "Read a local media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
        "without modifying it. Accepts an absolute path. Uses PyAV when ffprobe is unavailable.",
        {"source": STR}, ["source"])
-expose("align_edit_timeline", media_tools.align_timeline,
+expose("align_edit_timeline", lazy("media_tools", "align_timeline", "edit"),
        "Reuse approved local dialogue and BGM timings on another cut of the same source. "
        "Uses original media, edit cuts, and optionally an existing clip match. "
        "Follow-picture keeps source music phase. Continuous keeps the music bed playing through cuts. "
@@ -199,7 +196,7 @@ expose("align_edit_timeline", media_tools.align_timeline,
         "captions": mapping(STR), "matched_source": STR, "matched_receipt": STR,
         "music_mode": {"enum": ["follow-picture", "continuous"]},
         "music_projects": {"type": "array", "items": STR}, "output": STR}, ["project"])
-expose("extract_edit_dialogue", media_tools.extract_dialogue,
+expose("extract_edit_dialogue", lazy("media_tools", "extract_dialogue", "edit"),
        "Transcribe local original audio using an existing faster-whisper model, with cached source timings. "
        "Use a Markdown script or storyboard for dialogue text and search windows. "
        "Returns a draft and discrepancies for review before subtitle approval.",
@@ -207,11 +204,11 @@ expose("extract_edit_dialogue", media_tools.extract_dialogue,
         "language": STR, "review": {"type": "array", "items": {"type": "array", "minItems": 2,
                                                     "maxItems": 2, "items": NUM}}},
        ["source", "model", "cache"])
-expose("match_edit_clip", media_tools.match_clip,
+expose("match_edit_clip", lazy("media_tools", "match_clip", "edit"),
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
        {"source": STR, "clip": STR, "receipt": STR}, ["source", "clip", "receipt"])
-expose("export_video_screenshots", media_tools.export_video_screenshots,
+expose("export_video_screenshots", lazy("media_tools", "export_video_screenshots", "edit"),
        "Export native-resolution lossless PNG screenshots from a local video. Provide either zero-based original "
        "frame numbers or seconds from the first displayed picture. Frames export directly; times return neighboring "
        "candidates with original frame numbers and presentation times for visual review; select a frame and call again. "
@@ -224,7 +221,7 @@ expose("export_video_screenshots", media_tools.export_video_screenshots,
         "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT,
         "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840}, "accurate_preview": BOOL,
         "bit_depth": {"type": "integer", "enum": [8, 16]}}, ["source", "directory"])
-expose("preview_rough_cut", media_tools.preview_rough_cut,
+expose("preview_rough_cut", lazy("media_tools", "preview_rough_cut", "edit"),
        "Export every original presentation frame in two windows around approximate cut points in seconds. "
        "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "
        "to a separate local edit directory. Show the frames to the user for selection. Verified DJI Pocket 4 D-Log "
@@ -236,96 +233,102 @@ expose("preview_rough_cut", media_tools.preview_rough_cut,
         "width": {"type": "integer", "minimum": 64, "maximum": 1920},
         "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT, "accurate_preview": BOOL},
        ["source", "edit_directory", "start", "end"])
-expose("probe_edit_color", media_tools.probe_edit_color,
+expose("probe_edit_color", lazy("media_tools", "probe_edit_color", "edit"),
        "Read the original file's capture color mode. Recognizes verified DJI Pocket 4 firmware and its metadata "
        "signatures; unverified files return unknown. Does not edit or export media.",
        {"source": STR}, ["source"])
-expose("render_edit_segment", media_tools.render_edit_segment,
+expose("render_edit_segment", lazy("media_tools", "render_edit_segment", "edit"),
        "Render one silent picture segment from an original before assembling a mixed edit. "
        "Automatically restore verified D-Log with the matched local LUT before encoding; normal, unknown, "
        "and previously rendered sources keep their color. Set auto_dlog=false to preserve the recording color "
        "or pass an explicit matching .cube for other confirmed Log sources. Mix the original audio separately.",
        {"source": STR, "output": STR, "start": NUM, "duration": NUM, "cache": STR, "encoder": STR,
         "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT}, ["source", "output"])
-expose("confirm_rough_cut", media_tools.confirm_rough_cut,
+expose("concat_edit_videos", lazy("media_tools", "concat_edit_videos", "edit"),
+       "Join two or more local MP4 clips with zero re-encoding when compatible, or automatically re-encode ONLY "
+       "mismatched clip(s) (e.g. different H.264 profile/level/SPS-PPS or invalid color=0 tags) to match the untouched "
+       "anchor clip while preventing file-size bloat and verifying total decoded frames.",
+       {"sources": TEXT_LIST, "output": STR, "anchor_index": INT, "encoder": STR},
+       ["sources", "output"])
+expose("confirm_rough_cut", lazy("media_tools", "confirm_rough_cut", "edit"),
        "After the user selects frame numbers from both rough-cut review windows, record their exact request "
        "and render a new local MP4 with the original audio. Both selected frames are retained. "
        "Writes an edit project bound to the original SHA-256.",
        {"receipt": STR, "start_frame": INT, "end_frame": INT, "user_request": STR, "fingerprint": FINGERPRINT},
        ["receipt", "start_frame", "end_frame", "user_request"])
-expose("upsert_audio_assets", audio_library.upsert_audio_assets,
+expose("upsert_audio_assets", lazy("audio_library", "upsert_audio_assets", "edit"),
        "Register existing local BGM and sound effects in an edit-audio-library.json file. "
        "Each asset needs an absolute path and kind (bgm or sfx), with optional title, artist, origin, tags and absolute stream index. "
        "Record where the file came from as origin when known. No media files are copied or moved.",
        {"index": STR, "assets": {"type": "array", "minItems": 1, "items": {
-           "type": "object", "properties": {"path": STR, "kind": {"enum": list(audio_library.KINDS)},
+           "type": "object", "properties": {"path": STR, "kind": {"enum": AUDIO_KINDS_ENUM},
                "title": {"type": ["string", "null"]}, "artist": {"type": ["string", "null"]},
                "origin": {"type": ["string", "null"]}, "tags": TEXT_LIST, "stream": INT},
            "required": ["path", "kind"], "additionalProperties": False}}}, ["index", "assets"])
-expose("find_audio_assets", audio_library.find_audio_assets,
+expose("find_audio_assets", lazy("audio_library", "find_audio_assets", "edit"),
        "Search a local audio library by kind, text or exact tags. Use the asset ID to verify its file hash "
        "and obtain a source record for edit-project.json. Reports missing or changed files.",
-       {"index": STR, "kind": {"enum": list(audio_library.KINDS)}, "query": STR, "tags": TEXT_LIST,
+       {"index": STR, "kind": {"enum": AUDIO_KINDS_ENUM}, "query": STR, "tags": TEXT_LIST,
         "asset_id": STR, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
         "offset": {"type": "integer", "minimum": 0}}, ["index"])
-expose("episode_cleanup", cleanup_tools.episode_cleanup,
+expose("episode_cleanup", lazy("cleanup_tools", "episode_cleanup", "edit"),
        "List or preview registered episode intermediate cleanup. Apply only for the user's chosen final, its preview ID and explicit confirmation.",
        {"project": STR, "action": {"enum": ["list", "preview", "apply"]}, "final": STR,
         "preview_id": STR, "confirm": BOOL}, ["project"])
-expose("series_index", episode_index.series_index,
+expose("series_index", lazy("episode_index", "series_index", "edit"),
        "Read a local series index. Find an episode or its registered script/project, surrounding episodes, season files, and adjacent seasons without moving cleanup progress.",
        {"index": STR, "episode": STR, "season": INT, "before": INT, "after": INT,
         "kind": {"enum": ["regular", "special"]}, "query": STR, "file_kind": STR}, ["index"])
-expose("upsert_series_episode", episode_index.upsert_series_episode,
+expose("upsert_series_episode", lazy("episode_index", "upsert_series_episode", "edit"),
        "Register or update one episode, its story order and linked files. IDs are stable. Omit unconfirmed season numbers or set position_confirmed=false when order is uncertain.",
        {"index": STR, "episode": DICT}, ["index", "episode"])
-expose("series_cleanup", series_cleanup.series_cleanup,
+expose("series_cleanup", lazy("series_cleanup", "series_cleanup", "edit"),
        "Preview or schedule approved intermediate-only cleanup, or advance the regular editing cursor when the next episode actually starts. Reads are side-effect free. Schedule requires the user's explicit approval of the exact preview and final. Advance executes only due scheduled previews.",
        {"index": STR, "action": {"enum": ["status", "preview", "schedule", "advance", "cancel"]},
         "episode": STR, "final": STR, "preview_id": STR, "user_request": STR, "confirm": BOOL}, ["index"])
-expose("split_storyboard", editorial_tools.split_storyboard,
+expose("split_storyboard", lazy("editorial_tools", "split_storyboard", "editorial"),
        "Split a structured storyboard at absolute millisecond cuts. Preserve original text and IDs; convert shot and event intervals into the segment's clock.",
        {"mother": DICT, "cuts": {"type": "array", "items": INT}}, ["mother", "cuts"])
-expose("verify_split", editorial_tools.verify_split,
+expose("verify_split", lazy("editorial_tools", "verify_split", "editorial"),
        "Compare independent storyboard segments with the canonical split of the current mother storyboard and report changed or missing segments.",
        {"mother": DICT, "cuts": {"type": "array", "items": INT}, "segments": OBJECT_LIST},
        ["mother", "cuts", "segments"])
-expose("sync_storyboard_splits", editorial_tools.sync_storyboard_splits,
+expose("sync_storyboard_splits", lazy("editorial_tools", "sync_storyboard_splits", "editorial"),
        "Rebuild all named timeline layouts from the same reviewed mother storyboard, keeping a common fingerprint.",
        {"mother": DICT, "layouts": mapping({"type": "array", "items": INT})}, ["mother", "layouts"])
-expose("sync_markdown_storyboard", editorial_tools.sync_markdown_storyboard,
+expose("sync_markdown_storyboard", lazy("editorial_tools", "sync_markdown_storyboard", "editorial"),
        "Verify or synchronize matching timed rows across a Markdown mother storyboard and its segments. "
        "Each segment has an absolute path, a zero-based mother section and a section-relative start_ms. "
        "Preview exact edits before applying their preview_sha256.",
        {"mother": STR, "segments": OBJECT_LIST, "edits": OBJECT_LIST, "preview_sha256": STR},
        ["mother", "segments"])
-expose("propose_prompt_patches", editorial_tools.propose_prompt_patches,
+expose("propose_prompt_patches", lazy("editorial_tools", "propose_prompt_patches", "editorial"),
        "Save identified minimal prompt replacements against the exact current source. Does not edit it.",
        {"source": STR, "proposals": OBJECT_LIST}, ["source", "proposals"])
-expose("approve_prompt_patches", editorial_tools.approve_prompt_patches,
+expose("approve_prompt_patches", lazy("editorial_tools", "approve_prompt_patches", "editorial"),
        "Record the exact human approval and selected proposal item IDs.",
        {"proposal_id": STR, "approved_ids": TEXT_LIST, "user_request": STR},
        ["proposal_id", "approved_ids", "user_request"])
-expose("apply_prompt_patches", editorial_tools.apply_prompt_patches,
+expose("apply_prompt_patches", lazy("editorial_tools", "apply_prompt_patches", "editorial"),
        "Apply recorded approved changes only to a new file, after rechecking the source fingerprint.",
        {"proposal_id": STR, "output": STR}, ["proposal_id", "output"])
-expose("review_dialogue_draft", editorial_tools.review_dialogue_draft,
+expose("review_dialogue_draft", lazy("editorial_tools", "review_dialogue_draft", "editorial"),
        "Identify draft dialogue discrepancies and return a fingerprint for explicit review decisions.",
        {"draft": STR}, ["draft"])
-expose("approve_dialogue_draft", editorial_tools.approve_dialogue_draft,
+expose("approve_dialogue_draft", lazy("editorial_tools", "approve_dialogue_draft", "editorial"),
        "Write approved dialogue cue data after the user resolves the reported discrepancy IDs.",
        {"draft": STR, "review_sha256": STR, "decisions": OBJECT_LIST, "user_request": STR, "output": STR},
        ["draft", "review_sha256", "decisions", "user_request", "output"])
-expose("approve_subtitle_export", editorial_tools.approve_subtitle_export,
+expose("approve_subtitle_export", lazy("editorial_tools", "approve_subtitle_export", "editorial"),
        "Record human approval of this exact ASS file, source video, and optional music icon after preview review.",
        {"source": STR, "ass": STR, "user_request": STR, "output": STR, "dialogue_approval": STR,
         "music_icon": MUSIC_ICON},
        ["source", "ass", "user_request", "output"])
-expose("burn_approved_subtitles", editorial_tools.burn_approved_subtitles,
+expose("burn_approved_subtitles", lazy("editorial_tools", "burn_approved_subtitles", "edit"),
        "Verify the approved ASS, source and optional music icon, then burn the approved overlays into a new MP4.",
        {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT},
        ["source", "ass", "approval", "output"])
-expose("export_edit_subtitles", media_tools.export_subtitles,
+expose("export_edit_subtitles", lazy("media_tools", "export_subtitles", "edit"),
        "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles. "
        "Keep the original audio stream and record the request separately from exact-text approval. "
        "An optional standalone music note can appear during multiple windows without a song title.",
@@ -333,12 +336,12 @@ expose("export_edit_subtitles", media_tools.export_subtitles,
         "music_icon": MUSIC_ICON},
        ["source", "ass", "output", "user_request"])
 
-expose("scan_device_media", device_import.scan_device_media,
+expose("scan_device_media", lazy("device_import", "scan_device_media", "device"),
        "Read an explicit mounted camera, card or media directory. List supported originals, sizes, "
        "and date totals before choosing what to import. Pass dates as YYYY-MM-DD to narrow results. "
        "Does not copy or modify media.",
        {"source": STR, "dates": TEXT_LIST}, ["source"])
-expose("import_device_media", device_import.import_device_media,
+expose("import_device_media", lazy("device_import", "import_device_media", "device"),
        "Copy original media from an explicit mounted camera, card or media folder to a local project folder. "
        "Recursively find media and skip exact copies already in the destination or imported earlier in the batch. "
        "Specify a device label to group under destination/device/原片/YYYY-MM-DD and create a sibling 剪辑 directory. "
@@ -348,35 +351,35 @@ expose("import_device_media", device_import.import_device_media,
        "Use an MCP progress token to receive per-file updates. Returns local paths and leaves originals intact.",
        {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
         "pipeline": BOOL}, ["source", "destination"])
-expose("start_device_import", device_import_jobs.start_device_import,
+expose("start_device_import", lazy("device_import_jobs", "start_device_import", "device"),
        "Start a detached, resumable local copy from a mounted camera, card or media directory. "
        "Returns a job ID immediately. Defaults to a bounded transfer pipeline. "
        "Use device_import_status for progress; the job survives the MCP connection ending.",
        {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
         "pipeline": BOOL}, ["source", "destination"])
-expose("device_import_status", device_import_jobs.device_import_status,
+expose("device_import_status", lazy("device_import_jobs", "device_import_status", "device"),
        "Read a local import's durable progress and events. Pass the previous next_cursor as since to read newer events.",
        {"job_id": STR, "since": {"type": "integer", "minimum": 0}}, ["job_id"])
-expose("cancel_device_import", device_import_jobs.cancel_device_import,
+expose("cancel_device_import", lazy("device_import_jobs", "cancel_device_import", "device"),
        "Request a local device import to stop. Verified files already published are kept for resume.",
        {"job_id": STR}, ["job_id"])
-expose("resume_device_import", device_import_jobs.resume_device_import,
+expose("resume_device_import", lazy("device_import_jobs", "resume_device_import", "device"),
        "Continue a cancelled, failed or interrupted local import using its saved selection and verified file receipts.",
        {"job_id": STR}, ["job_id"])
-expose("remove_device_import_job", device_import_jobs.remove_device_import_job,
+expose("remove_device_import_job", lazy("device_import_jobs", "remove_device_import_job", "device"),
        "Remove the local control state of a terminal device import. Published media is kept.",
        {"job_id": STR}, ["job_id"])
-expose("find_local_assets", local_assets.search,
+expose("find_local_assets", lazy("local_assets", "search", "edit"),
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
        "Use scanned_at/refresh_recommended to assess freshness. Raise scan budgets for large roots or select a subfolder. "
        "Use refresh after filesystem changes, and follow nextCursor with the same root and prefix.",
        {"root": STR, "prefix": STR, "refresh": BOOL, "limit": {"type": "integer", "minimum": 1, "maximum": 50},
         "cursor": STR, "max_entries": {"type": "integer", "minimum": 1},
         "scan_timeout_seconds": {"type": "integer", "minimum": 1}}, ["root"])
-expose("clear_local_asset_index", local_assets.clear_index,
+expose("clear_local_asset_index", lazy("local_assets", "clear_index", "edit"),
        "Reclaim the plugin's rebuildable local index for one directory. Original assets stay in place. "
        "The next search without a cursor rebuilds the inventory.", {"root": STR}, ["root"])
-expose("find_design_tasks", design_bridge.project_tasks,
+expose("find_design_tasks", lazy("design_bridge", "project_tasks", "design"),
        "Read tasks in one Design project; pass nextCursor unchanged with the same filters.",
        {"project_id": STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR,
         "status": {"type": "array", "items": {"enum": ["accepted", "running", "waiting_user", "unknown",
@@ -384,30 +387,37 @@ expose("find_design_tasks", design_bridge.project_tasks,
         "operation": {"type": "array", "items": {"enum": ["generate_image", "generate_video",
                                                           "generate_speech", "generate_music"]}},
         "resource_id": STR, "composition_id": STR}, ["project_id"])
-expose("continue_design_task", design_bridge.continue_task,
+expose("continue_design_task", lazy("design_bridge", "continue_task", "design"),
        "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
        {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
-expose("recover_design_task", design_bridge.recover_design_task,
+expose("recover_design_task", lazy("design_bridge", "recover_design_task", "design"),
        "Verify and record one exact Design task by ID or by the original session plus tool call or user message. Return ambiguous candidates without recording them.",
        {"project_id": STR, "task_id": STR, "session_id": STR, "tool_use_id": STR, "user_message_id": STR},
        ["project_id"])
-expose("place_design_asset", design_bridge.place_design_asset,
+expose("place_design_asset", lazy("design_bridge", "place_design_asset", "design"),
        "Place a confirmed current Design asset version in an existing composition by reference, without copying its file. "
        "Retry an unknown result with the same arguments.",
        {"project_id": STR, "composition_id": STR, "version_id": STR, "role": STR},
        ["project_id", "composition_id", "version_id", "role"])
-expose("read_design_workflow", design_bridge.read_workflow, "Read a real Design ComfyUI node's draft and model preflight.",
+expose("read_design_workflow", lazy("design_bridge", "read_workflow", "design"), "Read a real Design ComfyUI node's draft and model preflight.",
        {"project_id": STR, "source_node_id": STR}, ["project_id", "source_node_id"])
-expose("deliver_video_to_design", design_bridge.deliver_video, "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",
+expose("deliver_video_to_design", lazy("design_bridge", "deliver_video", "design"), "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",
        {"job_id": STR, "project_id": STR, "composition_id": STR, "name": STR, "segment_id": STR},
        ["job_id", "project_id", "composition_id", "name"])
-expose("audio_separation_status", audio_separation.audio_separation_status,
+expose("deliver_asset_to_design", lazy("design_bridge", "deliver_asset_to_design", "design"),
+       "Import one or more local images, audio or video files (up to 50 MiB each) into a Design project and optional "
+       "canvas composition. Automatically wakes Design, opens closed projects (avoiding PROJECT_NOT_OPEN), fixes "
+       "mismatched image extensions from magic bytes, and cleans up staging copies after verified read-back.",
+       {"project_id": STR, "paths": TEXT_LIST, "composition_id": STR, "composition_name": STR,
+        "role": STR, "names": TEXT_LIST},
+       ["project_id", "paths"])
+expose("audio_separation_status", lazy("audio_separation", "audio_separation_status", "audio"),
        "Read-only probe for local UVR audio separation readiness: Python interpreter, dependencies, UVR-MDX-NET model integrity, honest active accelerator backend (CPU/CoreML/DirectML/CUDA), recommended defaults, or detached background job progress when job_id is supplied. Never downloads or mutates files.",
        {"job_id": STR, "model_path": STR,
         "engine": {"type": "string", "enum": ["auto", "onnxruntime", "sherpa_onnx"]},
         "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
         "refresh": BOOL})
-expose("prepare_audio_separation_model", audio_separation.prepare_audio_separation_model,
+expose("prepare_audio_separation_model", lazy("audio_separation", "prepare_audio_separation_model", "audio"),
        "Check, adopt an existing verified local file, or download the UVR-MDX-NET-Voc_FT.onnx separation model (~63.7 MiB) "
        "into the canonical ~/.minimax-design/models/audio-separation/ directory. Pass source_path to adopt/hardlink/register "
        "an existing local copy without downloading. Never downloads without authorized=true; when unauthorized, returns mirrors, "
@@ -418,8 +428,8 @@ expose("prepare_audio_separation_model", audio_separation.prepare_audio_separati
         "adopt_mode": {"type": "string", "enum": ["hardlink", "copy", "register"]},
         "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
         "force": BOOL})
-expose("process_audio_bgm", audio_separation.process_audio_bgm,
-       "Unified local audio workflow for vocal/SFX/BGM/accompaniment separation (mode='separate', separates standalone SFX & pure BGM stems by default because SFX should normally be kept), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Long regions automatically run in a detached background worker surviving MCP disconnects; missing models return an authorization download_request instead of downloading silently.",
+expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio"),
+       "Unified local audio workflow for vocal/SFX/BGM/accompaniment separation (mode='separate', separates standalone SFX & pure BGM stems by default because SFX should normally be kept), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Auto-aligns BGM strictly below active vocal loudness and matches prior segment BGM loudness by default unless bgm_gain_db is explicitly specified.",
        {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"]},
         "source": STR, "output": STR, "vocals_output": STR, "accompaniment_output": STR,
         "sfx_output": STR, "bgm_output": STR, "separate_sfx": BOOL,
@@ -436,12 +446,14 @@ expose("process_audio_bgm", audio_separation.process_audio_bgm,
         "sfx_gain": NUM, "harmonic_weight": NUM, "crossfade_seconds": NUM,
         "new_bgm_path": STR, "bgm_gain_db": NUM, "voice_gain_db": NUM,
         "bgm_start": NUM, "bgm_fade_in": NUM, "bgm_fade_out": NUM,
-        "bgm_loop": BOOL, "bgm_region_only": BOOL},
+        "bgm_loop": BOOL, "bgm_region_only": BOOL,
+        "auto_align_bgm": BOOL, "bgm_headroom_db": NUM,
+        "reference_bgm_path": STR, "reference_bgm_db": NUM, "bgm_loudness_group": STR},
        ["mode"])
 
 
 
-expose("prompt_asset_bindings", prompt_bindings.prompt_asset_bindings,
+expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings", "editorial"),
        "Manage cross-agent JSON manifests (<name>.assets.json), revision snapshots (.doc-revisions/), "
        "iteration lifecycle (active/draft/superseded/discarded), fast diffs, and scene/segment sequence chains "
        "(prompt-sequence.json) for scripts and storyboard prompts. "

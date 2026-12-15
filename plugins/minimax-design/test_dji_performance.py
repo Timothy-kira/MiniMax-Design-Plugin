@@ -147,7 +147,11 @@ def test_progressive_hevc_timestamps_match_decoding_and_reordered_falls_back(hev
     assert len(stamps) == 25
     assert [n * scale for n in stamps] == [f.pts * f.time_base for f in frames]
     assert frames[0].format.name == "yuv420p10le"
-    assert packet_index(hevc(b_frames=3)) is None
+    reordered = hevc(b_frames=3)
+    b_scale, b_stamps = packet_index(reordered)
+    with av.open(str(reordered)) as container:
+        b_frames = list(container.decode(video=0))
+    assert [n * b_scale for n in b_stamps] == [f.pts * f.time_base for f in b_frames]
     assert packet_index(hevc(tag="hev1")) is None
 
 

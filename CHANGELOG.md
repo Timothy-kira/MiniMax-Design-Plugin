@@ -1,0 +1,69 @@
+# MiniMax Design Plugin 更新日志
+
+记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
+
+## 智能按需唤醒/释放、BGM 响度自动对齐、防膨胀转码与异构智能拼接、Colab H3/LoRA 诊断与无头 macOS 零依赖安装（0.1.93）
+
+- **运行时智能按需唤醒与空闲自动释放（零常驻占用）**：新增 `runtime_lifecycle.py`，MCP 启动与 `tools/list` 保持全工具立即可见但延迟导入全部 19 个功能模块（启动零多余模块导入、零常驻线程池）；空闲超时后自动回收并发池、关闭空闲 Design HTTP/Doubao 连接（不关闭 `MiniMax Design.exe`）、限量裁剪 `source-cache` 并触发跨平台物理内存回收；UVR 音频模型、Whisper 对白识别模型与白模 OpenGL GPU 渲染上下文均在用完后于 `finally` 即时销毁释放。
+- **BGM 默认响度绝不盖过人声 & 跨段自动对齐**：`process_audio_bgm`（`replace_bgm` / `mix_bgm`）未显式传 `bgm_gain_db` 时默认启用 `auto_align_bgm=true`，流式测量有效人声响度并强制 BGM 低于人声至少 `bgm_headroom_db`（默认 `10 dB`），同时自动记忆并跨段对齐同组/同目录后续片段的 BGM 响度基线（亦支持 `reference_bgm_path` / `reference_bgm_db` 或显式 `bgm_gain_db` 覆盖）。
+- **防视频体积膨胀（3 MB → 12 MB）、修复 `color=0` 崩溃与异构 SPS/PPS 智能最小重编码拼接**：全平台编码路线（`libx264` / `h264_amf` / `h264_nvenc` / `h264_qsv` / `h264_videotoolbox` / `h264_vaapi`）新增源码率感知高质量 VBV 限幅，保持高画质同时杜绝已压缩素材重编码 4 倍暴涨；统一清洗非法 `color=0`/`2`/`3` 色彩标记避免 `x264` 报错；新增 `concat_edit_videos`（CLI：`fast_media.py concat`），参数一致走零重编码流复制，异构规格（如 `Main@4.2 color=0` + `High@4.0 bt709`）仅按锚点规格单次重编码不匹配片段、匹配片段零重编码并逐帧验证接缝。
+- **真实帧率与 59 fps / VFR 录屏精确抽帧**：`probe_edit_media` / `fast_media.py metadata` 与 `overview` 直接返回实测 `fps`、`nb_frames`、`is_vfr`、`profile`、`level` 与 `bit_rate`；`fast_media.py frames` 新增 `--time` 与 `--window START END [--step]` 基于真实 PTS 索引取帧，彻底杜绝把 59 fps 录屏误按 25 fps 算错帧号。
+- **Design 闭项 `PROJECT_NOT_OPEN` 自动恢复与本地素材一键入画布**：`design_bridge.py` 与 `doubao_design_server.py` 遇到 `PROJECT_NOT_OPEN` 自动重拉项目并重新打开目标项目重试；`ensure_design` 支持按 `project_id`/`project_name` 直接打开目标项目；新增 `deliver_asset_to_design` 支持自动打开未开项目、按文件魔数修正误命名图片后缀（如 JPEG 存为 `.png`）并直接导入指定画布。
+- **Colab H3 采样/参考图控制与 LoRA 诊断**：`plan_video` 新增 `sampler`、`scheduler`（参考生视频默认 `beta`）、`ref_image_size`（支持 `max` 保留高分辨率参考细节）及 `shift_video`/`shift_audio`（注入 `MiniMaxH3SigmaShift`）；自动拦截并提示 `@图片N` 误写、无对白声场缺失导致的乱说话风险及 Markdown 表头噪声；`register_lora` 检查本地 `.safetensors` 是否补丁 `audio_patch_proj`/`audio_out` 音频头及 `adaln` 层；远端 `runtime_remote.py` 在渲染后自动扫描 `comfy.log` 报告未加载的 LoRA 权重键。
+- **无头 macOS 零 Xcode Command Line Tools 一键安装**：移除 `.mcp.json` / `mcp_config.json` 中的 `--no-python-downloads`，新增跨平台 `install.sh`（自动安装静态 `uv` 并通过 `uv run --no-project --python 3.12` 自动拉取独立 Python，彻底绕开无 GUI 环境下 Apple `/usr/bin/python3` 占位存根与 Xcode CLT 弹窗限制）；同时修复 Windows WMI 后台守护进程继承当前环境变量的问题。
+
+## 本地模型统一规范目录与零重复下载复用（0.1.92）
+
+- 统一本地模型存放规范至共享目录 **`~/.minimax-design/models/`**（可用 `MINIMAX_DESIGN_MODELS_DIR` 覆盖；UVR 音频分离模型规范路径为 `~/.minimax-design/models/audio-separation/UVR-MDX-NET-Voc_FT.onnx`），并维护共享模型登记表 `~/.minimax-design/models/models.json`。
+- 修复本机已有已校验模型时仍误提示重新下载的问题：`audio_separation_status`、`prepare_audio_separation_model` 与 `process_audio_bgm` 按「规范目录 → 共享根目录 → 旧版目录 `~/.minimax-design/audio-separation/models/` → `models.json` 登记路径 → 工作目录及常见模型目录浅层扫描」自动发现并做精确字节数与 SHA-256 校验，命中即直接复用并记入登记表；另支持 `prepare_audio_separation_model(source_path=...)` 零联网纳管已有本地模型（同盘默认零额外空间硬链接，跨盘自动回退复制，或 `adopt_mode="register"` 仅登记路径）。
+
+## 本地高速白模预演、中间产物自动清理与跨 Agent 剧本/提示词版本管理（0.1.91）
+
+- **`camera-movement` 内置跨平台高速白模引擎**：新增 `scripts/blockout_primitives.py` 与 `scripts/blockout_engine.py`（支持 Windows / macOS Apple M 系列 / Linux 的 OpenGL 3.3 Core）。静态场景一次上传 GPU、动态角色/粒子走 GPU 实例化、多点烛火/辉光与 Y 轴翻转迁入 GPU 着色器（与原 CPU 渲染等价 `PSNR > 50 dB`），HUD、字幕与小地图底图缓存复用，配合异步多线程编码器，30 秒 720 帧带辉光白模渲染耗时从约 180 秒降至 **~7 秒**。
+- **按镜头增量缓存、一步联络表与自动清理中间产物**：检查帧一步内存直出单张 `≤ 1800px` JPEG 联络表并输出 3D→2D 构图及 GPU 深度遮挡诊断（免写零散 PNG 与手写拼图脚本，也不触发宿主缩图重编码）；正式出片边渲边取验证联络表（零渲染后解码），局部改镜头仅重渲变更镜并以 FFmpeg `-f concat -c copy` 毫秒级无损拼接（单镜修改约 **1.8 秒**）。出片及核对后自动清理 `.blockout_cache/`、`检查帧/`、草稿/核对联络表与临时渲染文件，保留成片 `*.mp4`、脚本 `*.py`、`.assets.json` 与 `.doc-revisions/`。另提供多线程 `pack-images` 命令行，一次打包多张参考图。
+- **跨 Agent 素材绑定、版本维护记录、快速 Diff 与场次/分段顺序绑定**：新增统一 MCP 工具 `prompt_asset_bindings`（`bind` / `snapshot` / `mark` / `history` / `diff` / `sequence` / `get` / `list` / `pack`，其中全部只读动作走并发本地读通道）：
+  - 在每份剧本或分镜提示词旁维护 `<名称>.assets.json` 与 `.doc-revisions/` 不可变快照，精确记录 `@图片N`/`@视频N`/`@音频N` 顺序、本地路径、SHA-256、图像尺寸及 Design 项目/版本 ID，支持实时缺图与漂移检测；
+  - 支持 `active` / `draft` / `superseded` / `discarded` 生命周期打标（`list` 默认过滤已丢弃/被取代旧版，`get` 主动告警并指向替代新版，杜绝跨 Agent 误选旧稿）；
+  - 支持剧本与提示词的版本留痕（`snapshot` / `history`）与一键差异对比（`diff` 支持同文件任意 `v1..vN`/`live` 或跨文件 `compare_path`，直接列出变更镜头/章节与素材槽位差异）；
+  - 支持用 `sequence` 在 `prompt-sequence.json` 中绑定同集多场及每场拆出的多段 15s/30s 提示词前后顺序、母稿与累计时间偏移，自动回写各段的 `prev_path`/`next_path` 并在存在废弃/缺文件段落时告警；同时 `design_asset_members` 在本地项目 `store/` 命中版本文件时直接附带 `local_path`。
+
+## 独立特效声与纯背景音乐默认四轨分离及状态竞态修复（0.1.90）
+
+- `process_audio_bgm(mode="separate")` 默认四轨无损分离（`separate_sfx=true`）：同一次流式推理中同时拆出**人声 `vocals`、独立特效声 `sfx`、纯背景音乐 `bgm` 与完整伴奏 `accompaniment`**，满足 `vocals + sfx + bgm == 原音频` 零能量损耗，便于剪辑保留或精调特效声、只去除纯 BGM；`remove_bgm` / `replace_bgm` 模式也支持同步留存独立特效声轨。
+- 修复后台任务状态查询在工作进程刚落盘解锁瞬间的竞态误报问题。
+
+## 本地离线音频分离、去/换背景音乐与无损回填（0.1.89）
+
+- 新增 **`audio-separation`** 技能与 3 个精简 MCP 工具（`audio_separation_status`、`prepare_audio_separation_model`、`process_audio_bgm`），基于 PyAV 与本地 `UVR-MDX-NET-Voc_FT.onnx` 实现离线无损分轨（默认 24-bit WAV）、区间去背景音乐（保留音效、区间外原声逐采样不动，边界 0.1 秒交叉淡化）、一条龙流式混入新 BGM 及视频零重编码无损回填（PyAV 视频流直拷，无需系统 `ffmpeg`）。
+- 全平台自动适配 **Windows / macOS（Apple M 系列）/ Linux**（Intel / AMD / Apple Silicon）：默认采用关闭 CPU Arena 的直调 `onnxruntime` 单原生窗流式推理（与整段 `sherpa-onnx` 数值等价 `SNR > 120 dB`，并将峰值内存稳定控制在 **≤ 1.45 GB**，支持 10 分钟以上长音频不 OOM；无 `onnxruntime` 时自动回退 `sherpa-onnx` 单窗非复用模式），去音乐 STFT + 2D 中值掩码采用 512 采样对齐分块与多线程并行，线程数按物理核 / Apple 性能核自动选优，加速后端经实测诚实上报。
+- 模型按需下载且严守授权门禁：模型缺失或指纹不符时绝不静默下载，返回精确字节数、SHA-256 与多镜像源请求授权，获批后支持 HTTP `Range` 断点续传、全文件 SHA-256 校验与原子落盘；超长区间自动脱离 MCP 连接在独立后台进程运行，支持 `audio_separation_status(job_id=...)`（已接入 `read_batch`）查进度及安全取消。
+
+## 豆包工作个人插件 ZIP 打包与安装方式升级（0.1.88）
+
+- **个人插件 ZIP 一键打包**：新增纯标准库打包与校验模块 `doubao_plugin_zip.py` 及 `512×512` 规范图标 `integrations/doubao/icon-512.png`，生成符合豆包官方插件协议的个人私有插件包 `minimax-design-doubao-plugin-v<版本>.zip`（含插件卡片元数据、图标与全部内置技能）。
+- **安装器零路径直装**：`python install.py --doubao-work` 首次安装不再强制传入 `.user_skills` 路径，自动部署固定路径的本机运行时脚本、生成个人插件 ZIP 并写出 `doubao-work-connectors.json` 回执；另提供 `--doubao-plugin-zip` 单独生成个人插件包，同时兼容旧版 `.user_skills` 同步与多配置核对。
+
+## 本地读取、抽帧与并发交互全面加速（0.1.85）
+
+- 同时列模型卡、LoRA、探针媒体规格或查询多个作业状态时，用一次 `read_batch` 提交独立查询（最多 20 项、**6 路并行**，本机只读通道 `local_reads` 同样支持 6 路并发），按输入顺序返回结果。
+- `probe_edit_media` 与 `align_edit_timeline` 优先在 MCP 进程内直读直算，并复用跨会话共享的 `~/.minimax-design/source-cache`（支持 Windows NTFS/ReFS、Linux 本地文件系统及 **macOS / Apple M 系列本地 APFS/HFS**，文件任意修改即自动失效）；只读时间轴排布不再被渲染或烧录字幕锁阻塞。
+- 对规范逐行恒定帧率 H.264（`avc1`）与 HEVC（`hvc1`）（含常规 B 帧 MP4），`frames` 默认启用内存 `packet_index()` + 精确整数 PTS 关键帧跳转；无损 PNG 使用 `-compression_level 1` 快压；`overview` 与粗剪联络表 4 线程并发生成；`export_video_screenshots(..., times=...)` 在候选模式下额外生成单张编号 `contact_sheet`。
+
+## 原生 YUV420P 滤镜管线、全平台硬件加速校准与打戏技能（0.1.82 – 0.1.84）
+
+- **全平台硬件加速校准与原生选优（0.1.84）**：完善 NVIDIA（`h264_nvenc`）、Intel（`h264_qsv` 原生 `nv12` / `d3d11va` / `vaapi`）、AMD（`h264_amf` / `vaapi`）、Apple M 系列（`h264_videotoolbox`）与 CPU `libx264` 自动实测选优与失败回退。
+- **原生 YUV420P 多段组接与长超时字幕导出（0.1.83）**：新增 `fast_media.py assemble` 单次 `filter_complex` 原生 `yuv420p` 帧级裁剪拼接与两倍超采样 ASS 字幕烧录；`export_edit_subtitles` / `burn_approved_subtitles` 支持 600 秒长渲染超时。
+- **完整音源核验与打戏技能集成（0.1.82）**：完善指定配乐完整音源核验流程；完整收录原版 `higgsfield-fight-scene` v2.4 影视打戏技能包（56 个参考文件离线可读）。
+
+## 30 秒横屏接续生成、D-Log 预览加速与原画截图（0.1.71 – 0.1.72）
+
+- **H3 30 秒横屏默认接续生成（0.1.72）**：原生 H3 参考生视频横屏双 15 秒片段默认启用 `continuation="previous_tail"`，并用 `concat_segments` 保留完整 720 帧（24 fps，30 秒）。
+- **D-Log 候选预览加速与原画截图（0.1.71）**：新增 `export_video_screenshots` 候选审核与原尺寸无损 PNG 导出；D-Log 候选图支持先缩图后套 LUT 加速预览，并支持 `accurate_preview=true` 精确原尺寸还原。
+
+## 分镜同步、剧集索引、H3 后期、Relax 配套安装与换装体系（0.1.44 – 0.1.58）
+
+- **分镜与字幕及本地媒体兼容（0.1.58）**：新增 `sync_markdown_storyboard` 母稿与分段同步、`export_edit_subtitles` 原音直拷字幕导出；Windows 非 Intel 显卡自动跳过 QSV 测速，缺 `ffprobe` 时回退 PyAV 读取媒体规格。
+- **剧集索引与延迟清理（0.1.57）**：新增 `series_index`、`upsert_series_episode` 与 `series_cleanup`（默认隔三个已确认后续正片自动到期清理已获批中间文件）。
+- **H3 后期与短剧工具链（0.1.56）**：新增 `trim_segment_to_edit_frames`、`concat_segments`、`authorize_video_watch`、`colab_overview`、`job_report`、LoRA GPU 加载证据绑定与 `episode_cleanup`。
+- **Relax Agent 配套安装与 Colab 稳定性（0.1.51 – 0.1.55）**：新增 `setup_relax_dependency` 授权门禁安装、HTTP 429 限流退避与 503 恢复、远端进程限时回收与 LF 换行统一、对白提取/时间轴对齐/字幕一次烧录与本地硬件路线测速缓存。
+- **角色整套换装与局部微调（0.1.44）**：规范 `design-character-lookup` 完整身份原图一次换装加三视图局部打码流程，以及 `partial-wardrobe` 按大头像取景范围无损拼回的局部换装流程。

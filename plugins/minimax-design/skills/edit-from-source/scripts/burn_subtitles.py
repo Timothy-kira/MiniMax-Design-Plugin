@@ -15,6 +15,7 @@ from media_acceleration import subtitle_filter
 
 from fast_media import (
     ENCODERS,
+    _color_args,
     encoder_routes,
     mark_route_failed,
     metadata,
@@ -29,27 +30,6 @@ def _start_offset(probe):
     if raw in (None, "N/A"):
         return Fraction(0)
     return Fraction(str(raw))
-
-
-def _color_args(video):
-    args = []
-    for key, flag, unspecified in (
-        ("color_range", "-color_range", "0"),
-        ("color_space", "-colorspace", "2"),
-        ("color_transfer", "-color_trc", "2"),
-        ("color_primaries", "-color_primaries", "2"),
-        ("chroma_location", "-chroma_sample_location", "0"),
-    ):
-        value = video.get(key)
-        if value is not None and str(value) not in {
-            "unknown",
-            "unspecified",
-            "reserved",
-            "N/A",
-            unspecified,
-        }:
-            args.extend([flag, str(value)])
-    return args
 
 
 def _audio_timing(probe, offset):

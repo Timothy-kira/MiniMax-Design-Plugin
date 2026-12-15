@@ -7,12 +7,29 @@ import os
 from pathlib import Path
 import shutil
 
-from fast_media import call, ffmpeg
+from fast_media import call, ffmpeg, metadata
+from media_acceleration import adapt_codec_options, probe_source_bitrate_bps
 from media_index import digest
 
 FPS = 24
 FRAME_TICK = Fraction(1, FPS)
 PICTURE_CODEC = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "15")
+
+
+def picture_codec_args(sources):
+    """Select source-bitrate-aware libx264 flags so compressed clips do not bloat 3-4x."""
+    bitrates = []
+    for item in sources:
+        try:
+            path = Path(item)
+            bps = probe_source_bitrate_bps(metadata(path), path)
+            if bps:
+                bitrates.append(bps)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    max_bps = max(bitrates) if bitrates else None
+    opts = adapt_codec_options("libx264", list(PICTURE_CODEC[2:]), "picture", source_bitrate_bps=max_bps)
+    return ("-c:v", "libx264", *opts)
 
 
 def _ffprobe():
@@ -185,7 +202,7 @@ def trim_segment(segment, output):
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror",
         "-copyts", "-i", str(source), "-map", "0:v:0", "-vf",
         f"trim=end_frame={wanted},setpts=PTS-STARTPTS", "-fps_mode", "passthrough",
-        *PICTURE_CODEC, *audio, "-movflags", "+faststart", str(target),
+        *picture_codec_args([source]), *audio, "-movflags", "+faststart", str(target),
     ])
     rendered = probe_video(target)
     if (rendered["frames"], rendered["width"], rendered["height"], rendered["video_start"]) != (

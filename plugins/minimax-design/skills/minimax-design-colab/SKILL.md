@@ -31,6 +31,12 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 `audio_mode="generated"` 保留源工作流音频。`audio_mode="mute"` 输出无音轨 MP4，原生 H3 跳过音频解码，自定义工作流在出片前去掉音轨并复核。若需要纯指定音效，从无音轨底片另配，按最终时间线逐段听审，检查多余的人声、音乐和音效。
 
+**H3 生成画质、意外乱说话与 LoRA 细节失真防错清单：**
+- **参考标签语法**：原生 H3 只认 `<Picture 1>`、`<Video 1>`、`<Audio 1>`，**绝不可**把 Seedance 的 `@图片1` 直接塞给 H3；`plan_video` 检测到 `@图片N` 或 Markdown 分镜标题噪声（`【...】`/`**...**`）时会返回 `warnings`。
+- **防止无故乱说听不懂的话**：H3 在 `audio_mode="generated"` 下以 `CFG=1.0` 联合生成音画（无负面词），正文里没交代声场时极易脑补含糊人声。无台词片段直接设 `audio_mode="mute"`，或在正文里用正面英文/中文写清无对白环境声（例如 `No dialogue, no speech; quiet ambient room tone only`），并删掉中文分镜表头与多余引号。
+- **LoRA 底模匹配与音频头检查**：H3 存在两套不同底模权重——`fl2va`（对应 `h3-t2v` / `h3-i2v`）和 `ref2va`（对应 `h3-r2v` / `h3-r2v-1080`）。把 `fl2va` 上训练的 NSFW/写实 LoRA 挂到 `ref2va` 或 `pruned-*`（裁掉了 `adaln_proj`）上会导致器官和人体结构严重变形。`register_lora` 对本地 `.safetensors` 会自动检查是否包含 `audio_patch_proj`/`audio_out` 音频头补丁及 `adaln` 权重；若 LoRA 修改了音频头且不需要人声，应降低强度或配合 `audio_mode="mute"`。远端采样结束后会自动扫描 `comfy.log` 中的 `lora key not loaded` 并在 `output_ready` 事件报告 `lora_diagnostics`。
+- **采样器与参考图分辨率**：`plan_video` 支持显式设置 `sampler`（`res_multistep`/`euler`/`euler_ancestral`/`uni_pc`）、`scheduler`（参考生视频默认 `beta`，也可选 `normal`/`simple`/`sgm_uniform`）、`ref_image_size`（`match` 或保留高分辨率参考细节的 `max`）以及 `shift_video`/`shift_audio`（注入 `MiniMaxH3SigmaShift`，例如部分写实 LoRA 作者推荐 `sampler="euler", scheduler="beta", shift_video=12`）。
+
 同一 Colab 账号可并行启动两个独立作业，各自持有任务 ID、实例名称、进度、产物和释放回执，实际分配取决于 Colab。一个作业内的分段和候选仍共享该作业的同一台 VM。用各自的 `job_id` 查看进度或取消。
 
 分段下载后，用 `trim_segment_to_edit_frames` 精确导出单段；整条则直接调用 `concat_segments`，从同一 take 的已校验原片出发。工具输出新的 MP4 和 `.edit.json` 回执，保留原片。30 秒接续计划保留两段完整的剪辑帧数。其他计划只移除图像相同且前后运动足以确认的重复接点帧，硬切与不确定接点保留。回执记录画面差异、音轨位置及跳变。默认保持原声；确需淡化时可指定 `crossfade_ms`，仅处理工具确认有足量、低电平源音频的接点。发现误裁时从原片生成新版本。

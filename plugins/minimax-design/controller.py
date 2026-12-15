@@ -508,6 +508,11 @@ def doctor(name="", live=False, cli_transport="auto"):
     configuration = settings()
     result.update(home=str(ROOT), cold_start=not bool(configuration.get("cache_dir") or configuration.get("drive_cache_relative")),
                   cache_dir=configuration.get("cache_dir"), offline=configuration.get("offline", False))
+    try:
+        from runtime_lifecycle import LIFECYCLE
+        result["runtime_lifecycle"] = LIFECYCLE.status()
+    except Exception:
+        pass
     return result
 
 
@@ -592,7 +597,9 @@ def plan_video(**arguments):
                        for c in plan["candidates"]],
         "setup_mode": "drive_cache" if plan["drive_cache_relative"] else "offline_cache" if runtime_options.get("offline") else
                       "persistent_cache" if runtime_options.get("cache_dir") else "cold_boot",
-        "charged": False, **batch}
+        "charged": False, **batch,
+        **({"sampling": plan["sampling"]} if "sampling" in plan else {}),
+        **({"warnings": plan["warnings"]} if plan.get("warnings") else {})}
 
 
 class _DetachedProcess:
@@ -624,10 +631,14 @@ def _spawn_detached_via_wmi(argv, cwd, log_path):
     cmd_argv = [str(pythonw if exe.name.lower() == "python.exe" and pythonw.is_file() else exe),
                 *argv[1:], "--log-file", str(log_path)]
     cmdline = subprocess.list2cmdline(cmd_argv)
+    env_items = [f"{k}={v}" for k, v in os.environ.items() if "=" not in k]
+    env_json_b64 = base64.b64encode(json.dumps(env_items, ensure_ascii=False).encode("utf-8")).decode("ascii")
     ps = (
         "$ProgressPreference='SilentlyContinue'\n"
+        f"$envArr = [string[]](ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{env_json_b64}'))))\n"
+        "$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = $envArr }\n"
         "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{"
-        f"CommandLine={cmdline!r}; CurrentDirectory={str(cwd)!r}"
+        f"CommandLine={cmdline!r}; CurrentDirectory={str(cwd)!r}; ProcessStartupInformation=$startup"
         "}\n"
         'Write-Output "$($r.ReturnValue) $($r.ProcessId)"\n'
     )

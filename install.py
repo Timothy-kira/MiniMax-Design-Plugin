@@ -14,14 +14,32 @@ PLUGIN_ID = f"minimax-design@{MARKETPLACE}"
 
 def codex_launcher():
     command = "uvw" if os.name == "nt" else "uv"
-    if shutil.which(command) is None:
-        raise SystemExit(f"Install uv with the '{command}' launcher available on PATH.")
-    return command
+    if shutil.which(command) is not None:
+        return command
+    if os.name != "nt":
+        for candidate in (
+            Path.home() / ".local/bin/uv",
+            Path.home() / ".cargo/bin/uv",
+            Path("/opt/homebrew/bin/uv"),
+            Path("/usr/local/bin/uv"),
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        raise SystemExit(
+            "uv was not found on PATH or in ~/.local/bin. On macOS (no Xcode Command Line Tools needed) "
+            "or Linux, run 'bash install.sh' or install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh"
+        )
+    raise SystemExit(f"Install uv with the '{command}' launcher available on PATH.")
 
 
 def marketplace_source():
-    output = subprocess.run(["codex", "plugin", "marketplace", "list"], capture_output=True,
-                            encoding="utf-8", check=True).stdout
+    try:
+        output = subprocess.run(["codex", "plugin", "marketplace", "list"], capture_output=True,
+                                encoding="utf-8", check=True).stdout
+    except FileNotFoundError as error:
+        raise SystemExit(
+            "The 'codex' CLI was not found on PATH. Install Codex CLI first, or pass --doubao-work / --doubao-plugin-zip."
+        ) from error
     entry = next((line for line in output.splitlines() if line.startswith(MARKETPLACE + " ")), "")
     return Path(entry.split(maxsplit=1)[1].strip()).resolve() if entry else None
 

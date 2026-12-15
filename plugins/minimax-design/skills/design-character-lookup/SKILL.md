@@ -19,6 +19,8 @@ description: 查找画布角色、英文名和原始设定图。用户要给角�
 
 用户要求把已有画布素材放进同一项目的另一张画布时，先核对选中的 `versionId` 仍是该资源的当前版本。可用 `place_design_asset(project_id, composition_id, version_id, role)` 按引用放置；直接调用 Design 时，用 `deliver` 的 `versionId` 来源和 `mode: "reuse"`，给来源、资源及位置填写相同的 key。可一次交付多个素材。替换已有位置时按资源 ID 和基准版本提交 `new_version`。不同项目分别处理。
 
+要把本地图片、音频或视频直接导入目标 Design 项目和画布时，直接调用 `deliver_asset_to_design(project_id, paths, composition_id=...|composition_name=..., role="参考图")`。该工具会自动唤醒客户端并打开即使在界面上未打开的目标项目（不再因 `PROJECT_NOT_OPEN` 需要用户手动点开），按文件魔数修正误命名后缀（如 JPEG 被存为 `.png`），并在验证落库后自动清理暂存副本。需要提前切换或打开指定项目时，也可调用 `ensure_design(project_id=...)` 或 `ensure_design(project_name="项目名")`。
+
 本地参考图在项目索引中记录原文件路径。已有画布版本时记下 Design 项目和版本 ID，可继续引用同一份画布文件。文件名相同只提供线索，确认具体素材后再复用。画布位置跟随资源的当前版本，遇到历史版本时先核对用户要用的画面。
 
 给角色穿一整套新造型（如「这一套给他穿」）时，走[角色换装与三视图](references/wardrobe-turnaround.md)。用清晰的完整原始设定图一次换好大头像与三视图，核对各视角后再给右侧正面和侧面的整颗头打码。衣物提取与独立打码也见该流程。

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
@@ -26,8 +27,18 @@ MEDIA_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm",
 IMAGE_TYPES = {".png", ".jpeg", ".jpg", ".webp"}
 AUDIO_TYPES = {".mp3", ".wav", ".flac", ".m4a"}
 H3_REFERENCE_MODES = {"r2v-images", "r2v-1080"}
+H3_SAMPLERS = {"res_multistep", "euler", "euler_ancestral", "uni_pc"}
+H3_SCHEDULERS = {"simple", "beta", "normal", "sgm_uniform"}
+H3_REF_IMAGE_SIZES = {"match", "max"}
 H3_1080_OUTPUT = (1920, 1080)
 H3_1080_CANVAS = (1920, 1088)
+SEEDANCE_TAG_RE = re.compile(r"@(?:图片|图|视频|音频|image|video|audio)\s*\d+", re.IGNORECASE)
+AUDIO_DISCIPLINE_RE = re.compile(
+    r"(?:no dialogue|no speech|silent|silence|mute|ambient|room tone|soundscape|dialogue|says|speaks|voice|whisper|laugh|"
+    r"无对白|无人声|无台词|不说话|静音|安静|环境音|底噪|台词|对白|说话|开口|轻声|笑声|心声|喘息|音效)",
+    re.IGNORECASE,
+)
+MARKDOWN_NOISE_RE = re.compile(r"(?:^|\n)\s*(?:#{1,4}\s|【[^】]{2,32}】|\*\*[^*\n]{2,40}\*\*\s*(?:$|\n))")
 
 
 if os.name == "nt":
@@ -264,6 +275,59 @@ def hugging_face_lora_metadata(repo, revision, file):
             "size_bytes": size, "sha256": asset_sha}
 
 
+def inspect_safetensors_lora(path):
+    """Read a local LoRA safetensors header to report key structure and audio-head patches."""
+    with Path(path).open("rb") as stream:
+        raw_size = stream.read(8)
+        if len(raw_size) != 8:
+            return None
+        header_size = struct.unpack("<Q", raw_size)[0]
+        if not 2 <= header_size <= min(64 * 1024 * 1024, Path(path).stat().st_size - 8):
+            return None
+        header = json.loads(stream.read(header_size))
+    if not isinstance(header, dict):
+        return None
+    tensors = {k: v for k, v in header.items() if k != "__metadata__" and isinstance(v, dict)}
+    keys = list(tensors)
+    ranks = set()
+    for name, info in tensors.items():
+        shape = info.get("shape")
+        if (isinstance(shape, list) and len(shape) >= 2
+                and any(tag in name for tag in (".lora_A.", ".lora_down.", ".lora_up.", ".lora_B."))):
+            dim = min(int(d) for d in shape if isinstance(d, int) and d > 0)
+            if 1 <= dim <= 1024:
+                ranks.add(dim)
+    patches_audio = any(
+        "audio_patch_proj" in key or "final_layer.audio_out" in key or ".audio_out." in key
+        for key in keys
+    )
+    patches_adaln = any("adaln" in key.lower() for key in keys)
+    if any(key.startswith("diffusion_model.") for key in keys):
+        key_format = "diffusion_model"
+    elif any(key.startswith("lora_unet_") for key in keys):
+        key_format = "lora_unet"
+    else:
+        key_format = "other"
+    warnings = []
+    if patches_audio:
+        warnings.append(
+            "This LoRA patches H3 audio projection heads (audio_patch_proj/audio_out), which can alter speech "
+            "or vocalizations. Use audio_mode='mute' for silent clips or reduce LoRA strength."
+        )
+    if patches_adaln:
+        warnings.append(
+            "This LoRA contains adaln weights; prefer full-* H3 variants over pruned-* variants so all LoRA layers load."
+        )
+    return {
+        "tensor_count": len(keys),
+        "ranks": sorted(ranks)[:8],
+        "key_format": key_format,
+        "patches_audio_heads": patches_audio,
+        "patches_adaln": patches_adaln,
+        "warnings": warnings,
+    }
+
+
 def build_lora(root, *, card_id, lora_id, variants, local_path=None, hf_repo=None, hf_revision=None, hf_file=None,
                steps=None):
     """Build a standalone LoRA registration pinned to compatible native H3 weights."""
@@ -284,6 +348,7 @@ def build_lora(root, *, card_id, lora_id, variants, local_path=None, hf_repo=Non
         raise ValueError("The new LoRA destination collides with a model weight on a selected variant")
     if any(item["asset"]["path"] == target for item in base.get("loras", {}).values()):
         raise ValueError("The new LoRA destination collides with an existing LoRA")
+    inspection = None
     if local_path is not None and all(item is None for item in (hf_repo, hf_revision, hf_file)):
         path = Path(local_path)
         if not path.is_absolute() or path.suffix.lower() != ".safetensors" or not path.is_file():
@@ -292,6 +357,7 @@ def build_lora(root, *, card_id, lora_id, variants, local_path=None, hf_repo=Non
         try:
             stat = path.stat()
             validate_safetensors(path)
+            inspection = inspect_safetensors_lora(path)
             source = {"local_path": str(path), "size_bytes": stat.st_size, "sha256": sha256(path)}
             after = path.stat()
             if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) != (
@@ -307,6 +373,8 @@ def build_lora(root, *, card_id, lora_id, variants, local_path=None, hf_repo=Non
             "unet_sha256": {variant: known[variant]["assets"]["unet"]["sha256"] for variant in variants}}
     if steps is not None:
         lora["steps"] = steps
+    if inspection is not None:
+        lora["inspection"] = inspection
     check_lora_registration(lora, card_id, lora_id)
     return lora
 
@@ -315,7 +383,8 @@ CONTINUATION_FRAMES = 56
 
 
 def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps, refs,
-                 *, mute=False, tail_file=None):
+                 *, mute=False, tail_file=None, sampler="res_multistep", scheduler=None,
+                 ref_image_size="match", shift_video=None, shift_audio=None):
     graph = {}
 
     def add(node, **inputs):
@@ -330,6 +399,13 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
     audio_vae = add("VAELoader", vae_name=names["audio_vae"]) if not mute or audio_refs else None
     for name, strength in loras:
         unet = add("LoraLoaderModelOnly", model=unet, lora_name=name, strength_model=strength)
+    if shift_video is not None or shift_audio is not None:
+        unet = add(
+            "MiniMaxH3SigmaShift",
+            model=unet,
+            shift_video=float(shift_video if shift_video is not None else 5.0),
+            shift_audio=float(shift_audio if shift_audio is not None else 3.0),
+        )
     inputs = {}
     if mode == "i2v":
         inputs["first_frame"] = add("LoadImage", image=refs["first_frame"])
@@ -350,7 +426,8 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
                       "wardrobe state, props, camera direction and lighting. Continue the action already in progress.\n"
                       + prompt)
         condition = add("MiniMaxH3ReferenceToVideo", clip=clip, vae=video_vae,
-                        prompt=prompt, width=width, height=height, length=frames, ref_image_size="match", **inputs)
+                        prompt=prompt, width=width, height=height, length=frames,
+                        ref_image_size=ref_image_size, **inputs)
     else:
         condition = add("MiniMaxH3ImageToVideo", clip=clip, vae=video_vae, prompt=prompt, width=width,
                         height=height, length=frames, **inputs)
@@ -359,11 +436,12 @@ def native_graph(mode, width, height, frames, seed, prompt, names, loras, steps,
         last_frame = add("LoadImage", image=str(PurePosixPath(tail_file).with_suffix(".png")))
         conditioning = add("MiniMaxH3AddGuide", positive=condition, vae=video_vae,
                            latent=[condition[0], 1], image=last_frame, frame_idx=0)
+    resolved_scheduler = scheduler or ("beta" if mode in H3_REFERENCE_MODES else "simple")
     guider = add("BasicGuider", model=unet, conditioning=conditioning)
-    sampler = add("KSamplerSelect", sampler_name="res_multistep")
-    sigmas = add("BasicScheduler", model=unet, scheduler="simple", steps=steps, denoise=1)
+    sampler_node = add("KSamplerSelect", sampler_name=sampler)
+    sigmas = add("BasicScheduler", model=unet, scheduler=resolved_scheduler, steps=steps, denoise=1)
     noise = add("RandomNoise", noise_seed=seed)
-    latent = add("SamplerCustomAdvanced", guider=guider, sampler=sampler, sigmas=sigmas,
+    latent = add("SamplerCustomAdvanced", guider=guider, sampler=sampler_node, sigmas=sigmas,
                  noise=noise, latent_image=[condition[0], 1])
     images = add("VAEDecode", samples=latent, vae=video_vae)
     if mode == "r2v-1080":
@@ -524,6 +602,25 @@ def make_plan(root, args, settings):
     chosen = args.get("variant")
     if chosen and chosen not in {v["id"] for v in card["variants"]}:
         raise ValueError("Unknown model variant")
+    sampler = args.get("sampler", "res_multistep")
+    scheduler = args.get("scheduler")
+    ref_image_size = args.get("ref_image_size", "match")
+    shift_video = args.get("shift_video")
+    shift_audio = args.get("shift_audio")
+    if any(args.get(k) is not None for k in ("sampler", "scheduler", "ref_image_size", "shift_video", "shift_audio")):
+        if not card.get("native_h3"):
+            raise ValueError("sampler, scheduler, ref_image_size and sigma shift options apply only to native H3 cards")
+    if sampler not in H3_SAMPLERS:
+        raise ValueError("sampler must be one of: " + ", ".join(sorted(H3_SAMPLERS)))
+    if scheduler is not None and scheduler not in H3_SCHEDULERS:
+        raise ValueError("scheduler must be one of: " + ", ".join(sorted(H3_SCHEDULERS)))
+    if ref_image_size not in H3_REF_IMAGE_SIZES:
+        raise ValueError("ref_image_size must be match or max")
+    for field_name, field_value in (("shift_video", shift_video), ("shift_audio", shift_audio)):
+        if field_value is not None and (type(field_value) not in (int, float) or not 0.1 <= float(field_value) <= 30.0):
+            raise ValueError(f"{field_name} must be a number between 0.1 and 30.0")
+    resolved_scheduler = scheduler or ("beta" if native_reference else "simple")
+
     candidates = []
     # Colab can allocate an 80 GiB A100 under the same name as the 40 GiB model.
     # Only this experimental card plans for that upper bound; the worker checks free VRAM.
@@ -569,7 +666,9 @@ def make_plan(root, args, settings):
                 graph, output_node = native_graph(
                     card["mode"], canvas_width, canvas_height, shot["frames"], shot["seed"], shot["prompt"], names,
                     [(names[f"lora.{k}"], s) for k, s in requested_loras.items()], steps, refs,
-                    mute=audio_mode == "mute", tail_file=tail_file)
+                    mute=audio_mode == "mute", tail_file=tail_file,
+                    sampler=sampler, scheduler=resolved_scheduler, ref_image_size=ref_image_size,
+                    shift_video=shift_video, shift_audio=shift_audio)
             else:
                 template = card["graph"]
                 declared = bindings_used(template)
@@ -610,6 +709,62 @@ def make_plan(root, args, settings):
             "comfy_revision": card.get("comfy_revision", REVISION), "seconds": frame_count / 24,
             "width": width, "height": height, "candidates": candidates,
             "audio_mode": audio_mode, "continuation": continuation, "takes": takes}
+    if card.get("native_h3"):
+        plan["sampling"] = {
+            "sampler": sampler,
+            "scheduler": resolved_scheduler,
+            "ref_image_size": ref_image_size,
+            **({"shift_video": float(shift_video)} if shift_video is not None else {}),
+            **({"shift_audio": float(shift_audio)} if shift_audio is not None else {}),
+        }
+        warnings = []
+        if native_reference and any(
+            SEEDANCE_TAG_RE.search(shot["prompt"]) and not re.search(r"<(?:Picture|Video|Audio)\s+\d+>", shot["prompt"])
+            for shot in shots
+        ):
+            warnings.append(
+                "Prompt uses Seedance-style '@图片N' reference syntax instead of native MiniMax H3 '<Picture N>' "
+                "('<Video N>', '<Audio N>'). Replace '@图片N' with '<Picture N>' so H3 binds reference images accurately."
+            )
+        if audio_mode == "generated" and any(not AUDIO_DISCIPLINE_RE.search(shot["prompt"]) for shot in shots):
+            warnings.append(
+                "MiniMax H3 jointly generates audio with CFG=1.0 (no negative prompt). If no speech is wanted, "
+                "set audio_mode='mute' or explicitly state 'No dialogue, no speech; quiet ambient sound only' "
+                "to prevent hallucinated gibberish speech."
+            )
+        if any(MARKDOWN_NOISE_RE.search(shot["prompt"]) for shot in shots):
+            warnings.append(
+                "Prompt contains Markdown/storyboard headers ('【...】' or '**...**'), which can distract Qwen3-VL "
+                "and trigger unprompted speech or drift; prefer clean visual prose."
+            )
+        if requested_loras:
+            reg_map = {
+                item["lora_id"]: item for item in list_lora_registrations(root)
+                if item.get("card_id") == card["id"]
+            }
+            for lora_name in requested_loras:
+                insp = (reg_map.get(lora_name) or {}).get("inspection") or {}
+                if insp.get("patches_audio_heads") and audio_mode == "generated":
+                    warnings.append(
+                        f"LoRA '{lora_name}' patches H3 audio projection heads (audio_patch_proj/audio_out), which "
+                        "can introduce unintended vocalizations; use audio_mode='mute' or lower strength if unwanted."
+                    )
+            if any(c["variant"].startswith("pruned-") for c in candidates) and any(
+                not c["variant"].startswith("pruned-") for c in candidates
+            ):
+                pass
+            elif all(c["variant"].startswith("pruned-") for c in candidates):
+                warnings.append(
+                    "All planned LoRA candidates use pruned-* H3 weights (missing adaln_proj); verify the LoRA matches "
+                    "the card base (fl2va for h3-t2v/h3-i2v vs ref2va for h3-r2v) and consider full-bf16 for anatomy fidelity."
+                )
+            elif native_reference:
+                warnings.append(
+                    "Verify LoRA base-model match: LoRAs trained on fl2va (T2V/I2V) distort details/anatomy when "
+                    "loaded onto ref2va (h3-r2v). Match the LoRA's trained base, sampler, scheduler and shift_video."
+                )
+        if warnings:
+            plan["warnings"] = warnings
     if thirty_second_film and continuation == "previous_tail":
         plan["preserve_edit_duration"] = True
     if is_batch:

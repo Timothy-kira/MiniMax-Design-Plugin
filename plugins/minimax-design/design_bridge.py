@@ -24,6 +24,34 @@ PLUGIN_VERSION = json.loads(Path(__file__).with_name("plugin.json").read_bytes()
 
 ENDPOINT = "http://127.0.0.1:18810/mcp"
 _LAUNCH_LOCK = threading.Lock()
+_DELIVERABLE_ASSET_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".webm", ".wav", ".mp3", ".flac", ".m4a"}
+
+
+def _is_project_not_open(error):
+    text = str(error or "").lower()
+    return ("project_not_open" in text or "project is not open" in text
+            or "no open project" in text or "no active project" in text)
+
+
+def _true_media_suffix(path):
+    """Detect real container/image suffix from magic bytes so misnamed files (e.g. JPEG as .png) import cleanly."""
+    suffix = Path(path).suffix.lower()
+    try:
+        with Path(path).open("rb") as stream:
+            head = stream.read(16)
+    except OSError:
+        return suffix
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return ".wav"
+    if head.startswith(b"fLaC"):
+        return ".flac"
+    return suffix
 
 
 def local_opener():
@@ -180,7 +208,13 @@ class DesignSession:
                 try:
                     if self.call is None:
                         self.start()
-                    project = self.call("open_project", projectId=project_id)["project"]
+                    try:
+                        project = self.call("open_project", projectId=project_id)["project"]
+                    except RuntimeError as open_err:
+                        if not (_is_project_not_open(open_err) or "list_projects" in str(open_err).lower()):
+                            raise
+                        self.call("list_projects")
+                        project = self.call("open_project", projectId=project_id)["project"]
                     break
                 except (OSError, IncompleteRead) as error:
                     self.reset()
@@ -223,6 +257,31 @@ class ReadSession(DesignSession):
             if _present_id(pid) and _present_id(folder):
                 self.project_folders[pid] = folder
 
+    def open_project(self, project_id):
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("Provide a Design project ID")
+        with self.lock:
+            for attempt in range(2):
+                try:
+                    if self.call is None:
+                        self.start()
+                        self._remember_projects(self.call("list_projects"))
+                    self.project = None
+                    try:
+                        result = self.call("open_project", projectId=project_id)
+                    except RuntimeError as open_err:
+                        if not (_is_project_not_open(open_err) or "list_projects" in str(open_err).lower()):
+                            raise
+                        self._remember_projects(self.call("list_projects"))
+                        result = self.call("open_project", projectId=project_id)
+                    self._remember_projects(result)
+                    self.project = project_id
+                    return result
+                except (OSError, IncompleteRead) as error:
+                    self.reset()
+                    if attempt or not can_reconnect(error):
+                        raise
+
     def query(self, name, project=None, **args):
         if name != "list_projects" and (not isinstance(project, str) or not project.strip()):
             raise ValueError("Provide a Design project ID")
@@ -237,7 +296,17 @@ class ReadSession(DesignSession):
                         self.project = None
                         self._remember_projects(self.call("open_project", projectId=project))
                         self.project = project
-                    result = self.call(name, **args)
+                    try:
+                        result = self.call(name, **args)
+                    except RuntimeError as call_err:
+                        if project is None or not _is_project_not_open(call_err):
+                            raise
+                        # The user switched or closed the active project in Design UI: reopen once and retry.
+                        self.project = None
+                        self._remember_projects(self.call("list_projects"))
+                        self._remember_projects(self.call("open_project", projectId=project))
+                        self.project = project
+                        result = self.call(name, **args)
                     if name == "list_projects":
                         self._remember_projects(result)
                     return result
@@ -257,9 +326,41 @@ def list_projects():
     return READS.query("list_projects")
 
 
-def ensure_design():
+def _extract_project_entries(payload):
+    if isinstance(payload, dict):
+        items = payload.get("projects")
+        if isinstance(items, list):
+            return [entry for entry in items if isinstance(entry, dict)]
+    if isinstance(payload, list):
+        return [entry for entry in payload if isinstance(entry, dict)]
+    return []
+
+
+def ensure_design(project_id=None, project_name=None):
     launch = wake_design()
-    return {**launch, "projects": list_projects()}
+    projects = list_projects()
+    if project_id is None and project_name is None:
+        return {**launch, "projects": projects}
+    if project_id is not None and project_name is not None:
+        raise ValueError("Provide either project_id or project_name, not both")
+    target_id = project_id
+    if project_name is not None:
+        needle = project_name.strip().casefold()
+        if not needle:
+            raise ValueError("project_name must be nonempty")
+        entries = _extract_project_entries(projects)
+        exact = [e for e in entries if str(e.get("name", "")).strip().casefold() == needle]
+        matches = exact or [e for e in entries if needle in str(e.get("name", "")).strip().casefold()]
+        if not matches:
+            raise ValueError(f"Design project matching '{project_name}' was not found")
+        if len(matches) > 1:
+            names = ", ".join(str(e.get("name") or e.get("projectId") or e.get("id")) for e in matches)
+            raise ValueError(f"Multiple Design projects match '{project_name}': {names}")
+        target_id = matches[0].get("projectId") or matches[0].get("id")
+        if not _present_id(target_id):
+            raise ValueError(f"Matched Design project '{project_name}' has no projectId")
+    opened = READS.open_project(target_id)
+    return {**launch, "projects": projects, "opened_project": opened}
 
 
 def design_asset_search(project_id, text=None, type=None, attributes=None, lifecycle=None, order=None,
@@ -678,3 +779,170 @@ def deliver_video(job_id, project_id, composition_id, name, segment_id=None):
             if owned and isinstance(delivered, dict):
                 release_video_stage(call, staged, owned["identity"], delivered.get("delivery"), digest)
         return delivered
+
+
+def _stage_local_asset(source_path, root, request_id, index, digest):
+    suffix = _true_media_suffix(source_path)
+    with tempfile.NamedTemporaryFile(dir=root, prefix=".minimax-asset-", delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        shutil.copyfile(source_path, temporary)
+        if sha256(temporary) != digest:
+            raise ValueError(f"Staged asset failed integrity verification: {source_path}")
+        token = temporary.name.removeprefix(".minimax-asset-")
+        staged = root / f"Asset-{request_id}-{index + 1}-{token}{suffix}"
+        if staged.is_symlink() or staged.exists():
+            raise ValueError("Design asset staging target already exists")
+        temporary.replace(staged)
+        return staged, stage_identity(staged), suffix
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _release_asset_stages(call, staged_items, delivery):
+    if not isinstance(delivery, dict) or delivery.get("status") != "completed":
+        return
+    resources = delivery.get("outputs", delivery.get("resources"))
+    if not isinstance(resources, list) or len(resources) != len(staged_items):
+        return
+    for (staged, identity, digest), resource in zip(staged_items, resources):
+        if not isinstance(resource, dict) or resource.get("availability") != "available":
+            continue
+        version = resource.get("versionId")
+        if not isinstance(version, str) or not version:
+            continue
+        try:
+            output = call("get_output", versionId=version)
+            if not isinstance(output, dict) or output.get("versionId") != version:
+                continue
+            path = Path(output["path"])
+            if (not path.is_absolute() or path.is_symlink() or not path.is_file()
+                    or not path.resolve(strict=True).is_relative_to(staged.parent) or path.samefile(staged)
+                    or path.stat().st_size != identity[2] or sha256(path) != digest):
+                continue
+            if not staged.is_symlink() and stage_identity(staged) == identity:
+                staged.unlink()
+        except (OSError, IncompleteRead, RuntimeError, ValueError, TypeError, KeyError):
+            continue
+
+
+def deliver_asset_to_design(project_id, paths, composition_id=None, composition_name=None,
+                            role="参考图", names=None):
+    """Import one or more local images/audio/videos into a Design project (auto-opening closed projects) and optional canvas."""
+    if not _present_id(project_id):
+        raise ValueError("Provide a Design project ID")
+    if isinstance(paths, str):
+        paths = [paths]
+    if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p.strip() for p in paths):
+        raise ValueError("Provide one or more absolute local asset file paths")
+    if composition_id is not None and not _present_id(composition_id):
+        raise ValueError("composition_id must be a nonempty string")
+    if composition_name is not None and not _present_id(composition_name):
+        raise ValueError("composition_name must be a nonempty string")
+    if composition_id and composition_name:
+        raise ValueError("Provide either composition_id or composition_name, not both")
+    if not _present_id(role):
+        raise ValueError("role must be a nonempty string")
+    if names is not None:
+        if not isinstance(names, list) or len(names) != len(paths) or any(not _present_id(n) for n in names):
+            raise ValueError("names must match the length of paths with nonempty strings")
+
+    validated = []
+    for idx, raw_path in enumerate(paths):
+        path = Path(raw_path)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError(f"Asset path must be an existing absolute local file: {raw_path}")
+        resolved = path.resolve(strict=True)
+        suffix = _true_media_suffix(resolved)
+        if suffix not in _DELIVERABLE_ASSET_TYPES:
+            raise ValueError(f"Unsupported local asset type '{suffix}': {resolved}")
+        size_bytes = resolved.stat().st_size
+        if size_bytes <= 0:
+            raise ValueError(f"Asset file is empty: {resolved}")
+        if size_bytes > 50 * 1024 * 1024:
+            raise ValueError(f"Design workspace-file delivery limit is 50 MiB: {resolved}")
+        display_name = names[idx].strip() if names is not None else resolved.stem[:200]
+        validated.append((resolved, display_name, sha256(resolved), suffix))
+
+    target_comp_id = composition_id
+    if target_comp_id is None and composition_name is not None:
+        try:
+            search = design_asset_search(project_id, text=composition_name.strip(), limit=20)
+            items = search.get("items") if isinstance(search, dict) else None
+            if isinstance(items, list):
+                needle = composition_name.strip().casefold()
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("name", "")).strip().casefold() == needle:
+                        cid = item.get("id")
+                        if _present_id(cid):
+                            target_comp_id = cid
+                            break
+        except _DESIGN_READ_ERRORS:
+            target_comp_id = None
+
+    request_seed = json.dumps(
+        [project_id, target_comp_id, composition_name, role, [(name, dig) for _, name, dig, _ in validated]],
+        ensure_ascii=False,
+    )
+    request_id = "asset-" + hash_bytes(request_seed.encode()).hexdigest()[:24]
+
+    with DELIVERIES.delivery(project_id) as (call, project):
+        root = Path(project["folderPath"]).resolve(strict=True)
+        staged_items = []
+        sources_payload = []
+        resources_payload = []
+        placements_payload = []
+        try:
+            for idx, (resolved, display_name, digest, suffix) in enumerate(validated):
+                staged, identity, actual_suffix = _stage_local_asset(resolved, root, request_id, idx, digest)
+                staged_items.append((staged, identity, digest))
+                key = f"asset_{idx + 1}"
+                sources_payload.append({"key": key, "path": str(staged)})
+                resources_payload.append({"key": key, "mode": "create", "name": display_name})
+                placements_payload.append({"key": key, "role": role})
+            output_spec = {"resources": resources_payload}
+            if target_comp_id is not None:
+                output_spec["composition"] = {"compositionId": target_comp_id, "placements": placements_payload}
+            elif composition_name is not None:
+                output_spec["composition"] = {"mode": "create", "name": composition_name.strip(),
+                                              "placements": placements_payload}
+            delivered = call("deliver", requestId=request_id, sources=sources_payload, output=output_spec)
+            if isinstance(delivered, dict):
+                _release_asset_stages(call, staged_items, delivered.get("delivery"))
+        except BaseException:
+            for staged, identity, _ in staged_items:
+                try:
+                    if not staged.is_symlink() and staged.exists() and stage_identity(staged) == identity:
+                        staged.unlink()
+                except OSError:
+                    pass
+            raise
+
+    store_map = _store_version_files(str(root))
+    delivery_obj = delivered.get("delivery") if isinstance(delivered, dict) else None
+    outputs_list = (delivery_obj.get("outputs", delivery_obj.get("resources"))
+                    if isinstance(delivery_obj, dict) else None) or []
+    summary_items = []
+    for idx, (resolved, display_name, digest, suffix) in enumerate(validated):
+        out = outputs_list[idx] if idx < len(outputs_list) and isinstance(outputs_list[idx], dict) else {}
+        ver_id = out.get("versionId")
+        summary_items.append({
+            "source_path": str(resolved),
+            "name": display_name,
+            "detected_suffix": suffix,
+            "sha256": digest,
+            "resourceId": out.get("resourceId"),
+            "versionId": ver_id,
+            "local_path": store_map.get(ver_id) if _present_id(ver_id) else None,
+        })
+    return {
+        "project_id": project_id,
+        "composition_id": (
+            (delivery_obj.get("compositionId") if isinstance(delivery_obj, dict) else None)
+            or target_comp_id
+        ),
+        "composition_name": composition_name,
+        "request_id": request_id,
+        "items": summary_items,
+        "delivery": delivered,
+    }

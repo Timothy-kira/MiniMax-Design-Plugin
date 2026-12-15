@@ -5,35 +5,17 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 本地模型统一规范目录与零重复下载复用（0.1.92）
+## 智能按需唤醒/释放、BGM 响度自动对齐、防膨胀转码与异构智能拼接、Colab H3/LoRA 诊断与无头 macOS 零依赖安装（0.1.93）
 
-- 统一本地模型存放规范至共享目录 **`~/.minimax-design/models/`**（可用 `MINIMAX_DESIGN_MODELS_DIR` 覆盖；UVR 音频分离模型规范路径为 `~/.minimax-design/models/audio-separation/UVR-MDX-NET-Voc_FT.onnx`），并维护共享模型登记表 `~/.minimax-design/models/models.json`。
-- 修复本机已有已校验模型时仍误提示重新下载的问题：`audio_separation_status`、`prepare_audio_separation_model` 与 `process_audio_bgm` 按「规范目录 → 共享根目录 → 旧版目录 `~/.minimax-design/audio-separation/models/` → `models.json` 登记路径 → 工作目录及常见模型目录浅层扫描」自动发现并做精确字节数与 SHA-256 校验，命中即直接复用并记入登记表；另支持 `prepare_audio_separation_model(source_path=...)` 零联网纳管已有本地模型（同盘默认零额外空间硬链接，跨盘自动回退复制，或 `adopt_mode="register"` 仅登记路径）。
+- **运行时智能按需唤醒与空闲自动释放（零常驻占用）**：新增 `runtime_lifecycle.py`，MCP 启动与 `tools/list` 保持全工具立即可见但延迟导入全部 19 个功能模块（启动零多余模块导入、零常驻线程池）；空闲超时后自动回收并发池、关闭空闲 Design HTTP/Doubao 连接（不关闭 `MiniMax Design.exe`）、限量裁剪 `source-cache` 并触发跨平台物理内存回收；UVR 音频模型、Whisper 对白识别模型与白模 OpenGL GPU 渲染上下文均在用完后于 `finally` 即时销毁释放。
+- **BGM 默认响度绝不盖过人声 & 跨段自动对齐**：`process_audio_bgm`（`replace_bgm` / `mix_bgm`）未显式传 `bgm_gain_db` 时默认启用 `auto_align_bgm=true`，流式测量有效人声响度并强制 BGM 低于人声至少 `bgm_headroom_db`（默认 `10 dB`），同时自动记忆并跨段对齐同组/同目录后续片段的 BGM 响度基线（亦支持 `reference_bgm_path` / `reference_bgm_db` 或显式 `bgm_gain_db` 覆盖）。
+- **防视频体积膨胀（3 MB → 12 MB）、修复 `color=0` 崩溃与异构 SPS/PPS 智能最小重编码拼接**：全平台编码路线（`libx264` / `h264_amf` / `h264_nvenc` / `h264_qsv` / `h264_videotoolbox` / `h264_vaapi`）新增源码率感知高质量 VBV 限幅，保持高画质同时杜绝已压缩素材重编码 4 倍暴涨；统一清洗非法 `color=0`/`2`/`3` 色彩标记避免 `x264` 报错；新增 `concat_edit_videos`（CLI：`fast_media.py concat`），参数一致走零重编码流复制，异构规格（如 `Main@4.2 color=0` + `High@4.0 bt709`）仅按锚点规格单次重编码不匹配片段、匹配片段零重编码并逐帧验证接缝。
+- **真实帧率与 59 fps / VFR 录屏精确抽帧**：`probe_edit_media` / `fast_media.py metadata` 与 `overview` 直接返回实测 `fps`、`nb_frames`、`is_vfr`、`profile`、`level` 与 `bit_rate`；`fast_media.py frames` 新增 `--time` 与 `--window START END [--step]` 基于真实 PTS 索引取帧，彻底杜绝把 59 fps 录屏误按 25 fps 算错帧号。
+- **Design 闭项 `PROJECT_NOT_OPEN` 自动恢复与本地素材一键入画布**：`design_bridge.py` 与 `doubao_design_server.py` 遇到 `PROJECT_NOT_OPEN` 自动重拉项目并重新打开目标项目重试；`ensure_design` 支持按 `project_id`/`project_name` 直接打开目标项目；新增 `deliver_asset_to_design` 支持自动打开未开项目、按文件魔数修正误命名图片后缀（如 JPEG 存为 `.png`）并直接导入指定画布。
+- **Colab H3 采样/参考图控制与 LoRA 诊断**：`plan_video` 新增 `sampler`、`scheduler`（参考生视频默认 `beta`）、`ref_image_size`（支持 `max` 保留高分辨率参考细节）及 `shift_video`/`shift_audio`（注入 `MiniMaxH3SigmaShift`）；自动拦截并提示 `@图片N` 误写、无对白声场缺失导致的乱说话风险及 Markdown 表头噪声；`register_lora` 检查本地 `.safetensors` 是否补丁 `audio_patch_proj`/`audio_out` 音频头及 `adaln` 层；远端 `runtime_remote.py` 在渲染后自动扫描 `comfy.log` 报告未加载的 LoRA 权重键。
+- **无头 macOS 零 Xcode Command Line Tools 一键安装**：移除 `.mcp.json` / `mcp_config.json` 中的 `--no-python-downloads`，新增跨平台 `install.sh`（自动安装静态 `uv` 并通过 `uv run --no-project --python 3.12` 自动拉取独立 Python，彻底绕开无 GUI 环境下 Apple `/usr/bin/python3` 占位存根与 Xcode CLT 弹窗限制）；同时修复 Windows WMI 后台守护进程继承当前环境变量的问题。
 
-
-## 本地高速白模预演、中间产物自动清理与跨 Agent 剧本/提示词版本管理（0.1.91）
-
-- **`camera-movement` 内置跨平台高速白模引擎**：新增 `scripts/blockout_primitives.py` 与 `scripts/blockout_engine.py`（支持 Windows / macOS Apple M 系列 / Linux 的 OpenGL 3.3 Core）。静态场景一次上传 GPU、动态角色/粒子走 GPU 实例化、多点烛火/辉光与 Y 轴翻转迁入 GPU 着色器（与原 CPU 渲染等价 `PSNR > 50 dB`），HUD、字幕与小地图底图缓存复用，配合异步多线程编码器，30 秒 720 帧带辉光白模渲染耗时从约 180 秒降至 **~7 秒**。
-- **按镜头增量缓存、一步联络表与自动清理中间产物**：检查帧一步内存直出单张 `≤ 1800px` JPEG 联络表并输出 3D→2D 构图及 GPU 深度遮挡诊断（免写零散 PNG 与手写拼图脚本，也不触发宿主缩图重编码）；正式出片边渲边取验证联络表（零渲染后解码），局部改镜头仅重渲变更镜并以 FFmpeg `-f concat -c copy` 毫秒级无损拼接（单镜修改约 **1.8 秒**）。出片及核对后自动清理 `.blockout_cache/`、`检查帧/`、草稿/核对联络表与临时渲染文件，保留成片 `*.mp4`、脚本 `*.py`、`.assets.json` 与 `.doc-revisions/`。另提供多线程 `pack-images` 命令行，一次打包多张参考图。
-- **跨 Agent 素材绑定、版本维护记录、快速 Diff 与场次/分段顺序绑定**：新增统一 MCP 工具 `prompt_asset_bindings`（`bind` / `snapshot` / `mark` / `history` / `diff` / `sequence` / `get` / `list` / `pack`，其中全部只读动作走并发本地读通道）：
-  - 在每份剧本或分镜提示词旁维护 `<名称>.assets.json` 与 `.doc-revisions/` 不可变快照，精确记录 `@图片N`/`@视频N`/`@音频N` 顺序、本地路径、SHA-256、图像尺寸及 Design 项目/版本 ID，支持实时缺图与漂移检测；
-  - 支持 `active` / `draft` / `superseded` / `discarded` 生命周期打标（`list` 默认过滤已丢弃/被取代旧版，`get` 主动告警并指向替代新版，杜绝跨 Agent 误选旧稿）；
-  - 支持剧本与提示词的版本留痕（`snapshot` / `history`）与一键差异对比（`diff` 支持同文件任意 `v1..vN`/`live` 或跨文件 `compare_path`，直接列出变更镜头/章节与素材槽位差异）；
-  - 支持用 `sequence` 在 `prompt-sequence.json` 中绑定同集多场及每场拆出的多段 15s/30s 提示词前后顺序、母稿与累计时间偏移，自动回写各段的 `prev_path`/`next_path` 并在存在废弃/缺文件段落时告警；同时 `design_asset_members` 在本地项目 `store/` 命中版本文件时直接附带 `local_path`。
-
-
-## 本地离线音频分离、去/换背景音乐与无损回填（0.1.90）
-
-- 新增 **`audio-separation`** 技能与 3 个精简 MCP 工具（`audio_separation_status`、`prepare_audio_separation_model`、`process_audio_bgm`），基于 PyAV 与本地 `UVR-MDX-NET-Voc_FT.onnx` 实现离线无损分轨（默认 24-bit WAV；`separate` 模式默认在同一次流式推理中同时拆出**人声 `vocals`、独立特效声 `sfx`、纯背景音乐 `bgm` 与完整伴奏 `accompaniment`**，满足 `vocals + sfx + bgm == 原音频`，避免误去特效声）、区间去背景音乐（保留音效、区间外原声逐采样不动，边界 0.1 秒交叉淡化，也可同时导出独立 `sfx` / `bgm` 轨）、一条龙流式混入新 BGM 及视频零重编码无损回填（PyAV 视频流直拷，无需系统 `ffmpeg`）。
-- 全平台自动适配 **Windows / macOS（Apple M 系列）/ Linux**（Intel / AMD / Apple Silicon）：默认采用关闭 CPU Arena 的直调 `onnxruntime` 单原生窗流式推理（与整段 `sherpa-onnx` 数值等价 `SNR > 120 dB`，并将峰值内存稳定控制在 **≤ 1.45 GB**，支持 10 分钟以上长音频不 OOM；无 `onnxruntime` 时自动回退 `sherpa-onnx` 单窗非复用模式），去音乐 STFT + 2D 中值掩码采用 512 采样对齐分块与多线程并行（与整段逐字节一致），线程数按物理核 / Apple 性能核自动选优，加速后端经实测诚实上报（绝不谎报 GPU）。
-- 模型按需下载且严守授权门禁：模型缺失或指纹不符时绝不静默下载，返回精确字节数、SHA-256 与多镜像源请求授权，获批后支持 HTTP `Range` 断点续传、全文件 SHA-256 校验与原子落盘；超长区间（> 50 秒）自动脱离 MCP 连接在独立后台进程运行，随时通过 `audio_separation_status(job_id=...)`（已接入 `read_batch`）查询逐块进度，或通过 `process_audio_bgm(mode="cancel", job_id=...)` 安全取消。
-
-## 本地读取、抽帧与并发交互（0.1.85）
-
-- 同时列模型卡、LoRA、探针媒体规格或查询多个作业状态时，用一次 `read_batch` 提交独立查询。最多 20 项、**6 路并行**（本机只读通道 `local_reads` 同样支持最高 6 路并发），按输入顺序返回结果；需要遇错即停时设 `stop_on_error`。
-- `probe_edit_media` 与 `align_edit_timeline` 优先在 MCP 进程内直读直算（免反复拉起子进程），并复用跨会话共享的 `~/.minimax-design/source-cache`（缓存已核验的媒体规格、色彩识别、帧表与文件指纹；支持 Windows NTFS/ReFS、Linux 本地文件系统及 **macOS / Apple M 系列本地 APFS/HFS**，文件任意修改即自动失效）。只读时间轴排布不再被渲染或烧录字幕锁阻塞。
-- 对规范逐行恒定帧率 H.264（`avc1`）与含 10-bit 在内的 HEVC（`hvc1`）（含无前导编辑表、无丢帧且 PTS 严格双射的常规 B 帧 MP4），`frames` 即使不传 `--index` 也默认启用内存 `packet_index()` + 精确整数 PTS 关键帧跳转（与从第 0 帧顺序解码逐字节一致，不损失精细剪辑精度；VFR 或带前导编辑表自动回退精确解码表）。无损 PNG 统一使用 `-compression_level 1` 快压；`overview` 与粗剪联络表 4 线程并发生成；`export_video_screenshots(..., times=...)` 在候选模式下额外生成单张编号 `contact_sheet`，便于 Agent 一次读图初筛后再按需放大终选帧。
-- 全文件强校验在 `frames --index` 与 `segment --cache` 仍为默认；时间轴对齐与粗剪在受信本地盘默认使用 `trusted-local`（含 `ChangeTime` 与三段采样校验，可显式切回 `strict`）。仅在导出本地中间片时，可用 `--no-faststart` 跳过 MP4 索引搬移。计划计算期间可以独立查询或取消已有作业；完成画布交付后继续以全文件 SHA-256 校验收据。
+> 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 
@@ -58,7 +40,7 @@
 需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+ 和 uv。剧本、分镜、画布和本地剪辑可以直接使用。Relax Agent 是 Colab 生成与会话通知的配套插件。
 
 - **Antigravity**：将 `plugins/minimax-design` 安装或同步到 `~/.gemini/config/plugins/minimax-design`（使用 `plugin.json` 与 `mcp_config.json`）。Windows 下可将 `mcp_config.json` 中本地服务的 `command` 设为无控制台 `uvw.exe`；后台监听与工作进程支持自动通过 WMI 脱离受限作业对象。插件可复用 Antigravity 安装的 Relax Agent。[Antigravity 本地插件](https://antigravity.google/docs/ide/plugins/)
-- **Codex**：在仓库根目录执行 `python install.py`（macOS / Linux 用 `python3 install.py`）。安装器在 Windows 选择无控制台 `uvw.exe`，其他平台选择 `uv`。
+- **Codex**：Windows 在仓库根目录执行 `python install.py`；macOS（含无图形界面 / 未安装 Xcode Command Line Tools 的环境）或 Linux 直接执行 `sh install.sh`（自动安装独立 `uv` 并使用独立 Python 3.12，无需系统 `python3` 或 Xcode CLT），也可用 `python3 install.py`。安装器在 Windows 选择无控制台 `uvw.exe`，其他平台选择 `uv`。
 - **MiniMax Code**：将 `plugins/minimax-design` 安装或同步到 `~/.minimax/plugins/minimax-design`（使用 `.minimax-plugin/plugin.json`、`servers.mcp.json` 与内置 `skills/`）。
 
 一台机器上使用多个宿主时，在解压后的发布包根目录执行 `python install.py --all-hosts`。三种标准宿主共用一份版本化发布包，更新器只写各安装目录发生变化的文件，保留本机的启动配置，并复用现有 Codex 市场来源。重跑同一版时可直接跳过安装；用 `--dry-run` 查看计划。首次更新现有独立并行宿主时，用 `--parallel-launcher` 指向该宿主自己的 `.cmd` 启动器，后续更新会沿用已登记的路径并重新核对包指纹。升级已有旧版时，如果本机还没有对应的发布基线，可以用 `--previous` 指定解压后的上一版包根目录。

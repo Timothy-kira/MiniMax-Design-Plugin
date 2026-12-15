@@ -70,7 +70,7 @@ def python_for(script, action=None):
         if not ffprobe and ffmpeg:
             executable = Path(ffmpeg)
             ffprobe = executable.with_name("ffprobe" + executable.suffix).is_file()
-        if script == "fast_media.py" and action not in {"segment", "screenshot", "assemble"}:
+        if script == "fast_media.py" and action not in {"segment", "screenshot", "assemble", "concat"}:
             # The MCP caller uses only the metadata subcommand, which can use PyAV alone.
             return media_python(()) if ffprobe else media_python(("av",))
         if not ffmpeg:
@@ -179,6 +179,18 @@ def render_edit_segment(source, output, start=0, duration=None, cache=None, enco
         args += ["--dlog-lut", dlog_lut]
     if not auto_dlog:
         args.append("--no-auto-dlog")
+    return run_media_tool("fast_media.py", args, timeout=600)
+
+
+def concat_edit_videos(sources, output, anchor_index=None, encoder="auto"):
+    """Join local MP4 clips with pure stream copy when compatible, or minimal single-clip re-encode on SPS/PPS/profile/color mismatch."""
+    if not isinstance(sources, list) or len(sources) < 2 or any(not isinstance(s, str) or not Path(s).is_absolute() for s in sources):
+        raise ValueError("Provide at least two absolute local source video paths")
+    if not isinstance(output, str) or not Path(output).is_absolute():
+        raise ValueError("Provide an absolute local output .mp4 path")
+    args = ["concat", output, *sources, "--encoder", encoder]
+    if anchor_index is not None:
+        args += ["--anchor", str(anchor_index)]
     return run_media_tool("fast_media.py", args, timeout=600)
 
 

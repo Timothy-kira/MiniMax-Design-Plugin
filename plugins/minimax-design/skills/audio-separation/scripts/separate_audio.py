@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from fractions import Fraction
 import gc
 import importlib.util
@@ -62,6 +63,148 @@ LOCAL_ORT_PROVIDER_MAP = {
 }
 ORT_PROVIDER_TO_NAME = {v: k for k, v in LOCAL_ORT_PROVIDER_MAP.items()}
 SOUNDFILE_DIRECT_EXTS = {".wav", ".flac", ".aif", ".aiff", ".aifc", ".ogg", ".oga", ".caf", ".rf64", ".w64"}
+
+
+def _trim_process_memory() -> None:
+    """Force GC and ask the OS to release freed UVR ONNX Runtime working-set pages immediately."""
+    gc.collect()
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetProcessWorkingSetSize(ctypes.c_void_p(k32.GetCurrentProcess()), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+class _StreamingGatedMeter:
+    """O(1)-RAM ITU-style gated active RMS loudness meter over 400ms frames."""
+
+    def __init__(self, sr: int):
+        self.sr = max(1, int(sr))
+        self.win = max(1, int(round(0.4 * self.sr)))
+        self._buf_sq = 0.0
+        self._buf_n = 0
+        self._frame_ms: list[float] = []
+        self._peak = 0.0
+
+    def update(self, arr) -> None:
+        import numpy as np
+
+        if arr is None or arr.size == 0:
+            return
+        x = np.asarray(arr, dtype=np.float32)
+        if x.ndim == 1:
+            x = x[:, None]
+        p = float(np.max(np.abs(x)))
+        if p > self._peak:
+            self._peak = p
+        # Mean square across channels per sample
+        ms_per_sample = np.mean(x * x, axis=1, dtype=np.float64)
+        idx = 0
+        total = ms_per_sample.shape[0]
+        while idx < total:
+            take = min(self.win - self._buf_n, total - idx)
+            self._buf_sq += float(np.sum(ms_per_sample[idx : idx + take]))
+            self._buf_n += take
+            idx += take
+            if self._buf_n >= self.win:
+                self._frame_ms.append(self._buf_sq / float(self._buf_n))
+                self._buf_sq = 0.0
+                self._buf_n = 0
+
+    def summarize(self) -> dict:
+        if self._buf_n > 0 and (not self._frame_ms or self._buf_n >= self.win // 4):
+            self._frame_ms.append(self._buf_sq / float(self._buf_n))
+        peak_db = round(20.0 * math.log10(max(self._peak, 1e-12)), 2)
+        if not self._frame_ms:
+            return {"active_db": None, "integrated_db": None, "peak_db": peak_db, "active_ratio": 0.0}
+        # Absolute gate at -60 dBFS (mean square = 1e-6)
+        abs_thresh = 1e-6
+        above_abs = [e for e in self._frame_ms if e > abs_thresh]
+        if not above_abs:
+            return {"active_db": None, "integrated_db": None, "peak_db": peak_db, "active_ratio": 0.0}
+        ungated_mean = sum(above_abs) / float(len(above_abs))
+        integrated_db = round(10.0 * math.log10(max(ungated_mean, 1e-12)), 2)
+        # Relative gate at -10 dB below ungated mean (0.1x power) to isolate active speech/music
+        rel_thresh = max(abs_thresh, ungated_mean * 0.1)
+        active = [e for e in above_abs if e >= rel_thresh]
+        active_mean = sum(active) / float(len(active)) if active else ungated_mean
+        active_db = round(10.0 * math.log10(max(active_mean, 1e-12)), 2)
+        ratio = round(len(active) / float(len(self._frame_ms)), 3)
+        return {
+            "active_db": active_db,
+            "integrated_db": integrated_db,
+            "peak_db": peak_db,
+            "active_ratio": ratio,
+        }
+
+
+def _measure_wav_loudness(wav_path: Path, start_sample: int = 0, end_sample: int | None = None) -> dict:
+    import soundfile as sf
+
+    with sf.SoundFile(str(wav_path), mode="r") as rf:
+        sr = rf.samplerate
+        total = rf.frames
+        s0 = max(0, min(total, int(start_sample)))
+        s1 = total if end_sample is None else max(s0, min(total, int(end_sample)))
+        meter = _StreamingGatedMeter(sr)
+        blk = sr * 2
+        pos = s0
+        while pos < s1:
+            cnt = min(blk, s1 - pos)
+            rf.seek(pos)
+            meter.update(rf.read(cnt, dtype="float32", always_2d=True))
+            pos += cnt
+    return meter.summarize()
+
+
+def _read_bgm_baseline(baseline_file: Path | None, group_key: str | None) -> dict | None:
+    if not baseline_file or not group_key or not baseline_file.is_file():
+        return None
+    try:
+        data = json.loads(baseline_file.read_text(encoding="utf-8"))
+        groups = data.get("groups") if isinstance(data, dict) else None
+        entry = groups.get(group_key) if isinstance(groups, dict) else None
+        if isinstance(entry, dict) and isinstance(entry.get("target_bgm_db"), (int, float)):
+            return entry
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _write_bgm_baseline(baseline_file: Path | None, group_key: str | None, entry: dict) -> None:
+    if not baseline_file or not group_key:
+        return
+    try:
+        baseline_file.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if baseline_file.is_file():
+            try:
+                loaded = json.loads(baseline_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                data = {}
+        groups = data.get("groups")
+        if not isinstance(groups, dict):
+            groups = {}
+        groups[group_key] = entry
+        # Bound history to most recent 128 groups so file stays tiny
+        if len(groups) > 128:
+            ranked = sorted(groups.items(), key=lambda kv: kv[1].get("updated_at", 0.0), reverse=True)
+            groups = dict(ranked[:128])
+        data["schema"] = "minimax-design.bgm-loudness.v1"
+        data["groups"] = groups
+        tmp = baseline_file.with_name(f".{baseline_file.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, baseline_file)
+    except OSError:
+        return
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -243,6 +386,7 @@ def _probe_ort_provider(model_path: str | None, requested: str, threads: int) ->
                 "verified_with_model": False,
                 "notes": notes,
             }
+        sess = None
         try:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = max(1, min(4, threads))
@@ -253,7 +397,6 @@ def _probe_ort_provider(model_path: str | None, requested: str, threads: int) ->
             bound = list(sess.get_providers())
             if ep not in bound:
                 notes.append(f"ORT did not bind '{ep}' (bound={bound}); falling back.")
-                del sess
                 continue
             # Quick dummy shape run to confirm the EP actually executes UVR ops without runtime error
             import numpy as np
@@ -264,10 +407,9 @@ def _probe_ort_provider(model_path: str | None, requested: str, threads: int) ->
             out = sess.run([out_name], {inp.name: dummy})[0]
             if not np.all(np.isfinite(out)):
                 notes.append(f"ORT provider '{ep}' returned non-finite output; falling back to CPU.")
-                del sess, dummy, out
+                del dummy, out
                 continue
-            del sess, dummy, out
-            gc.collect()
+            del dummy, out
             return {
                 "available": True,
                 "available_providers": local_available,
@@ -281,6 +423,10 @@ def _probe_ort_provider(model_path: str | None, requested: str, threads: int) ->
         except Exception as exc:
             notes.append(f"ORT provider '{ep}' failed live verification ({exc}); falling back.")
             continue
+        finally:
+            if sess is not None:
+                sess = None
+                _trim_process_memory()
 
     return {
         "available": True,
@@ -597,7 +743,7 @@ class _OrtUvrRunner:
 
     def close(self) -> None:
         self.sess = None
-        gc.collect()
+        _trim_process_memory()
 
 
 class _SherpaUvrRunner:
@@ -633,7 +779,7 @@ class _SherpaUvrRunner:
         return voc, acc
 
     def close(self) -> None:
-        gc.collect()
+        _trim_process_memory()
 
 
 def _median_1d_threaded(arr, size: tuple[int, int], workers: int):
@@ -980,6 +1126,7 @@ def _stream_uvr_region_to_wavs(
     effective_provider = "cpu"
     provider_notes: list[str] = []
     chunks_done = 0
+    vocals_meter = _StreamingGatedMeter(UVR_SR)
 
     try:
         with sf.SoundFile(str(uvr_src_path), mode="r") as rf:
@@ -1008,6 +1155,7 @@ def _stream_uvr_region_to_wavs(
 
             def emit_block(voc_blk, acc_blk, mix_blk, valid_len: int) -> None:
                 nonlocal prev_voc_tail, prev_acc_tail, pending_voc, pending_acc, pending_mix, pending_valid
+                vocals_meter.update(voc_blk[:valid_len])
                 if vf is not None:
                     vf.write(np.clip(_match_channels(voc_blk[:valid_len], w_ch), -1.0, 1.0))
                 if af is not None:
@@ -1193,6 +1341,7 @@ def _stream_uvr_region_to_wavs(
         "provider_notes": provider_notes,
         "chunks": chunks_done,
         "resampled": need_resample,
+        "vocals_loudness": vocals_meter.summarize(),
     }
 
 
@@ -1283,8 +1432,16 @@ def _stream_mix_new_bgm(
     mix_end_sample: int,
     tmp_dir: Path,
     cancel_flag: Path | None,
+    auto_align_bgm: bool = False,
+    bgm_gain_explicit: bool = False,
+    bgm_headroom_db: float = 10.0,
+    vocals_active_db: float | None = None,
+    reference_bgm_path: Path | None = None,
+    reference_bgm_db: float | None = None,
+    bgm_baseline_file: Path | None = None,
+    bgm_loudness_group: str | None = None,
 ) -> dict:
-    """Stream-mix new BGM onto base_wav in O(1) RAM with fades, loop, gain, and gentle peak protection."""
+    """Stream-mix new BGM onto base_wav in O(1) RAM with auto loudness alignment, fades, loop, and peak protection."""
     import numpy as np
     import soundfile as sf
 
@@ -1298,11 +1455,106 @@ def _stream_mix_new_bgm(
         else:
             raise ValueError(f"bgm_start ({bgm_start}s) 超出新 BGM 总时长 ({bgm_info['duration']:.2f}s)")
 
+    mix_len = max(0, mix_end_sample - mix_start_sample)
+    applied_bgm_gain_db = float(bgm_gain_db)
+    loudness_alignment: dict = {"enabled": bool(auto_align_bgm)}
+
+    if auto_align_bgm:
+        # Measure BGM loudness over the actual played span (or full file if looped)
+        bgm_measure_end = bgm_total if (bgm_loop and (bgm_offset + mix_len) > bgm_total) else min(bgm_total, bgm_offset + max(mix_len, sr))
+        bgm_stats = _measure_wav_loudness(bgm_wav, bgm_offset, bgm_measure_end)
+        bgm_src_db = bgm_stats.get("active_db")
+        if bgm_src_db is None:
+            bgm_stats = _measure_wav_loudness(bgm_wav, 0, bgm_total)
+            bgm_src_db = bgm_stats.get("active_db")
+
+        # Measure active voice loudness (prefer isolated UVR vocals if available, else gated active loudness of base_wav)
+        voice_source = "uvr_vocals" if vocals_active_db is not None else "base_audio_gated"
+        eff_voice_db = vocals_active_db
+        if eff_voice_db is None:
+            base_stats = _measure_wav_loudness(base_wav, mix_start_sample, mix_end_sample)
+            eff_voice_db = base_stats.get("active_db")
+        if eff_voice_db is not None:
+            eff_voice_db = round(float(eff_voice_db) + float(voice_gain_db), 2)
+
+        # Resolve cross-segment reference BGM loudness baseline (explicit dB > reference file > saved group baseline)
+        ref_db: float | None = None
+        align_source = "vocal_headroom_initial"
+        if reference_bgm_db is not None:
+            ref_db = round(float(reference_bgm_db), 2)
+            align_source = "explicit_reference_db"
+        elif reference_bgm_path is not None:
+            ref_wav = tmp_dir / "decoded_ref_bgm.wav"
+            _decode_to_temp_wav(reference_bgm_path, ref_wav, audio_stream_idx=0, target_sr=sr, target_channels=channels)
+            ref_stats = _measure_wav_loudness(ref_wav)
+            if ref_stats.get("active_db") is not None:
+                ref_db = float(ref_stats["active_db"])
+                align_source = "reference_bgm_path"
+        else:
+            saved_base = _read_bgm_baseline(bgm_baseline_file, bgm_loudness_group)
+            if saved_base is not None:
+                ref_db = round(float(saved_base["target_bgm_db"]), 2)
+                align_source = "previous_segment_baseline"
+
+        voice_ceiling_db = (
+            round(eff_voice_db - float(bgm_headroom_db), 2)
+            if (eff_voice_db is not None and eff_voice_db > -55.0)
+            else None
+        )
+        clamped_below_voice = False
+        if ref_db is not None:
+            target_bgm_db = ref_db
+            if voice_ceiling_db is not None and target_bgm_db > voice_ceiling_db:
+                target_bgm_db = voice_ceiling_db
+                clamped_below_voice = True
+        elif voice_ceiling_db is not None:
+            target_bgm_db = min(voice_ceiling_db, max(-42.0, min(-14.0, voice_ceiling_db)))
+            clamped_below_voice = True
+        else:
+            target_bgm_db = -24.0
+            align_source = "silent_voice_default"
+
+        offset_db = float(bgm_gain_db) if bgm_gain_explicit else 0.0
+        target_bgm_db = round(target_bgm_db + offset_db, 2)
+        if voice_ceiling_db is not None and not bgm_gain_explicit and target_bgm_db > voice_ceiling_db:
+            target_bgm_db = voice_ceiling_db
+            clamped_below_voice = True
+
+        if bgm_src_db is not None:
+            applied_bgm_gain_db = round(max(-48.0, min(24.0, target_bgm_db - float(bgm_src_db))), 2)
+        else:
+            applied_bgm_gain_db = -12.0
+
+        loudness_alignment = {
+            "enabled": True,
+            "alignment_source": align_source,
+            "voice_measurement_source": voice_source,
+            "voice_active_db": eff_voice_db,
+            "bgm_source_db": bgm_src_db,
+            "reference_bgm_db": ref_db,
+            "bgm_headroom_db": float(bgm_headroom_db),
+            "voice_ceiling_db": voice_ceiling_db,
+            "target_bgm_db": target_bgm_db,
+            "applied_gain_db": applied_bgm_gain_db,
+            "clamped_below_voice": clamped_below_voice,
+            "loudness_group": bgm_loudness_group,
+        }
+        if bgm_baseline_file and bgm_loudness_group and reference_bgm_db is None:
+            _write_bgm_baseline(
+                bgm_baseline_file,
+                bgm_loudness_group,
+                {
+                    "target_bgm_db": target_bgm_db,
+                    "voice_active_db": eff_voice_db,
+                    "bgm_source": str(new_bgm_source),
+                    "updated_at": time.time(),
+                },
+            )
+
     v_lin = float(10.0 ** (voice_gain_db / 20.0))
-    b_lin = float(10.0 ** (bgm_gain_db / 20.0))
+    b_lin = float(10.0 ** (applied_bgm_gain_db / 20.0))
     fi_n = max(0, int(round(bgm_fade_in * sr)))
     fo_n = max(0, int(round(bgm_fade_out * sr)))
-    mix_len = max(0, mix_end_sample - mix_start_sample)
     blk = sr * 2  # ~0.7 MB buffer
 
     peak = 0.0
@@ -1368,11 +1620,12 @@ def _stream_mix_new_bgm(
     return {
         "bgm_source": str(new_bgm_source),
         "bgm_duration": round(bgm_info["duration"], 3),
-        "bgm_gain_db": bgm_gain_db,
+        "bgm_gain_db": applied_bgm_gain_db,
         "voice_gain_db": voice_gain_db,
         "bgm_loop": bgm_loop,
         "peak_dbfs": round(20.0 * math.log10(max(peak, 1e-12)), 2),
         "limiter_engaged": limiter_engaged,
+        "loudness_alignment": loudness_alignment,
     }
 
 
@@ -1636,6 +1889,7 @@ def cmd_process(args: argparse.Namespace) -> dict:
                 output_video = Path(spec["output_video"]).resolve() if spec.get("output_video") else None
 
                 cleaned_full_tmp = tmp_dir / "cleaned_full.wav"
+                measured_vocals_active_db: float | None = None
                 if not skip_uvr:
                     metrics = _StreamingMetrics(UVR_SR)
                     reg_clean_tmp = tmp_dir / "region_cleaned.wav"
@@ -1676,6 +1930,9 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         "resampled": run_info["resampled"],
                         "metrics": metrics.summarize(),
                     })
+                    vloud = run_info.get("vocals_loudness") or {}
+                    if isinstance(vloud.get("active_db"), (int, float)):
+                        measured_vocals_active_db = float(vloud["active_db"])
                     if voc_tmp and spec.get("vocals_output"):
                         vf_dst = Path(spec["vocals_output"]).resolve()
                         _atomic_publish(voc_tmp, vf_dst)
@@ -1738,6 +1995,14 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         mix_end_sample=m_end,
                         tmp_dir=tmp_dir,
                         cancel_flag=cancel_flag,
+                        auto_align_bgm=bool(spec.get("auto_align_bgm", False)),
+                        bgm_gain_explicit=bool(spec.get("bgm_gain_explicit", False)),
+                        bgm_headroom_db=float(spec.get("bgm_headroom_db", 10.0)),
+                        vocals_active_db=measured_vocals_active_db,
+                        reference_bgm_path=Path(spec["reference_bgm_path"]).resolve() if spec.get("reference_bgm_path") else None,
+                        reference_bgm_db=spec.get("reference_bgm_db"),
+                        bgm_baseline_file=Path(spec["bgm_baseline_file"]) if spec.get("bgm_baseline_file") else None,
+                        bgm_loudness_group=spec.get("bgm_loudness_group"),
                     )
                     result["bgm_mix"] = mix_info
                     final_mix_tmp = mixed_tmp

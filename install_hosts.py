@@ -191,7 +191,7 @@ def changes_for(target, current, release, previous, launcher=None):
         manifest = staged.after if staged else current.get(relative)
         configuration = json.loads(manifest)
         entry = configuration["mcpServers"]["minimax-design-compute"]
-        if entry.get("command") in {"uv", "uvw"} and entry["command"] != launcher:
+        if Path(str(entry.get("command", ""))).name in {"uv", "uvw"} and entry["command"] != launcher:
             entry["command"] = launcher
             after = (json.dumps(configuration, indent=2) + "\n").encode()
             if staged:
@@ -372,7 +372,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     manifest_name = ".mcp.json"
     config = json.loads(release[manifest_name])
     server = config["mcpServers"]["minimax-design-compute"]
-    if launcher and server.get("command") in {"uv", "uvw"} and server["command"] != launcher:
+    if launcher and Path(str(server.get("command", ""))).name in {"uv", "uvw"} and server["command"] != launcher:
         server["command"] = launcher
         release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
     requested = version(release)

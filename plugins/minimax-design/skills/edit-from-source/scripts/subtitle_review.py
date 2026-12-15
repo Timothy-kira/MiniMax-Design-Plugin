@@ -156,7 +156,13 @@ def review(
         video.thread_type = "AUTO"
         output_video = video_signature(video)
         duration = float((video.duration or 0) * video.time_base)
-        period = 1 / float(video.average_rate or 24)
+        effective_fps = float(
+            video.average_rate
+            or ((video.frames / duration) if video.frames and duration > 0 else 0)
+            or video.base_rate
+            or 24
+        )
+        period = 1 / effective_fps
         if not duration or not 2 <= limit <= 12 or not 16 <= width <= 1920:
             raise ValueError(
                 "Expected a timed video, width 16–1920 and 2–12 ASS events"

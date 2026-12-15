@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import math
@@ -671,7 +672,22 @@ class FastBlockoutRenderer:
             report[name] = entry
         return report
 
+    def __enter__(self) -> "FastBlockoutRenderer":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
+
     def release(self) -> None:
+        if getattr(self, "_released", False):
+            return
+        self._released = True
         for obj in (
             self._static_vao,
             self._static_vbo,
@@ -699,6 +715,7 @@ class FastBlockoutRenderer:
             self.ctx.release()
         except Exception:
             pass
+        gc.collect()
 
 
 # ---------------------------------------------------------------- Cached HUD & Minimap

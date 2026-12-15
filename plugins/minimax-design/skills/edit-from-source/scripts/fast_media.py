@@ -20,9 +20,11 @@ import zlib
 
 from media_acceleration import (
     PROXY_SCALE,
+    adapt_codec_options,
     build_routes,
     calibrated_routes,
     mark_route_failed,
+    probe_source_bitrate_bps,
     subtitle_filter,
 )
 from media_index import (GRADED_FRAME_PATTERN, atomic_write, cached_metadata, digest, packet_index,
@@ -75,6 +77,68 @@ def transcode(args, cwd=None):
     )
 
 
+def _parse_rate(value):
+    if value in (None, "", "0", "0/0", "N/A"):
+        return None
+    try:
+        frac = Fraction(str(value))
+        return float(frac) if frac > 0 else None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def _enrich_metadata(data, source):
+    """Ensure video streams always carry accurate fps, nb_frames, is_vfr and bit_rate."""
+    fmt = data.setdefault("format", {})
+    try:
+        file_size = Path(source).stat().st_size
+    except OSError:
+        file_size = None
+    if file_size is not None and not fmt.get("size"):
+        fmt["size"] = file_size
+    fmt_dur = None
+    try:
+        raw_dur = float(fmt.get("duration") or 0)
+        if math.isfinite(raw_dur) and raw_dur > 0:
+            fmt_dur = raw_dur
+    except (TypeError, ValueError):
+        pass
+    if not fmt.get("bit_rate") and file_size and fmt_dur:
+        fmt["bit_rate"] = int(file_size * 8 / fmt_dur)
+    for stream in data.get("streams") or []:
+        if stream.get("codec_type") != "video":
+            continue
+        avg_fps = _parse_rate(stream.get("avg_frame_rate"))
+        r_fps = _parse_rate(stream.get("r_frame_rate"))
+        nb_frames = None
+        try:
+            raw_nb = int(stream.get("nb_frames") or 0)
+            if raw_nb > 0:
+                nb_frames = raw_nb
+                stream["nb_frames"] = raw_nb
+        except (TypeError, ValueError):
+            pass
+        dur = None
+        for candidate in (stream.get("duration"), fmt_dur):
+            try:
+                val = float(candidate or 0)
+                if math.isfinite(val) and val > 0:
+                    dur = val
+                    break
+            except (TypeError, ValueError):
+                pass
+        fps = avg_fps or ((nb_frames / dur) if nb_frames and dur else None) or r_fps
+        if fps is not None:
+            stream["fps"] = round(fps, 6)
+        # Detect variable frame rate when avg_frame_rate diverges cleanly from r_frame_rate
+        # (ignoring high tbn clocks like 90000/1 which ffprobe/PyAV sometimes expose as base_rate).
+        if avg_fps and r_fps and r_fps <= 240:
+            stream["is_vfr"] = abs(avg_fps - r_fps) / max(avg_fps, r_fps) > 0.01
+        else:
+            stream.setdefault("is_vfr", False)
+    return data
+
+
 def _probe_metadata(source):
     probe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
     if not probe:
@@ -87,19 +151,22 @@ def _probe_metadata(source):
             # PyAV can inspect the source without an FFmpeg executable.
             pass
     if probe:
-        return json.loads(
-            call(
-                [
-                    probe,
-                    "-v",
-                    "error",
-                    "-of",
-                    "json",
-                    "-show_format",
-                    "-show_streams",
-                    str(source),
-                ]
-            )
+        return _enrich_metadata(
+            json.loads(
+                call(
+                    [
+                        probe,
+                        "-v",
+                        "error",
+                        "-of",
+                        "json",
+                        "-show_format",
+                        "-show_streams",
+                        str(source),
+                    ]
+                )
+            ),
+            source,
         )
     try:
         import av
@@ -115,6 +182,13 @@ def _probe_metadata(source):
                 "codec_name": cc.name if cc else None,
                 "time_base": str(stream.time_base),
             }
+            if cc is not None:
+                br = getattr(cc, "bit_rate", None) or getattr(stream, "bit_rate", None)
+                if br:
+                    info["bit_rate"] = int(br)
+                prof = getattr(cc, "profile", None)
+                if prof:
+                    info["profile"] = str(prof)
             for key in ("start_time", "duration"):
                 value = getattr(stream, key)
                 if value is not None and stream.time_base:
@@ -126,6 +200,8 @@ def _probe_metadata(source):
                     avg_frame_rate=str(stream.average_rate or "0/0"),
                     pix_fmt=cc.format.name if cc.format else None,
                 )
+                if stream.frames:
+                    info["nb_frames"] = int(stream.frames)
                 base_rate = getattr(stream, "base_rate", None)
                 if base_rate:
                     info["r_frame_rate"] = str(base_rate)
@@ -148,19 +224,23 @@ def _probe_metadata(source):
             elif stream.type == "audio":
                 info.update(sample_rate=cc.sample_rate, channels=cc.channels, tags=stream.metadata)
             streams.append(info)
-        return {
-            "format": {
-                "format_name": container.format.name,
-                "tags": container.metadata,
-                "start_time": container.start_time / av.time_base
-                if container.start_time is not None
-                else None,
-                "duration": container.duration / av.time_base
-                if container.duration
-                else None,
+        return _enrich_metadata(
+            {
+                "format": {
+                    "format_name": container.format.name,
+                    "tags": container.metadata,
+                    "bit_rate": int(container.bit_rate) if container.bit_rate else None,
+                    "start_time": container.start_time / av.time_base
+                    if container.start_time is not None
+                    else None,
+                    "duration": container.duration / av.time_base
+                    if container.duration
+                    else None,
+                },
+                "streams": streams,
             },
-            "streams": streams,
-        }
+            source,
+        )
 
 
 def metadata(source, *, use_cache=True):
@@ -200,18 +280,46 @@ def encoder_routes(
     requested, source, workload, duration=None, video_index=None, start=0, media=None, *, lut=None, faststart=True
 ):
     threads = cpu_threads()
-    routes = build_routes(requested, workload, ENCODERS, threads)
+    source_bitrate_bps = None
+    stream = None
+    try:
+        if media is None and source is not None and Path(source).is_file():
+            media = metadata(source)
+        if media is not None:
+            stream = next(
+                (
+                    item
+                    for item in media["streams"]
+                    if item["codec_type"] == "video"
+                    and (video_index is None or item["index"] == video_index)
+                ),
+                None,
+            )
+            if lut is None:
+                source_bitrate_bps = probe_source_bitrate_bps(media, source, stream)
+    except (OSError, RuntimeError, ValueError, KeyError):
+        pass
+    routes = build_routes(
+        requested,
+        workload,
+        ENCODERS,
+        threads,
+        source_bitrate_bps=source_bitrate_bps,
+        width=stream.get("width") if stream else None,
+        height=stream.get("height") if stream else None,
+    )
     if requested != "auto":
         return routes, None
     try:
         if media is None:
             media = metadata(source)
-        stream = next(
-            item
-            for item in media["streams"]
-            if item["codec_type"] == "video"
-            and (video_index is None or item["index"] == video_index)
-        )
+        if stream is None:
+            stream = next(
+                item
+                for item in media["streams"]
+                if item["codec_type"] == "video"
+                and (video_index is None or item["index"] == video_index)
+            )
         remaining = None
         for value in (stream.get("duration"), media["format"].get("duration")):
             try:
@@ -617,6 +725,57 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     }
 
 
+def _resolve_time_frames(source, times, window, step, args, source_identity, source_sha256):
+    """Resolve real playback seconds or a time window into exact zero-based frame indices via PTS index."""
+    requested_times = list(times or [])
+    if window is not None:
+        start_s, end_s = window
+        if not (math.isfinite(float(start_s)) and math.isfinite(float(end_s)) and 0 <= start_s <= end_s):
+            raise ValueError("--window requires 0 <= START <= END")
+        if step is not None and (not math.isfinite(float(step)) or step <= 0):
+            raise ValueError("--step must be a positive number of seconds")
+    with tempfile.TemporaryDirectory(prefix="minimax-pts-") as temp:
+        stage = Path(temp)
+        cache = getattr(args, "index", None) or source_cache(source) or stage / "index"
+        sha = source_sha256 or digest(source, cache, getattr(args, "fingerprint", "strict"))
+        index_data = decoded_index(
+            source, cache, stage, getattr(args, "fingerprint", "strict"),
+            source_sha256=sha, source_identity=source_identity,
+        )
+    _, unit, pts = index_data
+    if not pts:
+        raise ValueError("Source does not contain a decoded picture")
+    origin = pts[0] * unit
+    end_t = terminal_time(source, unit, pts)
+    max_sec = float((end_t if end_t is not None else pts[-1] * unit) - origin)
+    indices = []
+    if window is not None:
+        start_s, end_s = window
+        if step is None:
+            lo = bisect_left(pts, (origin + start_s) / unit)
+            hi = bisect_right(pts, (origin + end_s) / unit)
+            if lo == hi and lo > 0:
+                lo = max(0, lo - 1)
+                hi = min(len(pts), lo + 1)
+            indices.extend(range(max(0, lo), min(len(pts), hi)))
+        else:
+            t = start_s
+            while t <= end_s + Fraction(1, 100000):
+                requested_times.append(t)
+                t += step
+    for seconds in requested_times:
+        requested = origin + seconds
+        if seconds < 0 or (requested >= end_t if end_t is not None else requested > pts[-1] * unit):
+            raise ValueError(f"Requested time {float(seconds):g}s is outside the video (duration {max_sec:.3f}s)")
+        visible = max(0, min(len(pts) - 1, bisect_right(pts, requested / unit) - 1))
+        indices.append(visible)
+    wanted = sorted(set(indices))
+    if not wanted:
+        raise ValueError("No frames matched the requested time selection")
+    frame_seconds = {n: round(float(pts[n] * unit - origin), 6) for n in wanted}
+    return wanted, index_data, sha, frame_seconds
+
+
 def extract_frames(args, *, source_identity=None, source_sha256=None):
     """Resolve the capture profile before writing the selected frames."""
     from capture_color_lut import LUT_FILTER, prepare_lut
@@ -624,6 +783,32 @@ def extract_frames(args, *, source_identity=None, source_sha256=None):
 
     source = args.source.resolve(strict=True)
     original = source_stamp(source) if source_identity is None else source_identity
+    time_points = getattr(args, "times", None)
+    time_window = getattr(args, "window", None)
+    time_step = getattr(args, "step", None)
+    frame_seconds = None
+    if not getattr(args, "screenshot", False) and (time_points or time_window is not None):
+        if getattr(args, "frame", None):
+            raise ValueError("Provide either frame numbers or --time/--window, not both")
+        wanted, idx_data, sha, frame_seconds = _resolve_time_frames(
+            source, time_points, time_window, time_step, args, original, source_sha256
+        )
+        args.frame = wanted
+        args.index_data = idx_data
+        if source_sha256 is None:
+            source_sha256 = sha
+    elif not getattr(args, "frame", None):
+        raise ValueError("Provide at least one frame index, --time, or --window")
+    probe_fps = None
+    probe_vfr = None
+    try:
+        info = metadata(source)
+        v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+        if v:
+            probe_fps = v.get("fps")
+            probe_vfr = v.get("is_vfr")
+    except (OSError, RuntimeError, ValueError, KeyError):
+        pass
     capture = cached_capture(source, source_cache(source), source_sha256)
     with tempfile.TemporaryDirectory(prefix="minimax-lut-") as temporary:
         stage = Path(temporary)
@@ -647,6 +832,11 @@ def extract_frames(args, *, source_identity=None, source_sha256=None):
         )
     if lut is not None and not native:
         result["preview_color_order"] = "resize-then-lut" if quick_color else "lut-then-resize"
+    if probe_fps is not None:
+        result["fps"] = probe_fps
+        result["is_vfr"] = bool(probe_vfr)
+    if frame_seconds is not None:
+        result["frame_seconds"] = frame_seconds
     return {**result, "capture_color": capture, "color_action": action, "dlog_lut": lut}
 
 
@@ -828,12 +1018,16 @@ def overview(args):
             rendered = [render_sample(item) for item in enumerate(requested_times)]
 
         samples = []
+        video_fps = video.get("fps")
         for seconds, raw_path in rendered:
             if not raw_path.is_file():
                 continue
             name = f"sample-{len(samples) + 1:02d}.jpg"
             raw_path.rename(output / name)
-            samples.append({"requested_seconds": round(seconds, 6), "file": name})
+            entry = {"requested_seconds": round(seconds, 6), "file": name}
+            if video_fps:
+                entry["estimated_frame"] = round(seconds * video_fps)
+            samples.append(entry)
         if not samples:
             raise ValueError("No preview frames at the requested sample times")
         columns = min(4, len(samples))
@@ -853,7 +1047,14 @@ def overview(args):
         )
         (output / "timeline.json").write_text(json.dumps(samples, indent=2), "utf-8")
         output.rename(args.directory)
-    return {"directory": str(args.directory), "samples": samples}
+    return {
+        "directory": str(args.directory),
+        "samples": samples,
+        "duration": round(duration, 6),
+        "fps": video_fps,
+        "is_vfr": bool(video.get("is_vfr")),
+        "nb_frames": video.get("nb_frames"),
+    }
 
 
 def overlays(sheet, rate):
@@ -1221,25 +1422,396 @@ def audio_window(args):
     }
 
 
-def _color_args(video):
+_INVALID_COMMON_COLOR = {"", "unknown", "unspecified", "reserved", "n/a", "none", "0"}
+_INVALID_CICP_COLOR = _INVALID_COMMON_COLOR | {"2", "3"}
+
+
+def _color_args(video, *, default_hd_bt709=False):
+    """Build safe FFmpeg color signaling flags, stripping reserved/unset codes like 0 or 2 that crash x264."""
     args = []
-    for key, flag, unspecified in (
-        ("color_range", "-color_range", "0"),
-        ("color_space", "-colorspace", "2"),
-        ("color_transfer", "-color_trc", "2"),
-        ("color_primaries", "-color_primaries", "2"),
-        ("chroma_location", "-chroma_sample_location", "0"),
+    pix_fmt = str(video.get("pix_fmt") or "").lower()
+    is_yuv = not pix_fmt or "yuv" in pix_fmt or "nv12" in pix_fmt or "p010" in pix_fmt
+    has_cicp = False
+    for key, flag, invalid in (
+        ("color_range", "-color_range", _INVALID_COMMON_COLOR),
+        ("color_space", "-colorspace", _INVALID_CICP_COLOR | ({"rgb", "gbr"} if is_yuv else set())),
+        ("color_transfer", "-color_trc", _INVALID_CICP_COLOR),
+        ("color_primaries", "-color_primaries", _INVALID_CICP_COLOR),
+        ("chroma_location", "-chroma_sample_location", _INVALID_COMMON_COLOR),
     ):
         value = video.get(key)
-        if value is not None and str(value) not in {
-            "unknown",
-            "unspecified",
-            "reserved",
-            "N/A",
-            unspecified,
-        }:
-            args.extend([flag, str(value)])
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text.lower() in invalid:
+            continue
+        args.extend([flag, text])
+        if key in {"color_space", "color_transfer", "color_primaries"}:
+            has_cicp = True
+    if default_hd_bt709 and not has_cicp:
+        width = int(video.get("width") or 0)
+        height = int(video.get("height") or 0)
+        if max(width, height) >= 720:
+            if "-color_range" not in args:
+                args.extend(["-color_range", "tv"])
+            args.extend(["-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709"])
     return args
+
+
+def _has_invalid_color_tags(video):
+    for key in ("color_space", "color_transfer", "color_primaries"):
+        value = video.get(key)
+        if value is not None and str(value).strip().lower() in _INVALID_CICP_COLOR:
+            return True
+    return False
+
+
+def _normalize_h264_profile(profile):
+    if not profile:
+        return None
+    text = str(profile).strip().lower()
+    if "constrained baseline" in text or "baseline" in text:
+        return "baseline"
+    if "high 10" in text or "high10" in text:
+        return "high10"
+    if "high" in text:
+        return "high"
+    if "main" in text:
+        return "main"
+    return None
+
+
+def _format_h264_level(level):
+    if level in (None, "", 0, -99):
+        return None
+    try:
+        val = int(level)
+        if val <= 0:
+            return None
+        if val >= 10:
+            return f"{val // 10}.{val % 10}"
+        return str(val)
+    except (TypeError, ValueError):
+        text = str(level).strip()
+        return text if re.fullmatch(r"\d+(?:\.\d+)?", text) else None
+
+
+def _inspect_concat_clip(source):
+    """Inspect container, H.264 profile/level/SPS-PPS extradata, color and audio for smart concat."""
+    import av
+
+    info = metadata(source)
+    video_meta = next(
+        (s for s in info["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")),
+        None,
+    )
+    if not video_meta:
+        raise ValueError(f"No video stream in {source}")
+    audio_meta = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    extradata_sha = None
+    level_val = video_meta.get("level")
+    profile_val = video_meta.get("profile")
+    timescale = None
+    nb_frames = video_meta.get("nb_frames")
+    with av.open(str(source)) as container:
+        vstream = container.streams.video[0]
+        vcc = vstream.codec_context
+        if getattr(vcc, "extradata", None):
+            extradata_sha = hashlib.sha256(bytes(vcc.extradata)).hexdigest()
+        if not profile_val and getattr(vcc, "profile", None):
+            profile_val = str(vcc.profile)
+        if level_val in (None, -99):
+            raw_lvl = getattr(vcc, "level", None)
+            if raw_lvl is not None and raw_lvl > 0:
+                level_val = int(raw_lvl)
+        if vstream.time_base and vstream.time_base.numerator == 1:
+            timescale = int(vstream.time_base.denominator)
+        if not nb_frames:
+            nb_frames = vstream.frames or sum(1 for _ in container.decode(vstream))
+    fps = video_meta.get("fps") or _parse_rate(video_meta.get("avg_frame_rate")) or _parse_rate(video_meta.get("r_frame_rate"))
+    duration = float(video_meta.get("duration") or info["format"].get("duration") or 0)
+    color_args = _color_args(video_meta, default_hd_bt709=False)
+    has_valid_color = "-colorspace" in color_args and "-color_primaries" in color_args and "-color_trc" in color_args
+    return {
+        "source": source,
+        "size_bytes": source.stat().st_size,
+        "codec_name": video_meta.get("codec_name"),
+        "profile": _normalize_h264_profile(profile_val),
+        "raw_profile": profile_val,
+        "level": _format_h264_level(level_val),
+        "width": int(video_meta["width"]),
+        "height": int(video_meta["height"]),
+        "pix_fmt": video_meta.get("pix_fmt") or "yuv420p",
+        "fps": fps,
+        "avg_frame_rate": video_meta.get("avg_frame_rate"),
+        "timescale": timescale,
+        "extradata_sha256": extradata_sha,
+        "color_args": color_args,
+        "has_valid_color": has_valid_color,
+        "has_invalid_color": _has_invalid_color_tags(video_meta),
+        "bit_rate": probe_source_bitrate_bps(info, source, video_meta),
+        "nb_frames": int(nb_frames),
+        "duration": duration,
+        "has_audio": audio_meta is not None,
+        "audio_codec": audio_meta.get("codec_name") if audio_meta else None,
+        "audio_sample_rate": int(audio_meta["sample_rate"]) if audio_meta and audio_meta.get("sample_rate") else None,
+        "audio_channels": int(audio_meta["channels"]) if audio_meta and audio_meta.get("channels") else None,
+        "video_meta": video_meta,
+    }
+
+
+def _clip_mismatch_reasons(clip, anchor):
+    reasons = []
+    if clip["codec_name"] != anchor["codec_name"]:
+        reasons.append(f"codec:{clip['codec_name']}!={anchor['codec_name']}")
+    if (clip["width"], clip["height"]) != (anchor["width"], anchor["height"]):
+        reasons.append(f"size:{clip['width']}x{clip['height']}!={anchor['width']}x{anchor['height']}")
+    if clip["pix_fmt"] != anchor["pix_fmt"]:
+        reasons.append(f"pix_fmt:{clip['pix_fmt']}!={anchor['pix_fmt']}")
+    if clip["profile"] != anchor["profile"]:
+        reasons.append(f"profile:{clip['profile']}!={anchor['profile']}")
+    if clip["level"] != anchor["level"]:
+        reasons.append(f"level:{clip['level']}!={anchor['level']}")
+    if clip["fps"] and anchor["fps"] and abs(clip["fps"] - anchor["fps"]) > 0.05:
+        reasons.append(f"fps:{clip['fps']:.3f}!={anchor['fps']:.3f}")
+    if clip["has_invalid_color"] and anchor["has_valid_color"]:
+        reasons.append("invalid_color_tags")
+    elif clip["color_args"] != anchor["color_args"]:
+        reasons.append("color_tags_mismatch")
+    if clip["extradata_sha256"] and anchor["extradata_sha256"] and clip["extradata_sha256"] != anchor["extradata_sha256"]:
+        reasons.append("sps_pps_extradata_mismatch")
+    if clip["has_audio"] != anchor["has_audio"]:
+        reasons.append("audio_presence_mismatch")
+    elif clip["has_audio"] and (
+        clip["audio_codec"] != anchor["audio_codec"]
+        or clip["audio_sample_rate"] != anchor["audio_sample_rate"]
+        or clip["audio_channels"] != anchor["audio_channels"]
+    ):
+        reasons.append("audio_spec_mismatch")
+    return reasons
+
+
+def _verify_decoded_video(path, expected_frames, expected_shape):
+    """Decode every frame with PyAV to prove clean seam playback without SPS/PPS corruption."""
+    import av
+
+    count = 0
+    shape = None
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video:
+                return False, 0, None
+            stream = container.streams.video[0]
+            shape = (stream.codec_context.width, stream.codec_context.height)
+            for frame in container.decode(stream):
+                if frame.width != expected_shape[0] or frame.height != expected_shape[1]:
+                    return False, count, (frame.width, frame.height)
+                count += 1
+    except Exception:
+        return False, count, shape
+    return (count == expected_frames and shape == expected_shape), count, shape
+
+
+def _write_concat_list(list_path, paths):
+    lines = []
+    for path in paths:
+        escaped = str(path.resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _join_stream_copy(paths, destination, stage, *, annexb=False):
+    if not annexb:
+        list_file = stage / "concat-mp4.txt"
+        _write_concat_list(list_file, paths)
+        transcode(
+            [
+                "-f", "concat", "-safe", "0", "-i", str(list_file),
+                "-c", "copy", "-movflags", "+faststart", str(destination),
+            ],
+            stage,
+        )
+        return
+    # MPEG-TS Annex-B remux injects in-band SPS/PPS at every IDR without re-encoding pixels!
+    ts_files = []
+    has_audio = False
+    for idx, src in enumerate(paths):
+        ts_path = stage / f"part-{idx:03d}.ts"
+        probe = metadata(src)
+        clip_audio = any(s["codec_type"] == "audio" for s in probe["streams"])
+        has_audio = has_audio or clip_audio
+        args = ["-i", str(src), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "h264_mp4toannexb"]
+        if clip_audio:
+            args += ["-map", "0:a:0", "-c:a", "copy"]
+        else:
+            args += ["-an"]
+        args += ["-f", "mpegts", str(ts_path)]
+        transcode(args, stage)
+        ts_files.append(ts_path)
+    list_file = stage / "concat-ts.txt"
+    _write_concat_list(list_file, ts_files)
+    mux_args = ["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+    if has_audio:
+        mux_args += ["-bsf:a", "aac_adtstoasc"]
+    mux_args += ["-movflags", "+faststart", str(destination)]
+    transcode(mux_args, stage)
+
+
+def concat(args):
+    """Join local MP4 clips with zero re-encoding when compatible, or re-encode ONLY mismatched clips to anchor spec."""
+    sources = [Path(p).resolve(strict=True) for p in args.sources]
+    if len(sources) < 2:
+        raise ValueError("concat requires at least two input video files")
+    target = output_path(args.output, sources)
+    clips = [_inspect_concat_clip(src) for src in sources]
+    anchor_index = getattr(args, "anchor", None)
+    if anchor_index is not None:
+        if not 0 <= anchor_index < len(clips):
+            raise ValueError(f"--anchor must be between 0 and {len(clips) - 1}")
+    else:
+        # Prefer valid explicit color tags (e.g. bt709), largest matching spec group, High profile, longer duration.
+        spec_counts = {}
+        for c in clips:
+            key = (c["codec_name"], c["profile"], c["level"], c["width"], c["height"], c["pix_fmt"])
+            spec_counts[key] = spec_counts.get(key, 0) + 1
+        def anchor_score(idx):
+            c = clips[idx]
+            key = (c["codec_name"], c["profile"], c["level"], c["width"], c["height"], c["pix_fmt"])
+            return (
+                1 if c["has_valid_color"] and not c["has_invalid_color"] else 0,
+                1 if c["codec_name"] == "h264" else 0,
+                spec_counts[key],
+                1 if c["profile"] == "high" else 0,
+                c["duration"],
+            )
+        anchor_index = max(range(len(clips)), key=anchor_score)
+
+    anchor = clips[anchor_index]
+    expected_shape = (anchor["width"], anchor["height"])
+    anchor_color = list(anchor["color_args"]) or _color_args(anchor["video_meta"], default_hd_bt709=True)
+    target_fps = anchor["fps"] or 24.0
+    fps_str = f"{target_fps:.6f}".rstrip("0").rstrip(".")
+    any_audio = any(c["has_audio"] for c in clips)
+    target_sr = anchor["audio_sample_rate"] or next((c["audio_sample_rate"] for c in clips if c["audio_sample_rate"]), 48000)
+    target_ch = anchor["audio_channels"] or next((c["audio_channels"] for c in clips if c["audio_channels"]), 2)
+    target_layout = "mono" if target_ch == 1 else "stereo"
+
+    per_clip_reports = []
+    with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
+        stage = Path(stage_dir)
+        prepared_paths = []
+        prepared_frame_counts = []
+        reencoded_count = 0
+        for idx, clip in enumerate(clips):
+            reasons = [] if idx == anchor_index else _clip_mismatch_reasons(clip, anchor)
+            if not reasons and (not any_audio or clip["has_audio"]):
+                prepared_paths.append(clip["source"])
+                prepared_frame_counts.append(clip["nb_frames"])
+                per_clip_reports.append({
+                    "source": str(clip["source"]),
+                    "action": "stream_copy",
+                    "reasons": [],
+                    "color_sanitized": False,
+                    "profile": clip["profile"],
+                    "level": clip["level"],
+                    "bit_rate": clip["bit_rate"],
+                })
+                continue
+            # Re-encode ONLY this mismatched clip to match the anchor specification cleanly without size bloat.
+            reencoded_count += 1
+            norm_path = stage / f"norm-{idx:03d}.mp4"
+            codec_opts = adapt_codec_options(
+                "libx264",
+                ["-preset", "fast", "-crf", "17"],
+                "picture",
+                source_bitrate_bps=clip["bit_rate"] or anchor["bit_rate"],
+            )
+            vf_parts = []
+            if (clip["width"], clip["height"]) != expected_shape:
+                vf_parts.append(f"scale={expected_shape[0]}:{expected_shape[1]}:flags=lanczos")
+            vf_parts.append(f"format={anchor['pix_fmt']}")
+            cmd = ["-i", str(clip["source"])]
+            if any_audio and not clip["has_audio"]:
+                cmd += ["-f", "lavfi", "-i", f"anullsrc=r={target_sr}:cl={target_layout}"]
+            cmd += ["-map", "0:v:0", "-vf", ",".join(vf_parts)]
+            if clip["fps"] and abs(clip["fps"] - target_fps) > 0.05:
+                cmd += ["-r", fps_str, "-fps_mode", "cfr"]
+            else:
+                cmd += ["-fps_mode", "passthrough"]
+            cmd += ["-c:v", "libx264", *codec_opts, "-pix_fmt", anchor["pix_fmt"]]
+            if anchor["profile"] in {"baseline", "main", "high"}:
+                cmd += ["-profile:v", anchor["profile"]]
+            if anchor["level"]:
+                cmd += ["-level:v", anchor["level"]]
+            cmd += ["-threads", str(cpu_threads())]
+            if anchor["timescale"]:
+                cmd += ["-video_track_timescale", str(anchor["timescale"])]
+            cmd += [*anchor_color]
+            if any_audio:
+                if clip["has_audio"]:
+                    if (
+                        clip["audio_codec"] == "aac"
+                        and clip["audio_sample_rate"] == target_sr
+                        and clip["audio_channels"] == target_ch
+                    ):
+                        cmd += ["-map", "0:a:0", "-c:a", "copy"]
+                    else:
+                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", str(target_sr), "-ac", str(target_ch)]
+                else:
+                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+            else:
+                cmd += ["-an"]
+            cmd += ["-movflags", "+faststart", str(norm_path)]
+            transcode(cmd, stage)
+            norm_frames, _ = _count_rendered_frames(norm_path)
+            prepared_paths.append(norm_path)
+            prepared_frame_counts.append(norm_frames if norm_frames is not None else clip["nb_frames"])
+            per_clip_reports.append({
+                "source": str(clip["source"]),
+                "action": "reencoded",
+                "reasons": reasons or ["add_silent_audio_for_anchor"],
+                "color_sanitized": clip["has_invalid_color"],
+                "profile": anchor["profile"],
+                "level": anchor["level"],
+                "bit_rate": clip["bit_rate"],
+            })
+
+        expected_frames = sum(prepared_frame_counts)
+        joined = stage / "joined.mp4"
+        join_method = "mp4_concat_copy"
+        _join_stream_copy(prepared_paths, joined, stage, annexb=False)
+        ok, decoded_frames, decoded_shape = _verify_decoded_video(joined, expected_frames, expected_shape)
+        if not ok and anchor["codec_name"] == "h264":
+            # In-band Annex-B SPS/PPS join resolves differing H.264 PPS IDs with ZERO pixel re-encoding of anchor!
+            joined_ts = stage / "joined-annexb.mp4"
+            _join_stream_copy(prepared_paths, joined_ts, stage, annexb=True)
+            ok2, decoded_frames2, decoded_shape2 = _verify_decoded_video(joined_ts, expected_frames, expected_shape)
+            if ok2 or decoded_frames2 > decoded_frames:
+                joined = joined_ts
+                join_method = "annexb_ts_copy"
+                ok, decoded_frames, decoded_shape = ok2, decoded_frames2, decoded_shape2
+        if not ok:
+            raise RuntimeError(
+                f"Joined video verification failed: expected {expected_frames} frames at {expected_shape}, "
+                f"decoded {decoded_frames} frames at {decoded_shape}"
+            )
+        joined.replace(target)
+
+    mode = "stream_copy" if reencoded_count == 0 else "minimal_reencode"
+    return {
+        "output": str(target),
+        "mode": mode,
+        "join_method": join_method,
+        "anchor_index": anchor_index,
+        "reencoded_clips": reencoded_count,
+        "stream_copied_clips": len(clips) - reencoded_count,
+        "total_frames": decoded_frames,
+        "width": expected_shape[0],
+        "height": expected_shape[1],
+        "size_bytes": target.stat().st_size,
+        "input_total_bytes": sum(c["size_bytes"] for c in clips),
+        "clips": per_clip_reports,
+    }
 
 
 def _split_route_input_args(input_args):
@@ -1573,7 +2145,19 @@ def main():
     inspect = subs.add_parser("frames")
     inspect.add_argument("source", type=Path)
     inspect.add_argument("directory", type=Path)
-    inspect.add_argument("frame", nargs="+", type=int)
+    inspect.add_argument("frame", nargs="*", type=int)
+    inspect.add_argument(
+        "--time", dest="times", nargs="+", type=Fraction,
+        help="exact playback timestamps in seconds (PTS-indexed, safe for 59fps/VFR)",
+    )
+    inspect.add_argument(
+        "--window", nargs=2, type=Fraction, metavar=("START", "END"),
+        help="extract frames across [START, END] seconds using real PTS timestamps",
+    )
+    inspect.add_argument(
+        "--step", type=Fraction,
+        help="optional interval in seconds when using --window (omit to extract every frame in window)",
+    )
     inspect.add_argument("--width", type=int, default=640)
     inspect.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
     inspect.add_argument(
@@ -1685,6 +2269,18 @@ def main():
         action="store_true",
         help="skip relocating MP4 metadata for an intermediate local assembly",
     )
+    smart_cat = subs.add_parser(
+        "concat",
+        help="join local MP4 clips with stream copy when compatible or minimal single-clip re-encode on SPS/PPS/color mismatch",
+    )
+    smart_cat.add_argument("output", type=Path)
+    smart_cat.add_argument("sources", nargs="+", type=Path)
+    smart_cat.add_argument("--anchor", type=int, help="0-based clip index to keep as untouched anchor spec")
+    smart_cat.add_argument(
+        "--encoder",
+        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        default="auto",
+    )
     args = parser.parse_args()
     try:
         if args.action == "metadata":
@@ -1697,6 +2293,7 @@ def main():
                 "proxy": proxy,
                 "segment": segment,
                 "assemble": assemble,
+                "concat": concat,
                 "audio-window": audio_window,
                 "remux-audio": remux,
             }[args.action](args)

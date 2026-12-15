@@ -15,7 +15,8 @@ import av
 from PIL import Image, ImageDraw, ImageOps
 
 from capture_color_lut import LUT_FILTER, REC709_TAGS, prepare_lut, stage_lut
-from fast_media import cpu_threads, decoded_index, frames, transcode
+from fast_media import cpu_threads, decoded_index, frames, metadata, transcode
+from media_acceleration import adapt_codec_options, probe_source_bitrate_bps
 from media_index import (FINGERPRINTS, PROJECT_INDEX, cached_capture, digest, source_cache,
                          source_stamp, terminal_time)
 
@@ -177,10 +178,17 @@ def _render(source, output, first, last, start, stop, lut_dir=None):
         f"eq(PTS,round({_decimal(last_start - start)}/TB)),"
         f"round({_decimal(stop - last_start)}/TB),DURATION)'"
     )
+    codec_opts = ["-preset", "veryfast", "-crf", "15"]
+    if not lut_dir:
+        try:
+            src_bps = probe_source_bitrate_bps(metadata(source), source)
+            codec_opts = adapt_codec_options("libx264", codec_opts, "picture", source_bitrate_bps=src_bps)
+        except (OSError, RuntimeError, ValueError):
+            pass
     transcode([
         "-xerror", "-copyts", "-i", str(source), "-filter_complex", ";".join(filters),
         *maps, "-fps_mode", "passthrough", "-enc_time_base:v", "filter",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-bf", "0", "-bsf:v", final_hold,
+        "-c:v", "libx264", *codec_opts, "-bf", "0", "-bsf:v", final_hold,
         *(REC709_TAGS if lut_dir else ()),
         "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output),
     ], cwd=lut_dir)
