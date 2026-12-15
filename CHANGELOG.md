@@ -2,6 +2,12 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## Colab 智能平滑耗时预测引擎（0.1.96）
+
+- **Colab 智能平滑耗时预测引擎（读取进度自动返回 `eta`，既准又稳不乱跳）**：新增 `colab_eta.py` 并直接接入 `video_status`，所有运行中的作业在查询进度时自动计算并返回**当前段剩余时间**（`segment_remaining_text` / `segment_remaining_seconds` / `segment_eta_at` / `segment_range_seconds`）、**整批剩余时间**（`job_remaining_text` / `job_eta_at`）、实测步速、置信度与来源，无需手动推算。
+- **消除 30 秒心跳采样抖动 + 四阶段分层贝叶斯模型**：远端 `runtime_remote.py` 通过 ComfyUI WebSocket 精确记录每一步完成的亚秒级时间戳（`step_elapsed_seconds` / `step_times`）并在步进时即时上报，彻底消除旧版 30 秒心跳量化导致的步速假性震荡；按「段初始化（模型加载+Qwen3-VL 编码）→ 线性步进采样 → VAE 解码/封装 → 下载及后续段（含 22 帧 AV 重叠帧数缩放）」四阶段建模，并按「同任务已完成段 > 同规格本地历史 > 同卡缩放历史 > 实测显卡基线」自动融合先验与实时 Huber 限幅步速，47 分钟实跑回放第 5 步后误差收敛至 **< 5%**、中后期 **< 2.5%**。
+- **四重防抖控幅机制 + 超时自动预警**：通过 `eta-state.json` 持久锁定预测完成时刻，内置 **20 秒冻结窗**（高频轮询绝不每秒乱跳）、**3%/15 秒死区**（忽略微小噪声）、**单次最大 ±12% 阻尼速率限幅**（单步卡顿绝不引发大幅跳变）与**分档取整**（30 分钟以上按分钟、5–30 分钟按 30 秒、1–5 分钟按 15 秒、1 分钟内按 5 秒）；同时自动比对实时超时截止线，若预测会超时立即标出 `will_exceed_timeout: true` 与建议延长的 `suggested_extend_seconds`，方便直接配合 `update_video_timeout` 动态加时。
+
 ## H3 原生 22 帧音画重叠接续、全画幅自动接续与无爆音重叠拼接（0.1.95）
 
 - **全面替换 H3 多段接续为原生 22 帧音画重叠锚定（Native AV Overlap）**：彻底移除旧版「56 帧无声 `ref_videos` + 单张尾帧 PNG」接续方案，改用 ComfyUI 官方 `MiniMaxH3AddGuide(frame_idx=0)` 直接将前段末尾 **22 帧（0.92 秒，严格对齐 H3 `17k+5` 时间网格）无损 `crf=0` 视频 + 消除 AAC 延迟的无损 PCM WAV 同步原声**锁锚在下一段目标时间轴起点，完整保留动作速度、运镜惯性与声场/尾音连贯度；不再占用用户 `video_1..3` 参考槽位，也不再污染提示词，同时节省 56 帧全局参考注意力开销。

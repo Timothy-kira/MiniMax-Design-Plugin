@@ -129,7 +129,10 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
 expose("start_video", lazy("controller", "start_video", "colab"), "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
-expose("video_status", lazy("controller", "status", "colab"), "Read the local persisted status, release receipt and verified paths, including already downloaded segments of an unfinished batch.",
+expose("video_status", lazy("controller", "status", "colab"),
+       "Read the local persisted status, smoothed real-time ETA (current segment & full batch remaining time, "
+       "confidence, step speed and timeout risk), release receipt and verified paths, including already downloaded "
+       "segments of an unfinished batch.",
        {"job_id": STR}, ["job_id"])
 expose("colab_overview", lazy("colab_workflow", "colab_overview", "colab"),
        "Read local Relax readiness, account verification, model cards, LoRAs, cache settings and recent handoffs together. Does not contact Colab.",

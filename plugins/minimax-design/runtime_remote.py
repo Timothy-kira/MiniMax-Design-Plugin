@@ -1147,8 +1147,14 @@ def _watch_ws_progress(port, client_id, stop_event, state):
                         data = msg.get("data") or {}
                         val, mx = data.get("value"), data.get("max")
                         if isinstance(val, int) and isinstance(mx, int) and mx > 0:
+                            now_mono = time.monotonic()
+                            prev_step = state.get("step")
                             state["step"] = val
                             state["max_steps"] = mx
+                            if val != prev_step:
+                                state["step_mono"] = now_mono
+                                history = state.setdefault("step_timestamps", {})
+                                history.setdefault(val, now_mono)
     except (OSError, ValueError, RuntimeError):
         return
 
@@ -1176,6 +1182,7 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
         emit(config, "sampling", prompt_id=prompt_id, **segment_fields)
         started_at = time.monotonic()
         last_heartbeat = started_at
+        last_emitted_step = None
         while True:
             if process.poll() is not None:
                 raise RuntimeFailure("generation", f"ComfyUI 在采样时提前退出。{log_excerpt(log_path)}")
@@ -1187,10 +1194,23 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
             except (URLError, TimeoutError, ConnectionError):
                 pass
             now = time.monotonic()
-            if now - last_heartbeat >= 30:
+            cur_step = progress_state.get("step")
+            step_changed = isinstance(cur_step, int) and cur_step != last_emitted_step and (now - last_heartbeat >= 5.0)
+            if now - last_heartbeat >= 30 or step_changed:
                 extra = {k: progress_state[k] for k in ("step", "max_steps") if k in progress_state}
+                step_mono = progress_state.get("step_mono")
+                if isinstance(step_mono, float) and step_mono >= started_at:
+                    extra["step_elapsed_seconds"] = round(step_mono - started_at, 2)
+                step_hist = progress_state.get("step_timestamps")
+                if isinstance(step_hist, dict) and step_hist:
+                    extra["step_times"] = [
+                        [s, round(max(0.0, t - started_at), 2)]
+                        for s, t in sorted(step_hist.items()) if isinstance(s, int) and s >= 1
+                    ][-64:]
                 emit(config, "sampling_heartbeat", elapsed_seconds=int(now - started_at), **extra, **segment_fields)
                 last_heartbeat = now
+                if isinstance(cur_step, int):
+                    last_emitted_step = cur_step
             time.sleep(remaining(deadline, 0.5))
     finally:
         stop_ws.set()

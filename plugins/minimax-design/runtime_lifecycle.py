@@ -31,6 +31,7 @@ FEATURE_MODULES = frozenset({
     "audio_library",
     "audio_separation",
     "cleanup_tools",
+    "colab_eta",
     "colab_workflow",
     "controller",
     "design_bridge",

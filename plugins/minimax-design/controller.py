@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 
+import colab_eta
 import lora_evidence
 import managed_cli
 import relax_dependency
@@ -195,6 +196,20 @@ def directory(job_id):
     return ROOT / "jobs" / job_id
 
 
+_HISTORY_CACHE = {"root": None, "at": 0.0, "data": None}
+
+
+def _cached_history_summary(ttl_seconds=120.0):
+    now = time.monotonic()
+    key = str(ROOT)
+    if (_HISTORY_CACHE["root"] == key and _HISTORY_CACHE["data"] is not None
+            and 0.0 <= now - _HISTORY_CACHE["at"] < ttl_seconds):
+        return _HISTORY_CACHE["data"]
+    data = colab_history_summary(limit=25)
+    _HISTORY_CACHE.update(root=key, at=now, data=data)
+    return data
+
+
 def status(job_id):
     job = directory(job_id)
     status_file = job / "status.json"
@@ -222,6 +237,29 @@ def status(job_id):
     archived_log = job / "run.log.1"
     if archived_log.is_file():
         value["previous_log_path"] = str(archived_log)
+    if phase in colab_eta.ACTIVE_PHASES:
+        plan_path = job / "plan.json"
+        if plan_path.is_file():
+            try:
+                plan_data = read_json(plan_path)
+                if isinstance(plan_data, dict):
+                    started_file = job / "started"
+                    base_dl = None
+                    if started_file.is_file() and isinstance(plan_data.get("timeout_seconds"), (int, float)):
+                        base_dl = started_file.stat().st_mtime + float(plan_data["timeout_seconds"])
+                    eff_dl = _effective_deadline(job, base_dl) if base_dl is not None else None
+                    eta = colab_eta.compute_eta(
+                        job, plan_data, value,
+                        history=_cached_history_summary(),
+                        effective_deadline=eff_dl,
+                        read_json_fn=read_json,
+                        save_fn=save,
+                        mark=MARK,
+                    )
+                    if eta is not None:
+                        value["eta"] = eta
+            except Exception:
+                pass
     return {**value, "status_path": str(job / "status.json"), "log_path": str(job / "run.log"), "events_path": str(job / "events.jsonl"),
             "cancel_requested": (job / "cancel").exists()}
 
@@ -2433,7 +2471,17 @@ def remote_stream(job, session, nonce, run_log, markers, output_events, reconnec
                     if marker_phase == "sampling_heartbeat":
                         markers["sampling"] = marker
                         if isinstance(marker.get("step"), int) and isinstance(marker.get("max_steps"), int):
-                            progress = {"step": marker["step"], "max_steps": marker["max_steps"]}
+                            progress = {
+                                "step": marker["step"],
+                                "max_steps": marker["max_steps"],
+                                "observed_at": time.time(),
+                            }
+                            if isinstance(marker.get("elapsed_seconds"), (int, float)):
+                                progress["elapsed_seconds"] = marker["elapsed_seconds"]
+                            if isinstance(marker.get("step_elapsed_seconds"), (int, float)):
+                                progress["step_elapsed_seconds"] = marker["step_elapsed_seconds"]
+                            if isinstance(marker.get("step_times"), list):
+                                progress["step_times"] = marker["step_times"]
                             if "segment_id" in marker:
                                 progress["segment_id"] = marker["segment_id"]
                             if pending is None:
