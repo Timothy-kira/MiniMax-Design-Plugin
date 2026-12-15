@@ -2,6 +2,13 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 修复分配阶段取消后占位滞留 `releasing` 与 `reconcile_video_claim` 误报（0.1.97）
+
+- **修复分配阶段取消（`queue_cancelled`）后占位长期滞留 `releasing` 与 `reconcile_video_claim` 误报问题**：
+  - 取消处于 `allocating` 阶段的 Colab 作业时，`monitor` 现在会连同子进程树一起终止 `worker` 与底层 `colab new` 进程（同时补齐 Windows WMI 脱离句柄 `_DetachedProcess` 的 `.kill()` / `.wait()` 方法），在确认本地不再发送新分配请求后，将未知分配的结算等待窗从最长 **405 秒（6 分 45 秒）**自动收紧至 **20 秒**（`COLAB_CANCEL_ALLOCATION_SETTLE`），彻底消除取消后干等 4–6 分钟才释放槽位的问题。
+  - `finish()` 在 `releasing` 结算等待期间改为按 15 秒心跳循环持续刷新 `monitor-heartbeat` 并写入 `release_settle_until`（完成后自动清除），防止活跃释放被误判为监控失活。
+  - 完善 `allocation_has_settled`、`audit_video_claims`、`reconcile_video_claim` 与 `_auto_reconcile_stale_claims`：已释放或明确 `not_issued`/`rejected` 的租约不再被误判为未结算；审计结果明确区分正在释放的 `releasing_in_progress`、剩余结算秒数 `allocation_settle_remaining_seconds` 与真正可回收状态 `reconcilable`；`reconcile_video_claim` 拆分会话核验与结算倒计时提示（未到期时直接回报剩余秒数，不再误报「没有可核验的会话或分配时限」），并支持回收监控已退出的 `releasing` / `queue_cancelled` 僵尸占位并正确记为 `cancelled`。
+
 ## Colab 智能平滑耗时预测引擎（0.1.96）
 
 - **Colab 智能平滑耗时预测引擎（读取进度自动返回 `eta`，既准又稳不乱跳）**：新增 `colab_eta.py` 并直接接入 `video_status`，所有运行中的作业在查询进度时自动计算并返回**当前段剩余时间**（`segment_remaining_text` / `segment_remaining_seconds` / `segment_eta_at` / `segment_range_seconds`）、**整批剩余时间**（`job_remaining_text` / `job_eta_at`）、实测步速、置信度与来源，无需手动推算。

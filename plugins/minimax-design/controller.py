@@ -45,6 +45,7 @@ REMOTE_SETUP_EVENT_FIELDS = {
 }
 COLAB_ALLOCATION_TIMEOUT = 390
 COLAB_ALLOCATION_SETTLE = 15
+COLAB_CANCEL_ALLOCATION_SETTLE = 20
 COLAB_PREFLIGHT_RESERVE = 45
 COLAB_BACKEND_RETRY_ATTEMPTS = 30
 COLAB_BACKEND_RETRY_BACKOFF_MAX = 30
@@ -897,6 +898,81 @@ class _DetachedProcess:
         finally:
             kernel32.CloseHandle(handle)
 
+    def kill(self):
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x0001, False, self.pid)  # PROCESS_TERMINATE
+        if not handle:
+            return
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while True:
+            code = self.poll()
+            if code is not None:
+                return code
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(cmd=f"pid:{self.pid}", timeout=timeout)
+            time.sleep(0.1)
+
+
+def _terminate_worker(worker, timeout=12):
+    """Terminate the worker process (and its child CLI tree for real OS processes) and confirm exit."""
+    is_real_proc = isinstance(worker, (subprocess.Popen, _DetachedProcess))
+    pid = getattr(worker, "pid", None) if is_real_proc else None
+    if is_real_proc and isinstance(pid, int) and pid > 0:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=10, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    try:
+        if worker.poll() is None:
+            worker.kill()
+    except OSError:
+        pass
+    try:
+        worker.wait(timeout=timeout)
+        return True
+    except (subprocess.TimeoutExpired, OSError):
+        return worker.poll() is not None
+
+
+def _shorten_cancelled_allocation_deadline(job, killed_at):
+    """After worker tree termination on user cancel, tighten unknown allocation settle to COLAB_CANCEL_ALLOCATION_SETTLE."""
+    lease_path = job / "lease.json"
+    if not lease_path.is_file():
+        return
+    try:
+        lease = read_json(lease_path)
+    except (OSError, ValueError):
+        return
+    if not isinstance(lease, dict) or lease.get("released") is True or lease.get("new_outcome") != "unknown":
+        return
+    current = lease.get("allocation_deadline")
+    tight = float(killed_at) + COLAB_CANCEL_ALLOCATION_SETTLE
+    if isinstance(current, (int, float)) and math.isfinite(current):
+        tight = min(float(current), tight)
+    updated = {**lease, "allocation_deadline": tight, "cancelled_at": float(killed_at)}
+    save(lease_path, updated)
+    log_event(job, "allocation_cancel_settle_tightened", session=lease.get("session"),
+              allocation_deadline=tight, settle_seconds=max(0, int(math.ceil(tight - killed_at))))
+
 
 def _spawn_detached_via_wmi(argv, cwd, log_path):
     """Spawn a Windows background process via WMI so it escapes a restrictive parent Job Object."""
@@ -1054,17 +1130,27 @@ def audit_video_claims(job_id):
             slot["runtime_released"] = state.get("runtime_released")
             slot["lease_released"] = lease.get("released")
             slot["review_decision"] = (state.get("runtime_review") or {}).get("decision")
+            settled = (not lease) or allocation_has_settled(lease)
+            if lease:
+                slot["allocation_settled"] = settled
+                rem = allocation_settle_remaining(lease)
+                if rem is not None and rem > 0:
+                    slot["allocation_settle_remaining_seconds"] = rem
             budget = int(owned_plan.get("timeout_seconds") or 10800)
             is_terminal = state["phase"] in {"completed", "failed", "cancelled"}
-            is_stale_retained = state["phase"] in {"review_pending", "cleanup_pending"} and hb_age > 180
+            is_releasing_active = state["phase"] == "releasing" and hb_age <= 180
+            is_stale_retained = state["phase"] in {"review_pending", "cleanup_pending", "releasing"} and hb_age > 180
             is_orphaned_expired = hb_age > 180 and slot["age_seconds"] > budget + 600
+            if is_releasing_active:
+                slot["releasing_in_progress"] = True
+                slot["reconcilable"] = False
             if is_terminal:
                 slot["terminal_job_with_active_claim"] = True
                 slot["inconsistent_release"] = (slot["runtime_released"] is True
                                                 and (slot["lease_released"] is False
                                                      or slot["review_decision"] == "pending"))
             if is_terminal or is_stale_retained or is_orphaned_expired:
-                slot["reconcilable"] = hb_age > 180
+                slot["reconcilable"] = (hb_age > 180) and settled
                 if is_stale_retained or is_orphaned_expired:
                     slot["stale_claim"] = True
                 slot["evidence_paths"] = [str(job / name) for name in
@@ -1092,10 +1178,10 @@ def reconcile_video_claim(job_id, claim_id, confirm=False):
     if not started_path.is_file() or started_path.read_text(encoding="utf-8").strip() != plan_hash:
         raise ValueError("The running plan no longer matches the approved plan")
     plan = read_json(plan_path)
-    stale_nonterminal = (phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending"}
+    stale_nonterminal = (phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending", "releasing"}
                          and time.time() - float(state.get("updated_at") or 0) > 180)
-    if phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending"} and not stale_nonterminal:
-        raise ValueError("Claim reconciliation applies only to terminal, review/cleanup, or stale orphaned jobs")
+    if phase not in {"completed", "failed", "cancelled", "review_pending", "cleanup_pending", "releasing"} and not stale_nonterminal:
+        raise ValueError("Claim reconciliation applies only to terminal, review/cleanup/releasing, or stale orphaned jobs")
     claim = read_json(job / "claim.json")
     if claim["id"] != claim_id:
         raise ValueError("Provide the claim ID recorded for this job")
@@ -1105,9 +1191,16 @@ def reconcile_video_claim(job_id, claim_id, confirm=False):
     review = state.get("runtime_review") or {}
     if lease is not None:
         if (not session or not re.fullmatch(re.escape(job_id) + r"-[1-9][0-9]*", session)
-                or any(name and name != session for name in (state.get("session"), review.get("session")))
-                or not allocation_has_settled(lease)):
-            raise ValueError("The job's exact session or allocation deadline cannot be verified")
+                or any(name and name != session for name in (state.get("session"), review.get("session")))):
+            raise ValueError("The job's exact session cannot be verified")
+        if not allocation_has_settled(lease):
+            remaining = allocation_settle_remaining(lease)
+            if remaining is not None and remaining > 0:
+                raise ValueError(
+                    f"Allocation settle window has not elapsed yet ({remaining}s remaining); "
+                    "wait for automatic release or retry reconcile after the deadline"
+                )
+            raise ValueError("The job's allocation deadline cannot be verified")
 
     _, _, pool = backend()
     report = pool.status(provider="colab", account_id=plan["profile_id"])
@@ -1137,7 +1230,16 @@ def reconcile_video_claim(job_id, claim_id, confirm=False):
             or (lease_path.is_file() and read_json(lease_path) != lease)
             or sha256(plan_path) != plan_hash or read_json(job / "claim.json") != claim):
         raise ValueError("Local job records changed during the provider check; audit again")
-    final_phase = phase if phase in {"completed", "failed", "cancelled"} else "failed"
+    hook_phase = (read_json(job / "queue-hook.json").get("phase")
+                  if (job / "queue-hook.json").is_file() else None)
+    if phase in {"completed", "failed", "cancelled"}:
+        final_phase = phase
+    elif state.get("outcome") in {"completed", "failed", "cancelled"}:
+        final_phase = state["outcome"]
+    elif hook_phase == "queue_cancelled":
+        final_phase = "cancelled"
+    else:
+        final_phase = "failed"
     receipt_path = job / "claim-release-evidence.json"
     save(receipt_path, {"checked_at": time.time(), "job_id": job_id, "claim_id": claim_id, "session": session,
                         "previous_phase": phase, "terminal_phase": final_phase,
@@ -1180,7 +1282,7 @@ def _auto_reconcile_stale_claims(plan, pool):
             budget = int(owned_plan.get("timeout_seconds") or 10800)
             phase = state.get("phase", "")
             stale_enough = (
-                phase in {"completed", "failed", "cancelled", "cleanup_pending"}
+                phase in {"completed", "failed", "cancelled", "cleanup_pending", "releasing"}
                 or (phase == "review_pending" and slot["age_seconds"] > max(3600, budget))
                 or slot["age_seconds"] > budget + 600
             )
@@ -1670,9 +1772,40 @@ def provider_session_absence(reply, session):
     return ""
 
 
+def allocation_settle_remaining(lease):
+    """Return remaining settle seconds (>0) for an unsettled unknown lease, 0 if elapsed, or None if N/A."""
+    if not isinstance(lease, dict):
+        return None
+    if lease.get("released") is True or lease.get("new_outcome") in {"returned", "not_issued", "rejected"}:
+        return 0
+    if lease.get("new_outcome") != "unknown":
+        return None
+    deadline = lease.get("allocation_deadline")
+    if not (isinstance(deadline, (int, float)) and math.isfinite(deadline)):
+        began = lease.get("began_at")
+        if isinstance(began, (int, float)) and math.isfinite(began):
+            deadline = float(began) + COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE
+        else:
+            return None
+    return max(0, int(math.ceil(float(deadline) - time.time())))
+
+
 def allocation_has_settled(lease):
-    return (lease.get("new_outcome") == "returned"
-            or (lease.get("new_outcome") == "unknown" and time.time() >= lease["allocation_deadline"]))
+    if not isinstance(lease, dict):
+        return False
+    if lease.get("released") is True:
+        return True
+    outcome = lease.get("new_outcome")
+    if outcome in {"returned", "not_issued", "rejected"}:
+        return True
+    if outcome == "unknown":
+        deadline = lease.get("allocation_deadline")
+        if isinstance(deadline, (int, float)) and math.isfinite(deadline):
+            return time.time() >= deadline
+        began = lease.get("began_at")
+        if isinstance(began, (int, float)) and math.isfinite(began):
+            return time.time() >= float(began) + COLAB_ALLOCATION_TIMEOUT + COLAB_ALLOCATION_SETTLE
+    return False
 
 
 def clean_cli_text(text):
@@ -2833,9 +2966,28 @@ def finish(job, plan, outcome, *, reviewed_session=None, **fields):
         return
     try:
         if not released:
-            update(job, "releasing")
-            if lease["new_outcome"] == "unknown":
-                time.sleep(max(0, lease["allocation_deadline"] - time.time()))
+            settle_until = (float(lease["allocation_deadline"])
+                            if lease.get("new_outcome") == "unknown"
+                            and isinstance(lease.get("allocation_deadline"), (int, float))
+                            and math.isfinite(lease["allocation_deadline"])
+                            else None)
+            extra_releasing = ({"release_settle_until": settle_until}
+                               if settle_until is not None and settle_until > time.time() else {})
+            update(job, "releasing", **extra_releasing)
+            if settle_until is not None:
+                while True:
+                    (job / "monitor-heartbeat").touch()
+                    now_before = time.time()
+                    remaining = settle_until - now_before
+                    if remaining <= 0:
+                        break
+                    step = min(15.0, remaining)
+                    time.sleep(step)
+                    if time.time() <= now_before:
+                        if remaining > step:
+                            time.sleep(remaining - step)
+                        break
+            (job / "monitor-heartbeat").touch()
             _, transport, _ = identity(plan, job)
             reviewed_absence = reviewed_session == lease["session"] and confirm_unallocated(job, transport, plan, lease)
             released = reviewed_absence or cleanup(job, transport, plan, lease)
@@ -2854,7 +3006,8 @@ def finish(job, plan, outcome, *, reviewed_session=None, **fields):
         log_event(job, "cleanup_error", detail=str(error))
         fields["cleanup_error"] = str(error)
     phase = outcome if released and "cleanup_error" not in fields else "cleanup_pending"
-    update(job, phase, clear=("allocation_failure",) if outcome == "completed" else (),
+    clear_keys = ("release_settle_until", "allocation_failure") if outcome == "completed" else ("release_settle_until",)
+    update(job, phase, clear=clear_keys,
            runtime_released=released, outcome=outcome, cleanup_error=fields.pop("cleanup_error", None), **fields)
     if phase in {"failed", "cleanup_pending"}:
         log_event(job, "diagnostic_required", phase=phase, last_phase=last_phase, runtime_released=released)
@@ -2905,8 +3058,9 @@ def monitor(job, plan, *, resume_request=None):
             effective_expires = _effective_deadline(job, base_deadline) + guard_pad
             if cancelled or time.time() > effective_expires:
                 reason = "cancelled" if cancelled else "deadline"
-                worker.kill()
-                worker.wait(timeout=12)
+                tree_stopped = _terminate_worker(worker, timeout=12)
+                if cancelled and tree_stopped:
+                    _shorten_cancelled_allocation_deadline(job, time.time())
                 break
             time.sleep(2)
     result = {"monitor_reason": reason} if reason else {}

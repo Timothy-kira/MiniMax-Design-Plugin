@@ -792,6 +792,190 @@ class V0194ColabFixesTests(unittest.TestCase):
             self.assertEqual(wf.getnchannels(), 2)
             self.assertEqual(wf.getnframes(), 44000)
 
+    # ------------------------------------------------------------------
+    # 11. Cancelled-during-allocation releasing settle, heartbeat & reconcile
+    # ------------------------------------------------------------------
+    def test_queue_cancelled_releasing_tightens_settle_keeps_heartbeat_and_reconciles(self):
+        # 1) allocation_has_settled & allocation_settle_remaining edge cases
+        now = time.time()
+        self.assertTrue(controller.allocation_has_settled({"released": True, "new_outcome": "unknown", "allocation_deadline": now + 300}))
+        self.assertTrue(controller.allocation_has_settled({"released": False, "new_outcome": "not_issued"}))
+        self.assertTrue(controller.allocation_has_settled({"released": False, "new_outcome": "rejected"}))
+        self.assertTrue(controller.allocation_has_settled({"released": False, "new_outcome": "unknown", "began_at": now - 500}))
+        self.assertFalse(controller.allocation_has_settled({"released": False, "new_outcome": "unknown", "began_at": now - 30}))
+        self.assertGreater(controller.allocation_settle_remaining({"released": False, "new_outcome": "unknown", "allocation_deadline": now + 90}), 0)
+
+        # 2) Replay h3-b488baf500bc4483b05dd838: user cancels during allocating ->
+        #    monitor kills worker tree, tightens settle deadline from +405s to +20s,
+        #    keeps monitor-heartbeat alive while waiting, and releases claim cleanly.
+        plan_rec = self._plan_via_controller(
+            card="h3-t2v", gpus=["A100"], takes=1, prompt="calm waves. No dialogue.", seconds=5, timeout_seconds=3600,
+        )
+        job_id = plan_rec["job_id"]
+        job_dir = controller.directory(job_id)
+        plan = controller.read_json(job_dir / "plan.json")
+        (job_dir / "started").write_text(plan_rec["plan_sha256"], encoding="utf-8")
+        session = job_id + "-1"
+        fake_now = [1000.0]
+        claim = {
+            "id": "cancel-claim-1", "provider": "colab", "account_id": "prof-1",
+            "run_id": job_id, "notebook_ref": job_id, "thread_id": job_id,
+            "state": "submitting", "accelerator": "gpu", "external": False, "created_at": 1000.0,
+        }
+        controller.save(job_dir / "claim.json", claim)
+        controller.save(job_dir / "lease.json", {
+            "session": session, "released": False, "new_outcome": "unknown",
+            "began_at": 1000.0, "allocation_deadline": 1405.0,
+        })
+        controller.save(job_dir / "queue-hook.json", {"job_id": job_id, "phase": "allocating", "terminal": False})
+        controller.update(job_dir, "allocating", session=session, runtime_released=False)
+
+        class FakeWorker:
+            def __init__(self):
+                self.killed = False
+                self.polls = 0
+
+            def poll(self):
+                self.polls += 1
+                if self.killed:
+                    return 1
+                if self.polls == 2:
+                    fake_now[0] = 1160.0
+                    (job_dir / "cancel").write_text("", encoding="utf-8")
+                return None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 1
+
+        class CancelPool:
+            def __init__(self):
+                self.claims = [dict(claim)]
+                self.released = []
+
+            def status(self, provider=None, account_id=None, active_only=False):
+                active = [c for c in self.claims if c["state"] not in {"completed", "failed", "cancelled"}]
+                return {
+                    "usage": [{"total": len(active), "total_limit": 2, "active_claim_ids": [c["id"] for c in active]}],
+                    "claims": active if active_only else list(self.claims),
+                }
+
+            def release(self, claim_id, final_phase, jid, evidence=None):
+                for c in self.claims:
+                    if c["id"] == claim_id:
+                        c["state"] = final_phase
+                self.released.append((claim_id, final_phase, jid))
+                return {"status": "released", "usage": self.status()["usage"][0]}
+
+            def update(self, claim_id, state, jid):
+                for c in self.claims:
+                    if c["id"] == claim_id:
+                        c["state"] = state
+
+        pool = CancelPool()
+        transport = SimpleNamespace(run_colab=lambda account, argv, timeout_seconds=20: (
+            {"exit_code": 0, "stdout": "[colab] No active sessions found on server.\n", "stderr": ""}
+            if argv[0] == "sessions"
+            else {"exit_code": 0, "stdout": f"[colab] Session '{session}' not found.\n", "stderr": ""}
+        ))
+        sleep_calls = []
+
+        def fake_sleep(sec):
+            sleep_calls.append(sec)
+            fake_now[0] += max(0.0, float(sec))
+
+        worker = FakeWorker()
+        with (patch.object(controller, "background", return_value=worker),
+              patch.object(controller, "backend", return_value=(self.accounts, transport, pool)),
+              patch.object(controller, "identity", return_value=(self.accounts, transport, pool)),
+              patch.object(controller, "notify"),
+              patch.object(controller.time, "time", side_effect=lambda: fake_now[0]),
+              patch.object(controller.time, "sleep", side_effect=fake_sleep)):
+            controller.monitor(job_dir, plan)
+
+        self.assertTrue(worker.killed)
+        # Tightened from 1405s to 1160 + 20 = 1180s (waited ~20s, NOT 245s!)
+        self.assertLess(fake_now[0], 1220.0)
+        lease_after = controller.read_json(job_dir / "lease.json")
+        self.assertTrue(lease_after["released"])
+        self.assertEqual(lease_after["allocation_deadline"], 1160.0 + controller.COLAB_CANCEL_ALLOCATION_SETTLE)
+        self.assertEqual(pool.released, [("cancel-claim-1", "cancelled", job_id)])
+        st_after = controller.status(job_id)
+        self.assertEqual(st_after["phase"], "cancelled")
+        self.assertTrue(st_after["runtime_released"])
+        self.assertNotIn("release_settle_until", st_after)
+
+        # 3) Stuck releasing claim after queue_cancelled: audit + reconcile behavior before & after deadline
+        rec2 = self._plan_via_controller(
+            card="h3-t2v", gpus=["A100"], takes=1, prompt="calm waves 2. No dialogue.", seconds=5, timeout_seconds=3600,
+        )
+        jid2 = rec2["job_id"]
+        jdir2 = controller.directory(jid2)
+        (jdir2 / "started").write_text(rec2["plan_sha256"], encoding="utf-8")
+        sess2 = jid2 + "-1"
+        c2 = {
+            "id": "stuck-rel-claim", "provider": "colab", "account_id": "prof-1",
+            "run_id": jid2, "notebook_ref": jid2, "thread_id": jid2,
+            "state": "submitting", "accelerator": "gpu", "external": False, "created_at": now - 600,
+        }
+        controller.save(jdir2 / "claim.json", c2)
+        controller.save(jdir2 / "queue-hook.json", {"job_id": jid2, "phase": "queue_cancelled", "terminal": True})
+        controller.save(jdir2 / "lease.json", {
+            "session": sess2, "released": False, "new_outcome": "unknown",
+            "began_at": now - 100, "allocation_deadline": now + 120,
+        })
+        controller.save(jdir2 / "status.json", {
+            "job_id": jid2, "phase": "releasing", "session": sess2,
+            "runtime_released": False, "updated_at": now - 10,
+        })
+        hb2 = jdir2 / "monitor-heartbeat"
+        hb2.write_text("", encoding="utf-8")
+
+        pool2 = CancelPool()
+        pool2.claims = [dict(c2)]
+        transport2 = SimpleNamespace(run_colab=lambda account, argv, timeout_seconds=20: (
+            {"exit_code": 0, "stdout": "[colab] No active sessions found on server.\n", "stderr": ""}
+            if argv[0] == "sessions"
+            else {"exit_code": 0, "stdout": f"[colab] Session '{sess2}' not found.\n", "stderr": ""}
+        ))
+
+        # 3a) Active releasing (fresh heartbeat): audit marks releasing_in_progress=True, reconcilable=False
+        with patch.object(controller, "backend", return_value=(self.accounts, transport2, pool2)):
+            aud_active = controller.audit_video_claims(jid2)["active_claims"][0]
+        self.assertTrue(aud_active["releasing_in_progress"])
+        self.assertFalse(aud_active["reconcilable"])
+        self.assertFalse(aud_active["allocation_settled"])
+        self.assertGreater(aud_active["allocation_settle_remaining_seconds"], 0)
+
+        # 3b) Dead monitor (stale heartbeat) BEFORE settle deadline -> exact actionable error message
+        old_ts = now - 300
+        os.utime(hb2, (old_ts, old_ts))
+        with (patch.object(controller, "backend", return_value=(self.accounts, transport2, pool2)),
+              patch.object(controller, "identity", return_value=(self.accounts, transport2, pool2))):
+            aud_waiting = controller.audit_video_claims(jid2)["active_claims"][0]
+            self.assertTrue(aud_waiting["stale_claim"])
+            self.assertFalse(aud_waiting["reconcilable"])
+            with self.assertRaisesRegex(ValueError, "Allocation settle window has not elapsed yet"):
+                controller.reconcile_video_claim(jid2, "stuck-rel-claim", confirm=True)
+
+        # 3c) Dead monitor AFTER settle deadline -> audit marks reconcilable=True & reconcile finishes as cancelled!
+        controller.save(jdir2 / "lease.json", {
+            "session": sess2, "released": False, "new_outcome": "unknown",
+            "began_at": now - 500, "allocation_deadline": now - 5,
+        })
+        with (patch.object(controller, "backend", return_value=(self.accounts, transport2, pool2)),
+              patch.object(controller, "identity", return_value=(self.accounts, transport2, pool2))):
+            aud_ready = controller.audit_video_claims(jid2)["active_claims"][0]
+            self.assertTrue(aud_ready["stale_claim"])
+            self.assertTrue(aud_ready["reconcilable"])
+            self.assertTrue(aud_ready["allocation_settled"])
+            res = controller.reconcile_video_claim(jid2, "stuck-rel-claim", confirm=True)
+        self.assertEqual(res["status"], "released")
+        self.assertEqual(pool2.released, [("stuck-rel-claim", "cancelled", jid2)])
+        self.assertEqual(controller.status(jid2)["phase"], "cancelled")
+        self.assertTrue(controller.status(jid2)["runtime_released"])
 
 
 if __name__ == "__main__":

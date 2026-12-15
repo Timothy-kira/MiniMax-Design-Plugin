@@ -5,11 +5,12 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.1.96）
+## 更新日志（0.1.97）
 
-- **Colab 智能平滑耗时预测引擎（读取进度自动返回 `eta`，既准又稳不乱跳）**：新增 `colab_eta.py` 并直接接入 `video_status`，所有运行中的作业在查询进度时自动计算并返回**当前段剩余时间**（`segment_remaining_text` / `segment_remaining_seconds` / `segment_eta_at` / `segment_range_seconds`）、**整批剩余时间**（`job_remaining_text` / `job_eta_at`）、实测步速、置信度与来源，无需手动推算。
-- **消除 30 秒心跳采样抖动 + 四阶段分层贝叶斯模型**：远端 `runtime_remote.py` 通过 ComfyUI WebSocket 精确记录每一步完成的亚秒级时间戳（`step_elapsed_seconds` / `step_times`）并在步进时即时上报，彻底消除旧版 30 秒心跳量化导致的步速假性震荡；按「段初始化（模型加载+Qwen3-VL 编码）→ 线性步进采样 → VAE 解码/封装 → 下载及后续段（含 22 帧 AV 重叠帧数缩放）」四阶段建模，并按「同任务已完成段 > 同规格本地历史 > 同卡缩放历史 > 实测显卡基线」自动融合先验与实时 Huber 限幅步速，47 分钟实跑回放第 5 步后误差收敛至 **< 5%**、中后期 **< 2.5%**。
-- **四重防抖控幅机制 + 超时自动预警**：通过 `eta-state.json` 持久锁定预测完成时刻，内置 **20 秒冻结窗**（高频轮询绝不每秒乱跳）、**3%/15 秒死区**（忽略微小噪声）、**单次最大 ±12% 阻尼速率限幅**（单步卡顿绝不引发大幅跳变）与**分档取整**（30 分钟以上按分钟、5–30 分钟按 30 秒、1–5 分钟按 15 秒、1 分钟内按 5 秒）；同时自动比对实时超时截止线，若预测会超时立即标出 `will_exceed_timeout: true` 与建议延长的 `suggested_extend_seconds`，方便直接配合 `update_video_timeout` 动态加时。
+- **修复分配阶段取消（`queue_cancelled`）后占位长期滞留 `releasing` 与 `reconcile_video_claim` 误报问题**：
+  - 取消处于 `allocating` 阶段的 Colab 作业时，`monitor` 现在会连同子进程树一起终止 `worker` 与底层 `colab new` 进程（同时补齐 Windows WMI 脱离句柄 `_DetachedProcess` 的 `.kill()` / `.wait()` 方法），在确认本地不再发送新分配请求后，将未知分配的结算等待窗从最长 **405 秒（6 分 45 秒）**自动收紧至 **20 秒**（`COLAB_CANCEL_ALLOCATION_SETTLE`），彻底消除取消后干等 4–6 分钟才释放槽位的问题。
+  - `finish()` 在 `releasing` 结算等待期间改为按 15 秒心跳循环持续刷新 `monitor-heartbeat` 并写入 `release_settle_until`（完成后自动清除），防止活跃释放被误判为监控失活。
+  - 完善 `allocation_has_settled`、`audit_video_claims`、`reconcile_video_claim` 与 `_auto_reconcile_stale_claims`：已释放或明确 `not_issued`/`rejected` 的租约不再被误判为未结算；审计结果明确区分正在释放的 `releasing_in_progress`、剩余结算秒数 `allocation_settle_remaining_seconds` 与真正可回收状态 `reconcilable`；`reconcile_video_claim` 拆分会话核验与结算倒计时提示（未到期时直接回报剩余秒数，不再误报「没有可核验的会话或分配时限」），并支持回收监控已退出的 `releasing` / `queue_cancelled` 僵尸占位并正确记为 `cancelled`。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
