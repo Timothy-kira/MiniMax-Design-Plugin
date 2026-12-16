@@ -2,6 +2,11 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 音频分离双档选择：本地高质量模式与快速模式（0.1.99）
+
+- **音频分离双档选择（快速模式 vs 高质量模式，本地 GPU / Kaggle 免费 GPU 均支持）**：
+  - 在 `audio-separation` 技能与 `scripts/cloud_cinematic_sep.py` 中新增 **`probe-local` 与 `run-local` 本地高质量模式**，与原有轻量 **快速模式**（`UVR-MDX-NET-Voc_FT.onnx`，64 MB 秒出）形成双档可选；高质量模式（`Bandit-v2 Multilingual DnR v3` 原生影视三轨 + `BS-RoFormer SDR 12.98` 二次精洗）既支持在本机 CUDA GPU/CPU 运行（缺依赖或权重时先提示体积并经用户授权后再下载，推理完立即释放显存与内存），也支持通过 `prepare` 走 Kaggle 免费 GPU 零本地占位运行。
+
 ## 云端顶配影视三轨音频分离流程（0.1.98）
 
 - **新增云端顶配影视三轨音频分离流程（Kaggle 免费 GPU · `Bandit-v2 DnR v3` + `BS-RoFormer SDR 12.98`）**：

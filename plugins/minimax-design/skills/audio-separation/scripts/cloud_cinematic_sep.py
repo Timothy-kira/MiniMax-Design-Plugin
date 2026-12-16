@@ -310,6 +310,231 @@ def prepare_kaggle_kernel(
     }
 
 
+BANDIT_CKPT_NAME = "bandit_v2_multi.ckpt"
+BANDIT_CFG_NAME = "bandit_v2_multi_config.yaml"
+ROFORMER_CKPT_NAME = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+BANDIT_CKPT_URLS = [
+    "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/main/bandit_v2/bandit_v2_multi.ckpt",
+    "https://zenodo.org/records/12701995/files/checkpoint-multi.ckpt",
+]
+BANDIT_CFG_URLS = [
+    "https://huggingface.co/noblebarkrr/mvsepless_resources/resolve/main/bandit_v2/bandit_v2_multi_config.yaml",
+    "https://huggingface.co/Politrees/UVR_resources/resolve/main/Bandit_models/config_dnr_bandit_v2_mus64.yaml",
+]
+
+
+def _default_models_dir() -> Path:
+    env_dir = os.environ.get("MINIMAX_DESIGN_AUDIO_MODEL_DIR") or os.environ.get("MINIMAX_DESIGN_MODELS_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        return p if p.name == "audio-separation" else p / "audio-separation"
+    return Path.home() / ".minimax-design" / "models" / "audio-separation"
+
+
+def probe_local_cinematic_readiness(models_dir: str | None = None) -> dict[str, Any]:
+    """Check whether local high-quality mode (Bandit-v2 DnR v3 + BS-RoFormer) can run without downloading."""
+    import importlib.util
+
+    mdir = Path(models_dir) if models_dir else _default_models_dir()
+    required_pkgs = ["torch", "audio_separator", "soundfile", "librosa", "einops", "rotary_embedding_torch", "yaml"]
+    missing_pkgs = [p for p in required_pkgs if importlib.util.find_spec(p) is None]
+
+    cuda_available = False
+    device_name = "cpu"
+    if "torch" not in missing_pkgs:
+        try:
+            import torch
+
+            cuda_available = bool(torch.cuda.is_available())
+            if cuda_available:
+                device_name = str(torch.cuda.get_device_name(0))
+        except Exception:
+            pass
+
+    missing_models: list[str] = []
+    for fname in (BANDIT_CKPT_NAME, BANDIT_CFG_NAME, ROFORMER_CKPT_NAME):
+        if not (mdir / fname).is_file():
+            missing_models.append(fname)
+
+    msst_dir = mdir / "MSST"
+    has_msst = (msst_dir / "inference.py").is_file()
+    ready = (not missing_pkgs) and (not missing_models) and has_msst
+    return {
+        "status": "ready" if ready else "setup_required",
+        "quality_tier": "high",
+        "execution_target": "local",
+        "models_dir": str(mdir),
+        "cuda_available": cuda_available,
+        "device": device_name,
+        "missing_packages": missing_pkgs,
+        "missing_models": missing_models,
+        "msst_ready": has_msst,
+        "estimated_download_mb": (2500 if "torch" in missing_pkgs else 0) + (1100 if missing_models else 0),
+        "fast_alternative": "Use process_audio_bgm (UVR-MDX-NET-Voc_FT.onnx, ~64 MB) for fast local separation, or cloud_cinematic_sep.py prepare for free Kaggle GPU high-quality separation without local downloads.",
+    }
+
+
+def run_local_cinematic_separation(
+    source: str,
+    output_dir: str,
+    model_preset: str = "cinematic_ensemble",
+    models_dir: str | None = None,
+    authorized: bool = False,
+) -> dict[str, Any]:
+    """Run Bandit-v2 DnR v3 (+ BS-RoFormer) locally on GPU/CPU with explicit download authorization & memory release."""
+    import gc
+    import glob
+    import shutil
+    import urllib.request
+
+    status = probe_local_cinematic_readiness(models_dir=models_dir)
+    if status["status"] != "ready" and not authorized:
+        return status
+
+    if status["missing_packages"]:
+        return {
+            **status,
+            "status": "packages_required",
+            "install_hint": "Install PyTorch CUDA + dependencies first: pip install torch audio-separator onnxruntime soundfile librosa einops rotary-embedding-torch pyyaml ml-collections omegaconf tqdm",
+        }
+
+    mdir = Path(status["models_dir"])
+    mdir.mkdir(parents=True, exist_ok=True)
+    msst_dir = mdir / "MSST"
+    if not (msst_dir / "inference.py").is_file():
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ZFTurbo/Music-Source-Separation-Training.git", str(msst_dir)],
+            check=True,
+        )
+
+    def _download_with_fallback(dest: Path, urls: list[str]) -> None:
+        if dest.is_file() and dest.stat().st_size > 0:
+            return
+        last_err: Exception | None = None
+        for u in urls:
+            try:
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                urllib.request.urlretrieve(u, str(tmp))
+                tmp.replace(dest)
+                return
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"Failed to download {dest.name}: {last_err}")
+
+    _download_with_fallback(mdir / BANDIT_CKPT_NAME, BANDIT_CKPT_URLS)
+    _download_with_fallback(mdir / BANDIT_CFG_NAME, BANDIT_CFG_URLS)
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    work_in = out_path / "_tmp_bandit_in"
+    work_bandit = out_path / "_tmp_bandit_out"
+    work_roformer = out_path / "_tmp_roformer_out"
+    for d in (work_in, work_bandit, work_roformer):
+        d.mkdir(parents=True, exist_ok=True)
+
+    import av
+    import librosa
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    try:
+        chunks = []
+        with av.open(source) as ic:
+            st = next(s for s in ic.streams if s.type == "audio")
+            res = av.AudioResampler(format="fltp", layout="stereo", rate=TARGET_SAMPLE_RATE)
+            for frame in ic.decode(st):
+                for r in res.resample(frame):
+                    chunks.append(r.to_ndarray())
+        orig = np.concatenate(chunks, axis=1).T.astype(np.float32)
+        in_wav = work_in / "input_48k.wav"
+        sf.write(str(in_wav), orig, TARGET_SAMPLE_RATE, subtype="PCM_24")
+
+        cmd = [
+            sys.executable,
+            str(msst_dir / "inference.py"),
+            "--model_type",
+            "bandit_v2",
+            "--config_path",
+            str(mdir / BANDIT_CFG_NAME),
+            "--start_check_point",
+            str(mdir / BANDIT_CKPT_NAME),
+            "--input_folder",
+            str(work_in),
+            "--store_dir",
+            str(work_bandit),
+        ]
+        if torch.cuda.is_available():
+            cmd.extend(["--device_ids", "0"])
+        else:
+            cmd.append("--force_cpu")
+        subprocess.run(cmd, check=True)
+
+        all_bandit = glob.glob(str(work_bandit / "**" / "*.wav"), recursive=True)
+        speech_wav = next(p for p in all_bandit if "speech" in Path(p).name.lower())
+        sfx_wav = next(p for p in all_bandit if ("sfx" in Path(p).name.lower() or "effect" in Path(p).name.lower()))
+        music_wav = next(p for p in all_bandit if "music" in Path(p).name.lower())
+
+        def _align(p: str) -> np.ndarray:
+            arr, sr_in = sf.read(p, always_2d=True)
+            if sr_in != TARGET_SAMPLE_RATE:
+                arr = librosa.resample(arr.T, orig_sr=sr_in, target_sr=TARGET_SAMPLE_RATE).T
+            if len(arr) > len(orig):
+                arr = arr[: len(orig)]
+            elif len(arr) < len(orig):
+                arr = np.vstack([arr, np.zeros((len(orig) - len(arr), arr.shape[1]), dtype=arr.dtype)])
+            return arr.astype(np.float32)
+
+        sp_b = _align(speech_wav)
+        sfx_a = _align(sfx_wav)
+        mus_a = _align(music_wav)
+
+        if model_preset != "bandit_v2_only":
+            from audio_separator.separator import Separator
+
+            sep = Separator(output_dir=str(work_roformer), output_format="WAV", model_file_dir=str(mdir))
+            sep.load_model(model_filename=ROFORMER_CKPT_NAME)
+            rf_outs = sep.separate(speech_wav)
+            rf_voc = next(
+                (p if os.path.isabs(p) else str(work_roformer / p))
+                for p in rf_outs
+                if "vocal" in Path(p).name.lower()
+            )
+            sp_r = _align(rf_voc)
+            del sep
+        else:
+            sp_r = sp_b.copy()
+
+        stems_dir = out_path / "final_stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        sf.write(str(stems_dir / "speech_bandit.wav"), sp_b, TARGET_SAMPLE_RATE, subtype="PCM_24")
+        sf.write(str(stems_dir / "speech_roformer.wav"), sp_r, TARGET_SAMPLE_RATE, subtype="PCM_24")
+        sf.write(str(stems_dir / "sfx_bandit.wav"), sfx_a, TARGET_SAMPLE_RATE, subtype="PCM_24")
+        sf.write(str(stems_dir / "music_removed.wav"), mus_a, TARGET_SAMPLE_RATE, subtype="PCM_24")
+        sf.write(str(stems_dir / "clean_ensemble_speech_sfx.wav"), np.clip(sp_r + sfx_a, -0.999, 0.999), TARGET_SAMPLE_RATE, subtype="PCM_24")
+
+        return {
+            "status": "completed",
+            "quality_tier": "high",
+            "execution_target": "local",
+            "device": status["device"],
+            "model_preset": model_preset,
+            "stems_dir": str(stems_dir),
+            "outputs": {
+                "speech": str(stems_dir / "speech_roformer.wav"),
+                "sfx": str(stems_dir / "sfx_bandit.wav"),
+                "music_removed": str(stems_dir / "music_removed.wav"),
+                "clean_ensemble": str(stems_dir / "clean_ensemble_speech_sfx.wav"),
+            },
+        }
+    finally:
+        for d in (work_in, work_bandit, work_roformer):
+            shutil.rmtree(d, ignore_errors=True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def mix_cinematic_stems(
     speech_path: str,
     sfx_path: str,
@@ -439,6 +664,16 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--model-preset", choices=["cinematic_ensemble", "bandit_v2_only"], default="cinematic_ensemble")
     p_prep.add_argument("--bitrate", type=int, default=DEFAULT_OPUS_BITRATE)
 
+    p_loc = sub.add_parser("run-local", help="Run Bandit-v2 + BS-RoFormer locally on GPU/CPU (high-quality mode)")
+    p_loc.add_argument("source", help="Source audio or video file")
+    p_loc.add_argument("output_dir", help="Directory to write final_stems/")
+    p_loc.add_argument("--model-preset", choices=["cinematic_ensemble", "bandit_v2_only"], default="cinematic_ensemble")
+    p_loc.add_argument("--models-dir", default=None)
+    p_loc.add_argument("--authorized", action="store_true", help="Authorize downloading missing checkpoints (~1.1 GB)")
+
+    p_probe = sub.add_parser("probe-local", help="Check local high-quality separation readiness without downloading")
+    p_probe.add_argument("--models-dir", default=None)
+
     p_mix = sub.add_parser("mix-stems", help="Mix Bandit-v2/BS-RoFormer speech + sfx + continuous BGM")
     p_mix.add_argument("--speech", required=True)
     p_mix.add_argument("--sfx", required=True)
@@ -464,6 +699,16 @@ def main(argv: list[str] | None = None) -> int:
             end=args.end,
             model_preset=args.model_preset,
             bitrate=args.bitrate,
+        )
+    elif args.cmd == "probe-local":
+        res = probe_local_cinematic_readiness(models_dir=args.models_dir)
+    elif args.cmd == "run-local":
+        res = run_local_cinematic_separation(
+            source=args.source,
+            output_dir=args.output_dir,
+            model_preset=args.model_preset,
+            models_dir=args.models_dir,
+            authorized=args.authorized,
         )
     else:
         res = mix_cinematic_stems(

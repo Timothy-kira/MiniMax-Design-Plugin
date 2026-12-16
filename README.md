@@ -5,11 +5,10 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.1.98）
+## 更新日志（0.1.99）
 
-- **新增云端顶配影视三轨音频分离流程（Kaggle 免费 GPU · `Bandit-v2 DnR v3` + `BS-RoFormer SDR 12.98`）**：
-  - 在 `audio-separation` 技能中新增 `scripts/cloud_cinematic_sep.py`：提供 `prepare`（基于 PyAV 无系统 FFmpeg 依赖提取 48 kHz 音轨并以透明 `128 kbps` Opus 内嵌进私有 Kaggle GPU Notebook，自动校验 `< 1,000,000` 字节源码上限且写入无 UTF-8 BOM 的 `kernel-metadata.json`）与 `mix-stems`（独立增益控制对白、原生音效与连续新配乐，内置 NaN-safe 自动对白触发侧链闪避 `--duck-db` 及零重编码无损视频回填）。
-  - 云端 GPU 串联 **Bandit-v2 Multilingual (DnR v3, 48 kHz)**（影视原生拆出 `speech` 对白 + `sfx` 过山车/烟花/环境音效 + `music` 纯配乐，彻底替代频谱中值掩码）与 **BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`)** 二次人声精洗，跑完自动清理模型权重目录仅输出无损 24-bit 48 kHz 分轨，不消耗 Colab CU 且不占本机数 GB 硬盘。
+- **音频分离双档选择（快速模式 vs 高质量模式，本地 GPU / Kaggle 免费 GPU 均支持）**：
+  - 在 `audio-separation` 技能与 `scripts/cloud_cinematic_sep.py` 中新增 **`probe-local` 与 `run-local` 本地高质量模式**，与原有轻量 **快速模式**（`UVR-MDX-NET-Voc_FT.onnx`，64 MB 秒出）形成双档可选；高质量模式（`Bandit-v2 Multilingual DnR v3` 原生影视三轨 + `BS-RoFormer SDR 12.98` 二次精洗）既支持在本机 CUDA GPU/CPU 运行（缺依赖或权重时先提示体积并经用户授权后再下载，推理完立即释放显存与内存），也支持通过 `prepare` 走 Kaggle 免费 GPU 零本地占位运行。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 

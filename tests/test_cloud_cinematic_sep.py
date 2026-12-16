@@ -85,3 +85,21 @@ def test_mix_cinematic_stems_ducking_is_nan_safe_with_silent_speech(tmp_path):
     mixed, out_sr = sf.read(str(out_p))
     assert out_sr == sr
     assert np.isfinite(mixed).all()
+
+
+def test_probe_and_run_local_requires_authorization_when_models_missing(tmp_path):
+    empty_models = tmp_path / "empty_models"
+    empty_models.mkdir()
+    probe = ccs.probe_local_cinematic_readiness(models_dir=str(empty_models))
+    assert probe["status"] == "setup_required"
+    assert probe["quality_tier"] == "high"
+    assert probe["execution_target"] == "local"
+    assert ccs.BANDIT_CKPT_NAME in probe["missing_models"]
+
+    res = ccs.run_local_cinematic_separation(
+        source="dummy.wav",
+        output_dir=str(tmp_path / "out"),
+        models_dir=str(empty_models),
+        authorized=False,
+    )
+    assert res["status"] == "setup_required"
