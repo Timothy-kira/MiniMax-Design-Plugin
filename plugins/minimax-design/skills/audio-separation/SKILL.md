@@ -63,39 +63,38 @@ python -X utf8 -B scripts/separate_audio.py probe-media "<源音视频绝对路�
 python -X utf8 -B scripts/separate_audio.py process --spec "<任务JSON路径>"
 ```
 
-## 快速模式 vs 高质量影视三轨模式（本地 GPU / Kaggle 免费 GPU 双路线）
+## 快速模式 vs 高质量影视三轨模式（全平台通用 · 严格即刻释放）
 
-插件提供**两档分离质量**供用户按场景选择：
+通过统一 MCP 工具 **`process_audio_bgm`**（或命令行 `scripts/cloud_cinematic_sep.py`）提供**两档通用分离质量**，自动适配 **Windows / macOS (Apple Silicon MPS & Intel) / Linux (CUDA / ROCm / CPU)** 全平台，且无需本机预装系统 `ffmpeg`：
 
-| 档位 | 引擎与模型 | 适用场景 | 依赖与耗时 |
+| 档位（`quality`） | 模型与架构 | 计算位置（`compute_target`） | 适用场景 |
 | --- | --- | --- | --- |
-| **快速模式（默认）** | 本地 `UVR-MDX-NET-Voc_FT.onnx` + 频谱中值掩码（`process_audio_bgm`） | 日常快速去音乐、轻量换 BGM、无独立显卡或追求秒出 | 仅 64 MB ONNX，CPU 约 10–20 秒 |
-| **高质量模式（影视三轨精分）** | **`Bandit-v2 Multilingual (DnR v3, 48 kHz)` + `BS-RoFormer` (`SDR 12.98`)**（`scripts/cloud_cinematic_sep.py`） | 短剧/影视复杂混音（对白 + 过山车/烟花/脚步等密集音效 + 配乐），追求原生三轨无闷糊 | **本地 GPU（`run-local`）** 或 **Kaggle 免费 GPU（`prepare`）** |
+| **`fast`（默认）** | `UVR-MDX-NET-Voc_FT.onnx`（64 MB）+ 频谱中值掩码 | `local`（CPU / CoreML / DirectML / CUDA / ROCm） | 日常快速去音乐、轻量换 BGM、秒级直出 |
+| **`high`（影视三轨精分）** | **`Bandit-v2 Multilingual (DnR v3, 48 kHz)` + `BS-RoFormer` (`SDR 12.98`)** | `local`（本机 CUDA / ROCm / Apple Silicon MPS / CPU）或 `kaggle`（免费 GPU，免本地下载） | 任意音视频的对白 + 复杂音效 + 背景音乐原生三轨分离，追求最高保真 |
 
-- **本地高质量模式（`run-local`）**：先用 `probe-local` 只读检查本机 PyTorch/CUDA 与 `~/.minimax-design/models/audio-separation/` 权重；缺失时先向用户说明体积（PyTorch CUDA 约 2.5 GB + 权重约 1.1 GB）并获授权后传 `--authorized` 执行，推理结束在 `finally:` 内立即释放显存与内存。
-- **云端高质量模式（`prepare` → Kaggle 免费 GPU）**：无需本机装 PyTorch/下载权重，不消耗 Colab CU；Notebook 结束前自动清理 `/kaggle/working/models` 与中间目录，仅拉回无损 24-bit 48 kHz 分轨与 `report.json`。
+### 通用性与及时释放硬规则
+- **严格子进程隔离与即刻释放**：`audio_separation_status` 探测与 `quality="high"` 的两个推理阶段（Stage 1 `Bandit-v2` 与 Stage 2 `BS-RoFormer`）**各自运行在独立的短生命周期子进程中**，绝不把 `torch` / `audio_separator` / 模型权重常驻加载进 MCP 主进程；每个子进程退出前在 `finally:` 内释放 GPU 缓存（`cuda.empty_cache` / `cuda.ipc_collect` / `mps.empty_cache`）并触发全平台内存回收（Windows `SetProcessWorkingSetSize(-1, -1)` / Linux `libc.so.6 malloc_trim(0)` / macOS `gc.collect()`），且 Stage 1 彻底退出回收全部显存后才启动 Stage 2（8 GB 显存笔记本 GPU 也能零 OOM 稳定跑完）。
+- **云端及时清理与占位释放**：Kaggle 私有 GPU Notebook 在 `try...finally:` 中无条件清理 `/kaggle/working/models`、`/kaggle/working/MSST` 与临时输入目录后再退出；收到终态后须立刻释放 Kaggle 资源池占位。
+- **任意时长通用处理**：支持任意音视频格式与单/双/多声道；`compute_target="kaggle"` 遇到 **> 40 秒** 长音频时自动按 `40s / 2s 重叠` 切成多个 `< 1 MB` 的私有 Notebook 并生成 `chunks-manifest.json`，拉回后执行 `stitch-chunks` 余弦交叉淡化无缝拼接为逐采样对齐的全长 48 kHz 无损分轨。
+- **通用电影级声场自动化（`automation_json`）**：`mix-stems` 与 `process_audio_bgm(quality="high")` 均支持传入通用 JSON 声场指令表（`bgm_gain_segments`、`sfx_gain_segments`、`speech_gain_segments`、`acoustic_filters` 玻璃/室内/户外滤波、`spatial_pan` 轨迹声像与近景增益、`vertical_eq` 低频下潜/高频拉升），叠加 NaN-safe 自动对白侧链闪避（`speech_duck_db`）与零重编码视频回填。
 
-### 标准执行步骤
+### MCP 与命令行用法
 
 ```text
-# 路线 1：Kaggle 免费 GPU（免本地下载，≤ 42 秒单场直跑）
-python -X utf8 -B scripts/cloud_cinematic_sep.py prepare "<源音视频绝对路径>" "<kernel输出目录>" --slug "<kaggle用户名>/minimax-cinematic-sep"
-# 随后用 relax-agent 的 kaggle_kernels_push 推送私有 GPU 任务，完成后用 kaggle_kernels_output 拉回 final_stems/
+# 1) MCP 统一调用（先查双档就绪状态，零下载、零常驻）
+audio_separation_status()
+# 本地高质量（首次缺权重返回 setup_required，经用户授权后传 authorized=true）
+process_audio_bgm(mode="replace_bgm", quality="high", compute_target="local", authorized=true, source="...", new_bgm_path="...", output_video="...")
+# Kaggle 免费 GPU 高质量（自动按时长单包或分块生成私有 Notebook）
+process_audio_bgm(mode="separate", quality="high", compute_target="kaggle", kaggle_slug="<owner>/minimax-cinematic-sep", source="...")
 
-# 路线 2：本地 GPU / CPU 高质量模式（先探查再经授权运行）
+# 2) 命令行回退（全平台通用）
 python -X utf8 -B scripts/cloud_cinematic_sep.py probe-local
-python -X utf8 -B scripts/cloud_cinematic_sep.py run-local "<源音视频绝对路径>" "<输出目录>" --authorized
-
-# 3) 三轨影视级混音（支持对白自动侧链闪避 --duck-db 与零重编码回填）
-python -X utf8 -B scripts/cloud_cinematic_sep.py mix-stems \
-  --speech "<分轨目录>/final_stems/speech_roformer.wav" \
-  --sfx "<分轨目录>/final_stems/sfx_bandit.wav" \
-  --bgm "<新配乐绝对路径>" --bgm-start 0.5 --bgm-fade-in 0.3 --bgm-fade-out 1.5 \
-  --speech-gain-db 7.5 --sfx-gain-db 1.5 --bgm-gain-db -9.5 --duck-db -3.5 \
-  --output-wav "<混音输出.wav>" --source-video "<底片.mp4>" --output-video "<成片.mp4>"
+python -X utf8 -B scripts/cloud_cinematic_sep.py run-local "<源音视频>" "<输出目录>" --authorized
+python -X utf8 -B scripts/cloud_cinematic_sep.py prepare "<源音视频>" "<kernel目录>" --slug "<owner>/minimax-cinematic-sep"
+python -X utf8 -B scripts/cloud_cinematic_sep.py stitch-chunks "<chunks-manifest.json>" --chunk-dirs "<c0_out>" "<c1_out>" --output-dir "<拼接输出>"
+python -X utf8 -B scripts/cloud_cinematic_sep.py mix-stems --speech "<speech.wav>" --sfx "<sfx.wav>" --bgm "<新配乐>" --automation-json "<automation.json>" --output-wav "<混音.wav>" --source-video "<底片.mp4>" --output-video "<成片.mp4>"
 ```
-
-- **单次时长上限（云端内嵌）**：Kaggle Notebook 源码硬上限为 `1,000,000` 字节；默认 `128 kbps` Opus 内嵌可直跑 **≤ 42 秒**短剧整场，超过时拆分为 ≤ 42 秒分段、改用本地 `run-local` 或私有 Kaggle Dataset。
 
 ## 常见失败与处理
 

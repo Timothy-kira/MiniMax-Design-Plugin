@@ -5,10 +5,13 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.1.99）
+## 更新日志（0.2.0）
 
-- **音频分离双档选择（快速模式 vs 高质量模式，本地 GPU / Kaggle 免费 GPU 均支持）**：
-  - 在 `audio-separation` 技能与 `scripts/cloud_cinematic_sep.py` 中新增 **`probe-local` 与 `run-local` 本地高质量模式**，与原有轻量 **快速模式**（`UVR-MDX-NET-Voc_FT.onnx`，64 MB 秒出）形成双档可选；高质量模式（`Bandit-v2 Multilingual DnR v3` 原生影视三轨 + `BS-RoFormer SDR 12.98` 二次精洗）既支持在本机 CUDA GPU/CPU 运行（缺依赖或权重时先提示体积并经用户授权后再下载，推理完立即释放显存与内存），也支持通过 `prepare` 走 Kaggle 免费 GPU 零本地占位运行。
+- **音频分离双档架构全面通用化、全平台支持与严格即刻释放（MCP 一等公民接入）**：
+  - **正式接入 MCP 工具层**：`process_audio_bgm` 新增 `quality`（`"fast"` 默认 / `"high"` 影视三轨精分）、`compute_target`（`"local"` / `"kaggle"`）、`authorized`、`kaggle_slug`、`model_preset`、`speech_duck_db` 与 `automation_json`；`audio_separation_status` 同步返回 `quality_tiers.fast` 与 `quality_tiers.high` 跨平台就绪状态（均走短生命周期隔离子进程探查，MCP 主进程绝不常驻加载 `torch`）。
+  - **全平台原生硬件适配（Windows / macOS / Linux）**：统一自动识别 NVIDIA CUDA、AMD ROCm、macOS Apple Silicon MPS 与 CPU 回退，本地音视频解码/重采样/编码完全基于 PyAV + `soundfile` + `scipy`（零系统 `ffmpeg` 强依赖、零硬编码平台路径、无 UTF-8 BOM）。
+  - **严格遵循及时释放规则**：`quality="high"` 的 Stage 1（`Bandit-v2 DnR v3`）与 Stage 2（`BS-RoFormer SDR 12.98`）**分别运行在独立的短生命周期子进程中**，Stage 1 完全退出归还 100% 显存/内存后再启动 Stage 2（8 GB 显存笔记本 GPU 也能零 OOM 稳定跑完）；退出前在 `finally:` 内主动调用 GPU 缓存清理（`cuda.empty_cache` / `cuda.ipc_collect` / `mps.empty_cache`）与全平台 OS 内存回收（Windows `SetProcessWorkingSetSize(-1, -1)` / Linux `libc.so.6 malloc_trim(0)` / macOS `gc.collect()`）；Kaggle 云端 Notebook 也在 `try...finally:` 中无条件清除权重目录并释放 GPU 会话。
+  - **任意时长通用化与通用声场自动化引擎**：云端 `prepare` 遇到 `> 40s` 长音频自动按重叠窗分块生成多份 `< 1 MB` 私有 Notebook 并配套 `stitch-chunks` 余弦交叉淡化无缝拼接；`mix-stems` 支持通用 `--automation-json` 指令表（玻璃/室内/户外声学滤波、轨迹声像、垂直起伏 EQ、分段增益与 NaN-safe 对白侧链闪避）。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 

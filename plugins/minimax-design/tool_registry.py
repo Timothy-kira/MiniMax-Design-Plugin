@@ -427,7 +427,10 @@ expose("deliver_asset_to_design", lazy("design_bridge", "deliver_asset_to_design
         "role": STR, "names": TEXT_LIST},
        ["project_id", "paths"])
 expose("audio_separation_status", lazy("audio_separation", "audio_separation_status", "audio"),
-       "Read-only probe for local UVR audio separation readiness: Python interpreter, dependencies, UVR-MDX-NET model integrity, honest active accelerator backend (CPU/CoreML/DirectML/CUDA), recommended defaults, or detached background job progress when job_id is supplied. Never downloads or mutates files.",
+       "Read-only cross-platform probe for both fast (UVR-MDX-NET) and high-quality (Bandit-v2 DnR v3 + BS-RoFormer) "
+       "audio separation readiness: Python interpreter, dependencies, model integrity, honest active accelerator backend "
+       "(CPU/CUDA/ROCm/DirectML/CoreML/MPS), recommended defaults, or detached background job progress when job_id is supplied. "
+       "Runs in an isolated short-lived subprocess and never downloads or retains resident memory.",
        {"job_id": STR, "model_path": STR,
         "engine": {"type": "string", "enum": ["auto", "onnxruntime", "sherpa_onnx"]},
         "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
@@ -444,8 +447,19 @@ expose("prepare_audio_separation_model", lazy("audio_separation", "prepare_audio
         "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
         "force": BOOL})
 expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio"),
-       "Unified local audio workflow for vocal/SFX/BGM/accompaniment separation (mode='separate', separates standalone SFX & pure BGM stems by default because SFX should normally be kept), region BGM removal preserving SFX and untouched outside-region audio (mode='remove_bgm'), one-shot streaming BGM replacement with optional zero-reencode video remux (mode='replace_bgm'), fast BGM-only mixing/remuxing without UVR (mode='mix_bgm'), or cancelling a running background job (mode='cancel'). Auto-aligns BGM strictly below active vocal loudness and matches prior segment BGM loudness by default unless bgm_gain_db is explicitly specified.",
+       "Unified cross-platform audio workflow with fast (default UVR-MDX-NET) and high-quality (Bandit-v2 DnR v3 + BS-RoFormer "
+       "native Speech/SFX/Music 3-stem, via local CUDA/ROCm/MPS/CPU or free Kaggle GPU) quality tiers. Supports separation "
+       "(mode='separate'), region BGM removal preserving SFX (mode='remove_bgm'), streaming BGM replacement with optional "
+       "zero-reencode video remux & spatial/acoustic automation (mode='replace_bgm'), fast BGM mixing (mode='mix_bgm'), or "
+       "cancelling background jobs (mode='cancel'). Every inference stage runs in an isolated subprocess and releases VRAM/RAM immediately.",
        {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"]},
+        "quality": {"type": "string", "enum": ["fast", "high"]},
+        "compute_target": {"type": "string", "enum": ["local", "kaggle"]},
+        "authorized": BOOL,
+        "kaggle_slug": STR,
+        "model_preset": {"type": "string", "enum": ["cinematic_ensemble", "bandit_v2_only"]},
+        "speech_duck_db": NUM,
+        "automation_json": STR,
         "source": STR, "output": STR, "vocals_output": STR, "accompaniment_output": STR,
         "sfx_output": STR, "bgm_output": STR, "separate_sfx": BOOL,
         "clean_audio": STR, "output_video": STR,

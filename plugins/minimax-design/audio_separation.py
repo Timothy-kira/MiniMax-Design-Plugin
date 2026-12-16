@@ -49,6 +49,9 @@ MODEL_MIRRORS = (
     },
 )
 VALID_MODES = frozenset({"separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"})
+VALID_QUALITIES = frozenset({"fast", "high"})
+VALID_COMPUTE_TARGETS = frozenset({"local", "kaggle"})
+VALID_MODEL_PRESETS = frozenset({"cinematic_ensemble", "bandit_v2_only"})
 VALID_ENGINES = frozenset({"auto", "onnxruntime", "sherpa_onnx"})
 VALID_PROVIDERS = frozenset({"auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"})
 VALID_EXECUTIONS = frozenset({"auto", "sync", "background"})
@@ -64,6 +67,7 @@ DOWNLOAD_TIMEOUT_SECONDS = 45
 
 VALID_ADOPT_MODES = frozenset({"hardlink", "copy", "register"})
 WORKER_SCRIPT = Path(__file__).resolve().parent / "skills" / "audio-separation" / "scripts" / "separate_audio.py"
+CINEMATIC_SCRIPT = Path(__file__).resolve().parent / "skills" / "audio-separation" / "scripts" / "cloud_cinematic_sep.py"
 _HASH_CACHE: dict[tuple[str, int, int], str] = {}
 _DISCOVERY_MAX_ENTRIES = 300
 
@@ -668,7 +672,37 @@ def audio_separation_status(
         result["inspected_pythons"] = [item["python"] for item in inspected]
     if model_info["status"] != "ready":
         result["download_request"] = _build_download_request(model_info)
+    result["quality_tiers"] = {
+        "fast": {
+            "status": overall,
+            "engine": effective_engine,
+            "provider": effective_provider,
+            "model": MODEL_FILENAME,
+        },
+        "high": _probe_high_quality_via_worker(py_exe or sys.executable),
+    }
     return result
+
+
+def _probe_high_quality_via_worker(py_exe: str) -> dict:
+    """Isolated short-lived subprocess probe for cross-platform high-quality 3-stem readiness (zero torch in MCP)."""
+    if not CINEMATIC_SCRIPT.is_file():
+        return {"status": "unavailable", "reason": "cloud_cinematic_sep.py missing"}
+    try:
+        proc = subprocess.run(
+            [py_exe, "-X", "utf8", "-B", str(CINEMATIC_SCRIPT), "probe-local"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            timeout=25,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout.strip())
+    except Exception as exc:
+        return {"status": "probe_error", "error": str(exc)}
+    return {"status": "setup_required", "execution_target": "local", "cloud_alternative": "kaggle"}
 
 
 def _parse_content_range_total(header_val: str | None) -> tuple[int, int] | None:
@@ -959,6 +993,162 @@ def _cancel_job(job_id: str | None) -> dict:
     return state
 
 
+def _run_cinematic_cli(py_exe: str, args: list[str], timeout: int = 600) -> dict:
+    proc = subprocess.run(
+        [py_exe, "-X", "utf8", "-B", str(CINEMATIC_SCRIPT), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"高质量影视三轨分离失败：{detail}")
+    return json.loads(proc.stdout.strip())
+
+
+def _process_high_quality_audio(
+    *,
+    py_exe: str,
+    mode: str,
+    src_path: Path,
+    compute_target: str,
+    authorized: bool,
+    kaggle_slug: str | None,
+    model_preset: str,
+    start: float | None,
+    end: float | None,
+    audio_stream: int,
+    vocals_output: str | None,
+    sfx_output: str | None,
+    bgm_output: str | None,
+    clean_audio: str | None,
+    output: str | None,
+    output_video: str | None,
+    new_bgm_path: Path | None,
+    bgm_gain_db: float | None,
+    voice_gain_db: float,
+    bgm_start: float,
+    bgm_fade_in: float,
+    bgm_fade_out: float,
+    speech_duck_db: float,
+    automation_json: str | None,
+    overwrite: bool,
+) -> dict:
+    """Universal cross-platform high-quality 3-stem (Bandit-v2 DnR v3 + BS-RoFormer) orchestrator.
+
+    Every heavy inference step runs inside a short-lived child subprocess so 0 bytes of GPU VRAM
+    or PyTorch RAM ever remain resident in the MCP server.
+    """
+    work_root = audio_home() / "tmp" / f"hq-{uuid.uuid4().hex[:12]}"
+    work_root.mkdir(parents=True, exist_ok=True)
+    if compute_target == "kaggle":
+        slug = (kaggle_slug or "").strip()
+        if not slug or "/" not in slug:
+            raise ValueError("quality='high' 且 compute_target='kaggle' 时必须提供有效的 kaggle_slug（如 'owner/minimax-cinematic-sep'）")
+        out_dir = Path(output).expanduser().resolve() if output else (src_path.parent / f"{src_path.stem}_kaggle_sep")
+        cmd_args = ["prepare", str(src_path), str(out_dir), "--slug", slug, "--model-preset", model_preset, "--audio-stream", str(audio_stream)]
+        if start is not None:
+            cmd_args.extend(["--start", str(start)])
+        if end is not None:
+            cmd_args.extend(["--end", str(end)])
+        res = _run_cinematic_cli(py_exe, cmd_args, timeout=180)
+        res["quality"] = "high"
+        res["compute_target"] = "kaggle"
+        return res
+
+    # Local high-quality execution across Windows / macOS MPS / Linux CUDA & ROCm / CPU
+    try:
+        cmd_args = ["run-local", str(src_path), str(work_root), "--model-preset", model_preset, "--audio-stream", str(audio_stream)]
+        if start is not None:
+            cmd_args.extend(["--start", str(start)])
+        if end is not None:
+            cmd_args.extend(["--end", str(end)])
+        if authorized:
+            cmd_args.append("--authorized")
+        sep_res = _run_cinematic_cli(py_exe, cmd_args, timeout=900)
+        if sep_res.get("status") != "completed":
+            sep_res["quality"] = "high"
+            sep_res["compute_target"] = "local"
+            return sep_res
+
+        outs = sep_res["outputs"]
+        delivered: dict[str, str] = {}
+        parent = src_path.parent
+        stem = src_path.stem
+
+        def _deliver(src_f: str, dest_str: str | None, default_name: str | None = None) -> str | None:
+            dest = Path(dest_str).expanduser().resolve() if dest_str else (parent / default_name if default_name else None)
+            if dest is None:
+                return None
+            if dest.exists() and not overwrite:
+                raise ValueError(f"输出文件已存在：{dest}（传 overwrite=true 可覆盖）")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_f, dest)
+            return str(dest)
+
+        if mode == "separate":
+            delivered["vocals"] = _deliver(outs["speech"], vocals_output, f"{stem}_speech.wav")
+            delivered["sfx"] = _deliver(outs["sfx"], sfx_output, f"{stem}_sfx.wav")
+            delivered["bgm"] = _deliver(outs["music_removed"], bgm_output, f"{stem}_music.wav")
+            if clean_audio or output:
+                delivered["clean_audio"] = _deliver(outs["clean_ensemble"], clean_audio or output)
+            sep_res["outputs"] = {k: v for k, v in delivered.items() if v}
+            return sep_res
+
+        # remove_bgm / replace_bgm
+        if vocals_output:
+            delivered["vocals"] = _deliver(outs["speech"], vocals_output)
+        if sfx_output:
+            delivered["sfx"] = _deliver(outs["sfx"], sfx_output)
+        if bgm_output:
+            delivered["bgm"] = _deliver(outs["music_removed"], bgm_output)
+        if clean_audio:
+            delivered["clean_audio"] = _deliver(outs["clean_ensemble"], clean_audio)
+
+        final_wav = Path(output).expanduser().resolve() if output else (work_root / "final_mix.wav")
+        mix_args = [
+            "mix-stems",
+            "--speech", outs["speech"],
+            "--sfx", outs["sfx"],
+            "--output-wav", str(final_wav),
+            "--speech-gain-db", str(voice_gain_db),
+            "--sfx-gain-db", "1.0",
+            "--duck-db", str(speech_duck_db),
+        ]
+        if mode == "replace_bgm" and new_bgm_path is not None:
+            mix_args.extend([
+                "--bgm", str(new_bgm_path),
+                "--bgm-gain-db", str(bgm_gain_db if bgm_gain_db is not None else -10.0),
+                "--bgm-start", str(bgm_start),
+                "--bgm-fade-in", str(bgm_fade_in),
+                "--bgm-fade-out", str(bgm_fade_out),
+            ])
+        if automation_json:
+            mix_args.extend(["--automation-json", str(automation_json)])
+        if output_video:
+            out_v = Path(output_video).expanduser().resolve()
+            if out_v.exists() and not overwrite:
+                raise ValueError(f"输出视频已存在：{out_v}（传 overwrite=true 可覆盖）")
+            mix_args.extend(["--source-video", str(src_path), "--output-video", str(out_v)])
+
+        mix_res = _run_cinematic_cli(py_exe, mix_args, timeout=300)
+        if output:
+            delivered["audio"] = str(final_wav)
+        if output_video:
+            delivered["video"] = str(Path(output_video).expanduser().resolve())
+        return {
+            **sep_res,
+            "mode": mode,
+            "outputs": {k: v for k, v in delivered.items() if v},
+            "mix": mix_res,
+        }
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
+
+
 def process_audio_bgm(
     mode: str,
     source: str | None = None,
@@ -1001,10 +1191,26 @@ def process_audio_bgm(
     reference_bgm_path: str | None = None,
     reference_bgm_db: float | None = None,
     bgm_loudness_group: str | None = None,
+    quality: str = "fast",
+    compute_target: str = "local",
+    authorized: bool = False,
+    kaggle_slug: str | None = None,
+    model_preset: str = "cinematic_ensemble",
+    speech_duck_db: float = -3.5,
+    automation_json: str | None = None,
 ) -> dict:
     """Unified workflow entry point for separate / remove_bgm / replace_bgm / mix_bgm / cancel."""
     if mode not in VALID_MODES:
         raise ValueError(f"mode 必须是 {sorted(VALID_MODES)} 之一")
+    if quality not in VALID_QUALITIES:
+        raise ValueError(f"quality 必须是 {sorted(VALID_QUALITIES)} 之一")
+    if compute_target not in VALID_COMPUTE_TARGETS:
+        raise ValueError(f"compute_target 必须是 {sorted(VALID_COMPUTE_TARGETS)} 之一")
+    if model_preset not in VALID_MODEL_PRESETS:
+        raise ValueError(f"model_preset 必须是 {sorted(VALID_MODEL_PRESETS)} 之一")
+    if type(authorized) is not bool:
+        raise ValueError("authorized 必须是布尔值")
+    speech_duck_db = _validate_finite_num(speech_duck_db, "speech_duck_db", lo=-24.0, hi=0.0)
     if mode == "cancel":
         return _cancel_job(job_id)
 
@@ -1096,6 +1302,41 @@ def process_audio_bgm(
             _check_output_safe(clean_path, protected, overwrite, "clean_audio")
 
     needs_uvr = mode in {"separate", "remove_bgm"} or (mode == "replace_bgm" and not reusing_clean)
+
+    # High-quality 3-stem cinematic route (local GPU/MPS/CPU or free Kaggle GPU)
+    if quality == "high" and mode in {"separate", "remove_bgm", "replace_bgm"}:
+        py_hq, hq_mods, _ = _select_python(require_uvr=False)
+        hq_base_missing = [m for m in ("av", "numpy", "scipy", "soundfile") if not hq_mods.get(m)]
+        if not py_hq or hq_base_missing:
+            guidance = _install_guidance(py_hq, hq_base_missing)
+            raise ValueError(f"缺少基础音频依赖：{', '.join(hq_base_missing)}。{guidance['install_command']}")
+        return _process_high_quality_audio(
+            py_exe=py_hq,
+            mode=mode,
+            src_path=src_path,
+            compute_target=compute_target,
+            authorized=authorized,
+            kaggle_slug=kaggle_slug,
+            model_preset=model_preset,
+            start=start,
+            end=end,
+            audio_stream=audio_stream,
+            vocals_output=vocals_output,
+            sfx_output=sfx_output,
+            bgm_output=bgm_output,
+            clean_audio=clean_audio,
+            output=output,
+            output_video=output_video,
+            new_bgm_path=bgm_path,
+            bgm_gain_db=bgm_gain_db if explicit_bgm_gain else None,
+            voice_gain_db=voice_gain_db,
+            bgm_start=bgm_start,
+            bgm_fade_in=bgm_fade_in,
+            bgm_fade_out=bgm_fade_out,
+            speech_duck_db=speech_duck_db,
+            automation_json=automation_json,
+            overwrite=overwrite,
+        )
 
     # Check Python & dependencies first with actionable instructions
     py_exe, py_mods, inspected = _select_python(require_uvr=needs_uvr)
