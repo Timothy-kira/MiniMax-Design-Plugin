@@ -63,6 +63,33 @@ python -X utf8 -B scripts/separate_audio.py probe-media "<源音视频绝对路�
 python -X utf8 -B scripts/separate_audio.py process --spec "<任务JSON路径>"
 ```
 
+## 云端顶配影视三轨分离（Kaggle 免费 GPU · Bandit-v2 DnR v3 + BS-RoFormer）
+
+当短剧/影视素材同时混有**对白、复杂音效（过山车、烟花、脚步、环境声）与背景音乐**，且追求最高分离精度（不消耗 Colab CU、不占本机数 GB PyTorch/模型空间）时，使用 `scripts/cloud_cinematic_sep.py` 走 **Kaggle 免费 GPU 双阶段串联精分**：
+
+1. **Stage 1 · `Bandit-v2 Multilingual (DnR v3, 48 kHz)`**：影视专用原生三轨模型，直接输出 `speech_bandit.wav`（对白）、`sfx_bandit.wav`（原生音效）与 `music_removed.wav`（纯背景音乐），彻底替代频谱中值掩码。
+2. **Stage 2 · `BS-RoFormer`（`model_bs_roformer_ep_317_sdr_12.9755.ckpt`，SDR 12.98 dB）**：通过 `audio-separator` 对 `speech_bandit.wav` 做二次人声精洗（`speech_roformer.wav`），清除残余配乐并完整保留高频通透度；Notebook 结束前自动清理 `/kaggle/working/models` 与中间目录，仅输出无损 24-bit 48 kHz 分轨与 `report.json`。
+3. **三轨影视级混音与自动闪避（`mix-stems`）**：把拉回的 `speech_roformer.wav`、`sfx_bandit.wav` 与连续新配乐按独立增益混音，内置 **NaN-safe 自动对白触发侧链闪避（`--duck-db -3.5`）**（说话时音乐自动柔和退让、空镜处自然回升），并可选通过 `fast_media.py remux-audio` 零重编码无损回填视频。
+
+### 标准执行步骤
+
+```text
+# 1) 打包私有 Kaggle GPU Notebook（48 kHz 128 kbps Opus 内嵌，自动校验 < 1 MB 源码上限且无 UTF-8 BOM）
+python -X utf8 -B scripts/cloud_cinematic_sep.py prepare "<源音视频绝对路径>" "<kernel输出目录>" --slug "<kaggle用户名>/minimax-cinematic-sep"
+
+# 2) 用 relax-agent 的 kaggle_kernels_push 推送私有 GPU 任务，完成后用 kaggle_kernels_output 拉回 final_stems/
+
+# 3) 三轨混音（含连续新配乐与对白自动闪避）并零重编码回填成片
+python -X utf8 -B scripts/cloud_cinematic_sep.py mix-stems \
+  --speech "<拉回目录>/final_stems/speech_roformer.wav" \
+  --sfx "<拉回目录>/final_stems/sfx_bandit.wav" \
+  --bgm "<新配乐绝对路径>" --bgm-start 0.5 --bgm-fade-in 0.3 --bgm-fade-out 1.5 \
+  --speech-gain-db 7.5 --sfx-gain-db 1.5 --bgm-gain-db -9.5 --duck-db -3.5 \
+  --output-wav "<混音输出.wav>" --source-video "<底片.mp4>" --output-video "<成片.mp4>"
+```
+
+- **单次时长上限**：Kaggle Notebook 源码硬上限为 `1,000,000` 字节；默认 `128 kbps` Opus 内嵌可直跑 **≤ 42 秒**短剧整场（覆盖绝大多数 15–40 秒场景），超过时拆分为 ≤ 42 秒分段或改用私有 Kaggle Dataset 挂载。
+
 ## 常见失败与处理
 
 - **BGM 默认响度不盖过人声 & 跨段自动对齐（工作流默认生效）**：在 `replace_bgm` 和 `mix_bgm` 模式下，只要未显式传入 `bgm_gain_db`，工具默认开启 `auto_align_bgm=true`：自动流式测量源片/人声有效门限响度，强制把新 BGM 压在人声之下至少 `bgm_headroom_db`（默认 `10.0 dB`），并把本目录/同 `bgm_loudness_group` 的首段 BGM 有效响度记入基线；后续同一集/同一组的第 2、3… 段音频会自动向首段 BGM 响度对齐（也可显式传 `reference_bgm_path` 或 `reference_bgm_db` 锚定），且始终保持 BGM 绝不大于人声。仅当用户明确要求自定义音量时才传 `bgm_gain_db` 覆盖。

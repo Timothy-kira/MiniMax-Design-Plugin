@@ -5,12 +5,11 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.1.97）
+## 更新日志（0.1.98）
 
-- **修复分配阶段取消（`queue_cancelled`）后占位长期滞留 `releasing` 与 `reconcile_video_claim` 误报问题**：
-  - 取消处于 `allocating` 阶段的 Colab 作业时，`monitor` 现在会连同子进程树一起终止 `worker` 与底层 `colab new` 进程（同时补齐 Windows WMI 脱离句柄 `_DetachedProcess` 的 `.kill()` / `.wait()` 方法），在确认本地不再发送新分配请求后，将未知分配的结算等待窗从最长 **405 秒（6 分 45 秒）**自动收紧至 **20 秒**（`COLAB_CANCEL_ALLOCATION_SETTLE`），彻底消除取消后干等 4–6 分钟才释放槽位的问题。
-  - `finish()` 在 `releasing` 结算等待期间改为按 15 秒心跳循环持续刷新 `monitor-heartbeat` 并写入 `release_settle_until`（完成后自动清除），防止活跃释放被误判为监控失活。
-  - 完善 `allocation_has_settled`、`audit_video_claims`、`reconcile_video_claim` 与 `_auto_reconcile_stale_claims`：已释放或明确 `not_issued`/`rejected` 的租约不再被误判为未结算；审计结果明确区分正在释放的 `releasing_in_progress`、剩余结算秒数 `allocation_settle_remaining_seconds` 与真正可回收状态 `reconcilable`；`reconcile_video_claim` 拆分会话核验与结算倒计时提示（未到期时直接回报剩余秒数，不再误报「没有可核验的会话或分配时限」），并支持回收监控已退出的 `releasing` / `queue_cancelled` 僵尸占位并正确记为 `cancelled`。
+- **新增云端顶配影视三轨音频分离流程（Kaggle 免费 GPU · `Bandit-v2 DnR v3` + `BS-RoFormer SDR 12.98`）**：
+  - 在 `audio-separation` 技能中新增 `scripts/cloud_cinematic_sep.py`：提供 `prepare`（基于 PyAV 无系统 FFmpeg 依赖提取 48 kHz 音轨并以透明 `128 kbps` Opus 内嵌进私有 Kaggle GPU Notebook，自动校验 `< 1,000,000` 字节源码上限且写入无 UTF-8 BOM 的 `kernel-metadata.json`）与 `mix-stems`（独立增益控制对白、原生音效与连续新配乐，内置 NaN-safe 自动对白触发侧链闪避 `--duck-db` 及零重编码无损视频回填）。
+  - 云端 GPU 串联 **Bandit-v2 Multilingual (DnR v3, 48 kHz)**（影视原生拆出 `speech` 对白 + `sfx` 过山车/烟花/环境音效 + `music` 纯配乐，彻底替代频谱中值掩码）与 **BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`)** 二次人声精洗，跑完自动清理模型权重目录仅输出无损 24-bit 48 kHz 分轨，不消耗 Colab CU 且不占本机数 GB 硬盘。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 

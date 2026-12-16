@@ -2,6 +2,12 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 云端顶配影视三轨音频分离流程（0.1.98）
+
+- **新增云端顶配影视三轨音频分离流程（Kaggle 免费 GPU · `Bandit-v2 DnR v3` + `BS-RoFormer SDR 12.98`）**：
+  - 在 `audio-separation` 技能中新增 `scripts/cloud_cinematic_sep.py`：提供 `prepare`（基于 PyAV 无系统 FFmpeg 依赖提取 48 kHz 音轨并以透明 `128 kbps` Opus 内嵌进私有 Kaggle GPU Notebook，自动校验 `< 1,000,000` 字节源码上限且写入无 UTF-8 BOM 的 `kernel-metadata.json`）与 `mix-stems`（独立增益控制对白、原生音效与连续新配乐，内置 NaN-safe 自动对白触发侧链闪避 `--duck-db` 及零重编码无损视频回填）。
+  - 云端 GPU 串联 **Bandit-v2 Multilingual (DnR v3, 48 kHz)**（影视原生拆出 `speech` 对白 + `sfx` 过山车/烟花/环境音效 + `music` 纯配乐，彻底替代频谱中值掩码）与 **BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`)** 二次人声精洗，跑完自动清理模型权重目录仅输出无损 24-bit 48 kHz 分轨，不消耗 Colab CU 且不占本机数 GB 硬盘。
+
 ## 修复分配阶段取消后占位滞留 `releasing` 与 `reconcile_video_claim` 误报（0.1.97）
 
 - **修复分配阶段取消（`queue_cancelled`）后占位长期滞留 `releasing` 与 `reconcile_video_claim` 误报问题**：
