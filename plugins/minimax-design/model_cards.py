@@ -621,12 +621,12 @@ def make_plan(root, args, settings):
         if args.get("preflight_only"):
             raise ValueError("Use a single plan for a hardware-only preflight")
         entries = args["segments"]
-        if not isinstance(entries, list) or not 2 <= len(entries) <= 8:
-            raise ValueError("A video batch must contain 2 to 8 segments")
+        if not isinstance(entries, list) or not 2 <= len(entries) <= 16:
+            raise ValueError("A video batch must contain 2 to 16 segments")
     else:
         entries = [{"prompt": args.get("prompt", ""), "seconds": args.get("seconds", 5)}]
-    # Automatically enable native 22-frame AV-overlap continuation for ANY multi-segment batch on
-    # native H3 reference cards (landscape, portrait, square, 2..8 segments) unless explicitly set to independent.
+    # Automatically enable native 22-frame AV-overlap continuation for multi-segment batches on
+    # native H3 reference cards unless continuation='independent' is passed (or overridden per segment).
     can_auto_continue = (
         is_batch and native_reference
         and all(isinstance(entry, dict) and type(entry.get("seconds")) in (int, float)
@@ -638,11 +638,75 @@ def make_plan(root, args, settings):
         raise ValueError("continuation must be independent or previous_tail")
     if continuation == "previous_tail" and not (is_batch and card.get("native_h3")):
         raise ValueError("previous_tail requires a multi-segment batch on a native H3 model card")
+
+    # Register & deduplicate reference files by (sha256, suffix) across batch-level and per-segment references.
+    uploads = {}
+    upload_by_digest = {}
+
+    def _register_refs(ref_map):
+        if not isinstance(ref_map, dict):
+            raise ValueError("References must be a mapping of slot name to existing local absolute path")
+        bound = {}
+        for key, source in ref_map.items():
+            if not isinstance(key, str) or not key or not isinstance(source, str):
+                raise ValueError("References must map slot names to existing local media paths")
+            path = Path(source)
+            if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in MEDIA_TYPES:
+                raise ValueError("References must be existing local media files with absolute paths")
+            ext = path.suffix.lower()
+            digest = sha256(path)
+            dedup_key = (digest, ext)
+            name = upload_by_digest.get(dedup_key)
+            if name is None:
+                name = f"reference-{len(uploads) + 1}{ext}"
+                upload_by_digest[dedup_key] = name
+                uploads[name] = {"local_path": str(path.resolve()), "sha256": digest, "name": name}
+            bound[key] = name
+        return bound
+
+    def _validate_native_refs(bound):
+        if not card.get("native_h3"):
+            return
+        if card["mode"] == "t2v" and bound:
+            raise ValueError("Choose the native i2v card or a custom reference graph for media")
+        if card["mode"] == "i2v" and ("first_frame" not in bound or set(bound) - {"first_frame", "last_frame"}
+                or any(PurePosixPath(name).suffix not in IMAGE_TYPES for name in bound.values())):
+            raise ValueError("I2V needs first_frame and accepts an optional last_frame image")
+        if native_reference:
+            images = {key for key in bound if key.startswith("image_")}
+            videos = {key for key in bound if key.startswith("video_")}
+            audios = {key for key in bound if key.startswith("audio_")}
+            unknown = bound.keys() - images - videos - audios
+            if unknown:
+                raise ValueError(
+                    "Reference video accepts image_1..image_9, video_1..video_3 and audio_1..audio_3; "
+                    f"unexpected slot(s): {', '.join(sorted(unknown))}"
+                )
+            max_videos = 3
+            if (len(images) + len(videos) < 1 or len(images) > 9
+                    or images != {f"image_{i+1}" for i in range(len(images))}
+                    or any(PurePosixPath(bound[key]).suffix not in IMAGE_TYPES for key in images)):
+                raise ValueError("Reference video requires one to nine images numbered image_1, image_2, … (or a video reference)")
+            if (len(videos) > max_videos or videos != {f"video_{i+1}" for i in range(len(videos))}
+                    or any(PurePosixPath(bound[key]).suffix not in VIDEO_TYPES for key in videos)):
+                raise ValueError(f"Reference video accepts up to {max_videos} video files numbered video_1, video_2, …")
+            if (len(audios) > 3 or audios != {f"audio_{i+1}" for i in range(len(audios))}
+                    or any(PurePosixPath(bound[key]).suffix not in AUDIO_TYPES for key in audios)):
+                raise ValueError("Reference video accepts up to three audio files numbered audio_1, audio_2, …")
+            if len(bound) > 12:
+                raise ValueError("MiniMax H3 Ref2VA accepts at most 12 reference files in total")
+
+    refs = _register_refs(args.get("references", {}))
+    all_have_own_refs = is_batch and all(isinstance(entry, dict) and "references" in entry for entry in entries)
+    if not all_have_own_refs:
+        _validate_native_refs(refs)
+
     shots = []
     segment_ids = set()
+    allowed_seg_keys = {"id", "prompt", "seconds", "seed", "continuation", "references"}
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict) or entry.keys() - {"id", "prompt", "seconds", "seed"}:
-            raise ValueError("Each segment accepts id, prompt, seconds and optional seed")
+        if not isinstance(entry, dict) or entry.keys() - allowed_seg_keys:
+            raise ValueError("Each segment accepts id, prompt, seconds and optional seed, continuation, references")
         if is_batch:
             segment_id = entry.get("id")
             if (not isinstance(segment_id, str) or not SEGMENT_ID.fullmatch(segment_id)
@@ -660,16 +724,29 @@ def make_plan(root, args, settings):
         prompt = entry.get("prompt")
         if not isinstance(prompt, str) or len(prompt) > 30000 or not prompt.strip():
             raise ValueError("Enter a nonempty video prompt of up to 30000 characters")
-        net_frames = round(seconds * 24)
-        continue_previous = continuation == "previous_tail" and index > 0
-        overlap_frames = CONTINUATION_FRAMES if continue_previous else 0
-        if continuation == "previous_tail" and index < len(entries) - 1 and net_frames < CONTINUATION_FRAMES:
+        seg_cont = entry.get("continuation")
+        if seg_cont is not None:
+            if seg_cont not in ("independent", "previous_tail"):
+                raise ValueError("Segment continuation must be independent or previous_tail")
+            if seg_cont == "previous_tail" and (index == 0 or not card.get("native_h3")):
+                raise ValueError("Segment previous_tail requires index > 0 on a native H3 model card")
+        effective_cont = seg_cont if seg_cont is not None else continuation
+        continue_previous = effective_cont == "previous_tail" and index > 0
+        if continue_previous and shots[-1]["net_frames"] < CONTINUATION_FRAMES:
             raise ValueError(f"Segments feeding a continuation need at least {CONTINUATION_FRAMES} requested frames")
+        net_frames = round(seconds * 24)
+        overlap_frames = CONTINUATION_FRAMES if continue_previous else 0
         edit_frames = overlap_frames + net_frames
         frames = max(5, edit_frames)
         frames += (5 - frames) % 17
+        shot_refs = refs
+        if "references" in entry:
+            shot_refs = _register_refs(entry["references"])
+            _validate_native_refs(shot_refs)
         shots.append({"id": entry.get("id"), "prompt": prompt, "frames": frames, "edit_frames": edit_frames,
-                      "overlap_frames": overlap_frames, "seed": seed, "continue_previous": continue_previous})
+                      "net_frames": net_frames, "overlap_frames": overlap_frames, "seed": seed,
+                      "continue_previous": continue_previous, "refs": shot_refs,
+                      "explicit_continuation": seg_cont})
     if takes > 1:
         # Keep each take's sequence adjacent so previous_tail can only read within that take.
         shots = [
@@ -680,44 +757,6 @@ def make_plan(root, args, settings):
             for index, shot in enumerate(shots, 1)
         ]
         is_batch = True
-    refs, uploads = {}, {}
-    for index, (key, source) in enumerate(args.get("references", {}).items()):
-        path = Path(source)
-        if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in MEDIA_TYPES:
-            raise ValueError("References must be existing local media files with absolute paths")
-        name = f"reference-{index + 1}{path.suffix.lower()}"
-        refs[key] = name
-        uploads[name] = {"local_path": str(path.resolve()), "sha256": sha256(path), "name": name}
-    if card.get("native_h3"):
-        if card["mode"] == "t2v" and refs:
-            raise ValueError("Choose the native i2v card or a custom reference graph for media")
-        if card["mode"] == "i2v" and ("first_frame" not in refs or set(refs) - {"first_frame", "last_frame"}
-                or any(PurePosixPath(name).suffix not in IMAGE_TYPES for name in refs.values())):
-            raise ValueError("I2V needs first_frame and accepts an optional last_frame image")
-        if native_reference:
-            images = {key for key in refs if key.startswith("image_")}
-            videos = {key for key in refs if key.startswith("video_")}
-            audios = {key for key in refs if key.startswith("audio_")}
-            unknown = refs.keys() - images - videos - audios
-            if unknown:
-                raise ValueError(
-                    "Reference video accepts image_1..image_9, video_1..video_3 and audio_1..audio_3; "
-                    f"unexpected slot(s): {', '.join(sorted(unknown))}"
-                )
-            # MiniMaxH3AddGuide anchors continuation on the timeline directly without consuming a ref_videos slot.
-            max_videos = 3
-            if (len(images) + len(videos) < 1 or len(images) > 9
-                    or images != {f"image_{i+1}" for i in range(len(images))}
-                    or any(PurePosixPath(refs[key]).suffix not in IMAGE_TYPES for key in images)):
-                raise ValueError("Reference video requires one to nine images numbered image_1, image_2, … (or a video reference)")
-            if (len(videos) > max_videos or videos != {f"video_{i+1}" for i in range(len(videos))}
-                    or any(PurePosixPath(refs[key]).suffix not in VIDEO_TYPES for key in videos)):
-                raise ValueError(f"Reference video accepts up to {max_videos} video files numbered video_1, video_2, …")
-            if (len(audios) > 3 or audios != {f"audio_{i+1}" for i in range(len(audios))}
-                    or any(PurePosixPath(refs[key]).suffix not in AUDIO_TYPES for key in audios)):
-                raise ValueError("Reference video accepts up to three audio files numbered audio_1, audio_2, …")
-            if len(refs) > 12:
-                raise ValueError("MiniMax H3 Ref2VA accepts at most 12 reference files in total")
     gpus = args.get("gpus", settings.get("gpus", ["H100", "G4", "A100", "L4"]))
     if not gpus or len(gpus) != len(set(gpus)) or any(g not in GPU_MEMORY for g in gpus):
         raise ValueError("Provide ordered, unique supported Colab GPU names")
@@ -794,13 +833,16 @@ def make_plan(root, args, settings):
         graphs = []
         for index, shot in enumerate(shots):
             tail_file = f"continuation-tail-{index}.mp4" if shot["continue_previous"] else None
-            inputs = {**values, **{key: shot[key] for key in ("prompt", "frames", "seed")}}
+            shot_refs = shot.get("refs", refs)
+            inputs = {k: v for k, v in values.items() if not k.startswith("ref.")}
+            inputs.update({f"ref.{k}": v for k, v in shot_refs.items()})
+            inputs.update({key: shot[key] for key in ("prompt", "frames", "seed")})
             if card.get("native_h3"):
                 if args.get("bindings"):
                     raise ValueError("Custom graph bindings require a custom card")
                 graph, output_node = native_graph(
                     card["mode"], canvas_width, canvas_height, shot["frames"], shot["seed"], shot["prompt"], names,
-                    [(names[f"lora.{k}"], s) for k, s in requested_loras.items()], steps, refs,
+                    [(names[f"lora.{k}"], s) for k, s in requested_loras.items()], steps, shot_refs,
                     mute=audio_mode == "mute", tail_file=tail_file,
                     sampler=sampler, scheduler=resolved_scheduler, ref_image_size=ref_image_size,
                     shift_video=shift_video, shift_audio=shift_audio,
@@ -915,6 +957,7 @@ def make_plan(root, args, settings):
         plan["segments"] = [{"id": shot["id"], "frames": shot["frames"], "seconds": shot["frames"] / 24,
                              "edit_frames": shot["edit_frames"],
                              **({"overlap_frames": shot["overlap_frames"]} if shot["overlap_frames"] else {}),
+                             **({"continuation": shot["explicit_continuation"]} if shot.get("explicit_continuation") else {}),
                              **({"segment_id": shot["segment_id"], "take": shot["take"]} if takes > 1 else {})}
                             for shot in shots]
     return plan

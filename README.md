@@ -5,13 +5,15 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.2.0）
+## 更新日志（0.2.1）
 
-- **音频分离双档架构全面通用化、全平台支持与严格即刻释放（MCP 一等公民接入）**：
-  - **正式接入 MCP 工具层**：`process_audio_bgm` 新增 `quality`（`"fast"` 默认 / `"high"` 影视三轨精分）、`compute_target`（`"local"` / `"kaggle"`）、`authorized`、`kaggle_slug`、`model_preset`、`speech_duck_db` 与 `automation_json`；`audio_separation_status` 同步返回 `quality_tiers.fast` 与 `quality_tiers.high` 跨平台就绪状态（均走短生命周期隔离子进程探查，MCP 主进程绝不常驻加载 `torch`）。
-  - **全平台原生硬件适配（Windows / macOS / Linux）**：统一自动识别 NVIDIA CUDA、AMD ROCm、macOS Apple Silicon MPS 与 CPU 回退，本地音视频解码/重采样/编码完全基于 PyAV + `soundfile` + `scipy`（零系统 `ffmpeg` 强依赖、零硬编码平台路径、无 UTF-8 BOM）。
-  - **严格遵循及时释放规则**：`quality="high"` 的 Stage 1（`Bandit-v2 DnR v3`）与 Stage 2（`BS-RoFormer SDR 12.98`）**分别运行在独立的短生命周期子进程中**，Stage 1 完全退出归还 100% 显存/内存后再启动 Stage 2（8 GB 显存笔记本 GPU 也能零 OOM 稳定跑完）；退出前在 `finally:` 内主动调用 GPU 缓存清理（`cuda.empty_cache` / `cuda.ipc_collect` / `mps.empty_cache`）与全平台 OS 内存回收（Windows `SetProcessWorkingSetSize(-1, -1)` / Linux `libc.so.6 malloc_trim(0)` / macOS `gc.collect()`）；Kaggle 云端 Notebook 也在 `try...finally:` 中无条件清除权重目录并释放 GPU 会话。
-  - **任意时长通用化与通用声场自动化引擎**：云端 `prepare` 遇到 `> 40s` 长音频自动按重叠窗分块生成多份 `< 1 MB` 私有 Notebook 并配套 `stitch-chunks` 余弦交叉淡化无缝拼接；`mix-stems` 支持通用 `--automation-json` 指令表（玻璃/室内/户外声学滤波、轨迹声像、垂直起伏 EQ、分段增益与 NaN-safe 对白侧链闪避）。
+- **Colab 采样中途热中断、热换镜与热机复用（不再因改镜头丢掉已抢到的显卡）**：
+  - **`cancel_video(job_id, keep_runtime=true, idle_timeout_seconds=1800)`**：仅向远端 ComfyUI 发送 `/interrupt` 与清空队列，中断当前采样并进入 `warm_idle` 待命状态，**保留已分配的 Colab VM、ComfyUI 进程与已加载进显存的底模权重**；超过空闲上限（默认 30 分钟，可设 60–7200 秒）或随时调用 `cancel_video(job_id)` 自动销毁 VM 防止漏计费。
+  - **`resume_video` 支持采样中途一步热换镜与多轮复用**：在 `sampling` / `generating` / `uploading` / `preparing_runtime` / `warm_idle` / `awaiting_generation` 均可直接提交新冻结计划（同账号、同模型卡、同底模权重下可任意更换提示词、分段列表、接续方式、参考图/视频/音频与 LoRA），自动触发远端热中断、增量同步变动素材、清理旧参考图并把上一轮已下载成品归档至 `round-N/` 与 `round-outputs-history.json`，在同一台热机上无缝开跑新一轮；`plan_video` 与 `resume_video` 同时新增 `keep_runtime=true` 跑完保机选项与超时自动补足。
+  - **远端 `runtime_remote.py` 热复用与防重入修复**：新增 `comfy-server.json`（校验 PID、`/proc/<pid>/stat` 启动时间戳与 `/object_info`）与 `control.json` 轮询中断；修复同一 VM 跑第二轮时 `output.mkdir()` / `user.mkdir()` 报 `FileExistsError` 的缺陷，复用热 ComfyUI 前自动清理旧交付文件、调用 `/free`（仅清节点缓存、`unload_models=false` 保留显存底模）并同步刷新 `COMFY_GUARD` 截止线。
+- **独立多镜头批处理、逐镜头接续覆盖与逐镜头独立参考图（最多 16 段）**：
+  - `plan_video` 的 `segments` 上限从 8 段提升至 **16 段**；支持顶层 `continuation="independent"` 一次在同台 VM 上生成多个互不关联的独立镜头，也支持在**单个 segment 内**独立覆盖 `"continuation"`（`"independent"` / `"previous_tail"`，实现同一批内“先连拍、再硬切独立镜头”混排）。
+  - 单个 segment 支持独立传入 `references` / `design_references`，相同文件按 `(sha256, 扩展名)` 自动去重上传，未填则继承顶层 `references`。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 

@@ -54,6 +54,16 @@ class RuntimeFailure(Exception):
         self.details = details or {}
 
 
+class GenerationInterrupted(Exception):
+    """Raised when the local controller sends a live interrupt/hot-replace control signal."""
+
+    def __init__(self, request_id, action="interrupt", keep_comfy=True):
+        super().__init__(f"Generation interrupted ({action}, request_id={request_id})")
+        self.request_id = request_id
+        self.action = action
+        self.keep_comfy = bool(keep_comfy)
+
+
 def error_kind(failure):
     if isinstance(failure, RuntimeFailure):
         return failure.kind
@@ -1159,13 +1169,112 @@ def _watch_ws_progress(port, client_id, stop_event, state):
         return
 
 
-def render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline):
+def _proc_start_ticks(pid):
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat")
+        if stat.is_file():
+            return stat.read_text(encoding="utf-8").rsplit(") ", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _comfy_interrupt_and_clear(port):
+    """Best-effort immediate ComfyUI sampling interrupt + queue clear without killing the server."""
+    short = time.monotonic() + 5.0
+    for route, body in (("/interrupt", {}), ("/queue", {"clear": True})):
+        try:
+            request_json(port, "POST", route, short, body)
+        except Exception:
+            pass
+
+
+def _consume_control_interrupt(control_path, port=None, expected_nonce=None):
+    """Check /content/<job_id>/control.json for an interrupt or hot-replace signal."""
+    if not control_path or not control_path.is_file():
+        return None
+    data = read_json(control_path)
+    if not isinstance(data, dict):
+        return None
+    action = data.get("action")
+    if action not in ("interrupt", "replace"):
+        return None
+    target_nonce = data.get("target_nonce")
+    if target_nonce and expected_nonce and target_nonce != expected_nonce:
+        return None
+    req_id = str(data.get("request_id") or "")
+    keep_comfy = bool(data.get("keep_comfy", True))
+    if port is not None:
+        _comfy_interrupt_and_clear(port)
+    try:
+        control_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"request_id": req_id, "action": action, "keep_comfy": keep_comfy}
+
+
+def _try_reuse_warm_comfy(run_root, deadline, setup_deadline):
+    """Attach to an already-running warm ComfyUI process if PID, start ticks and /object_info match."""
+    server_file = run_root / "comfy-server.json"
+    if not server_file.is_file():
+        return None
+    meta = read_json(server_file)
+    if not isinstance(meta, dict):
+        return None
+    pid = meta.get("pid")
+    port = meta.get("port")
+    expected_ticks = meta.get("start_ticks")
+    if type(pid) is not int or type(port) is not int or pid <= 0 or not (1024 <= port <= 65535):
+        return None
+    if not _pid_alive(pid):
+        server_file.unlink(missing_ok=True)
+        return None
+    cur_ticks = _proc_start_ticks(pid)
+    if expected_ticks is not None and cur_ticks is not None and cur_ticks != expected_ticks:
+        server_file.unlink(missing_ok=True)
+        return None
+    # Refresh COMFY_GUARD deadline file immediately so reused server stays alive for the new round.
+    if isinstance(deadline, LiveDeadline) and deadline.override_path:
+        try:
+            tmp = deadline.override_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"deadline_epoch": deadline.effective_epoch()}), encoding="utf-8")
+            tmp.replace(deadline.override_path)
+        except OSError:
+            pass
+    try:
+        info = request_json(port, "GET", "/object_info", min(within(setup_deadline, 10), time.monotonic() + 10))
+    except Exception:
+        return None
+    # Clear cached execution outputs & stale queue while keeping loaded base model weights warm in VRAM.
+    try:
+        short = time.monotonic() + 5.0
+        request_json(port, "POST", "/queue", short, {"clear": True})
+        request_json(port, "POST", "/free", short, {"unload_models": False, "free_memory": True})
+    except Exception:
+        pass
+    return {"pid": pid, "port": port, "info": info, "start_ticks": cur_ticks}
+
+
+def render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline,
+                  control_path=None, comfy_pid=None):
     client_id = uuid.uuid4().hex
     progress_state = {}
     stop_ws = Event()
     ws_thread = Thread(target=_watch_ws_progress, args=(port, client_id, stop_ws, progress_state), daemon=True)
     ws_thread.start()
     try:
+        ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+        if ctrl:
+            emit(config, "generation_interrupted", **ctrl, **segment_fields)
+            raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
         try:
             submitted = request_json(port, "POST", "/prompt", deadline, {"prompt": graph, "client_id": client_id})
         except HTTPError as error:
@@ -1184,13 +1293,25 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
         last_heartbeat = started_at
         last_emitted_step = None
         while True:
-            if process.poll() is not None:
+            ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+            if ctrl:
+                emit(config, "generation_interrupted", prompt_id=prompt_id, **ctrl, **segment_fields)
+                raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
+            if process is not None and process.poll() is not None:
                 raise RuntimeFailure("generation", f"ComfyUI 在采样时提前退出。{log_excerpt(log_path)}")
+            if process is None and comfy_pid is not None and not _pid_alive(comfy_pid):
+                raise RuntimeFailure("generation", f"复用的 ComfyUI 进程在采样时提前退出。{log_excerpt(log_path)}")
             try:
                 response = request_json(port, "GET", "/history/" + prompt_id, deadline)
                 result = find_output(response.get(prompt_id, {}), selected, output)
                 if result:
                     return result
+            except RuntimeFailure:
+                ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+                if ctrl:
+                    emit(config, "generation_interrupted", prompt_id=prompt_id, **ctrl, **segment_fields)
+                    raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
+                raise
             except (URLError, TimeoutError, ConnectionError):
                 pass
             now = time.monotonic()
@@ -1242,35 +1363,80 @@ def parse_lora_log_diagnostics(log_path, offset=0):
 
 def render(config, checkout, executable, run_root, device, setup_deadline, deadline):
     workflows = render_workflows(config)
-    port = local_port()
     output = run_root / "output"
     log_path = run_root / "comfy.log"
-    output.mkdir()
-    (run_root / "user").mkdir()
+    control_path = run_root / "control.json"
+    server_file = run_root / "comfy-server.json"
+    if control_path.is_file():
+        stale_ctrl = read_json(control_path)
+        stale_nonce = stale_ctrl.get("target_nonce") if isinstance(stale_ctrl, dict) else None
+        if stale_nonce and config.get("nonce") and stale_nonce != config.get("nonce"):
+            control_path.unlink(missing_ok=True)
+    output.mkdir(exist_ok=True)
+    (run_root / "user").mkdir(exist_ok=True)
     (run_root / "models").mkdir(exist_ok=True)
+    # Remove stale deliverables & continuation tails from previous warm-VM rounds before starting a new round.
+    for stale in list(output.glob("deliverable*.mp4")):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+    input_dir = run_root / "input"
+    if input_dir.is_dir():
+        for stale in list(input_dir.glob("continuation-tail-*")):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    reused = _try_reuse_warm_comfy(run_root, deadline, setup_deadline)
+    process = None
+    guard = None
+    reaped = True
+    keep_comfy_alive = bool(config.get("keep_runtime_alive", False))
+    comfy_pid = None
+    if reused is not None:
+        port = reused["port"]
+        info = reused["info"]
+        comfy_pid = reused["pid"]
+        emit(config, "comfy_reused", port=port, pid=comfy_pid)
+        log_mode = "a"
+    else:
+        port = local_port()
+        log_mode = "w"
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": device, "PYTHONUNBUFFERED": "1"}
     args = [executable, checkout / "main.py", "--base-directory", run_root, "--listen", "127.0.0.1", "--port", str(port), "--disable-all-custom-nodes", "--offline", "--disable-metadata", "--disable-assets"]
-    with log_path.open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(
-            [str(arg) for arg in args], cwd=checkout, stdin=subprocess.DEVNULL, stdout=log,
-            stderr=subprocess.STDOUT, env=env, start_new_session=True,
-        )
-        guard = None
-        reaped = True
+    with log_path.open(log_mode, encoding="utf-8") as log:
+        if reused is None:
+            process = subprocess.Popen(
+                [str(arg) for arg in args], cwd=checkout, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, env=env, start_new_session=True,
+            )
+            comfy_pid = process.pid
         try:
-            guard_epoch = deadline.effective_epoch() if isinstance(deadline, LiveDeadline) else (time.time() + max(0.0, deadline - time.monotonic()))
-            override_arg = str(deadline.override_path) if isinstance(deadline, LiveDeadline) and deadline.override_path else ""
-            guard = subprocess.Popen([sys.executable, "-c", COMFY_GUARD, str(process.pid), str(guard_epoch), override_arg],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
-            while True:
-                if process.poll() is not None:
-                    raise RuntimeFailure("environment", f"ComfyUI 未能启动。{log_excerpt(log_path)}")
+            if reused is None:
+                guard_epoch = deadline.effective_epoch() if isinstance(deadline, LiveDeadline) else (time.time() + max(0.0, deadline - time.monotonic()))
+                override_arg = str(deadline.override_path) if isinstance(deadline, LiveDeadline) and deadline.override_path else ""
+                guard = subprocess.Popen([sys.executable, "-c", COMFY_GUARD, str(process.pid), str(guard_epoch), override_arg],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                while True:
+                    ctrl = _consume_control_interrupt(control_path, port=None, expected_nonce=config.get("nonce"))
+                    if ctrl:
+                        emit(config, "generation_interrupted", **ctrl)
+                        raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
+                    if process.poll() is not None:
+                        raise RuntimeFailure("environment", f"ComfyUI 未能启动。{log_excerpt(log_path)}")
+                    try:
+                        info = request_json(port, "GET", "/object_info", setup_deadline)
+                        break
+                    except (URLError, TimeoutError, ConnectionError):
+                        time.sleep(remaining(setup_deadline, 0.5))
                 try:
-                    info = request_json(port, "GET", "/object_info", setup_deadline)
-                    break
-                except (URLError, TimeoutError, ConnectionError):
-                    time.sleep(remaining(setup_deadline, 0.5))
+                    server_file.write_text(json.dumps({
+                        "pid": process.pid, "port": port, "start_ticks": _proc_start_ticks(process.pid),
+                    }), encoding="utf-8")
+                except OSError:
+                    pass
             node_types = {node["class_type"] for _, _, graph, _ in workflows for node in graph.values()}
             unsupported = sorted(node_types - info.keys())
             if unsupported:
@@ -1279,7 +1445,13 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
             mute = config.get("audio_mode") == "mute"
             for segment_id, selected, graph, tail in workflows:
                 segment_fields = {} if segment_id is None else {"segment_id": segment_id}
+                ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+                if ctrl:
+                    emit(config, "generation_interrupted", **ctrl, **segment_fields)
+                    raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
                 if tail is not None:
+                    if previous_output is None:
+                        raise RuntimeFailure("configuration", "续接分段缺少前序输出视频。")
                     end = tail["end_frame"]
                     start = end - tail["frames"]
                     target = run_root / "input" / tail["file"]
@@ -1290,7 +1462,8 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                          include_audio=include_audio, **segment_fields)
                 log.flush()
                 log_offset = log_path.stat().st_size if log_path.is_file() else 0
-                source = render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline)
+                source = render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline,
+                                       control_path=control_path, comfy_pid=comfy_pid)
                 log.flush()
                 lora_diag = parse_lora_log_diagnostics(log_path, log_offset)
                 if lora_diag:
@@ -1307,18 +1480,41 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                 filename = "video.mp4" if segment_id is None else f"video-{segment_id}.mp4"
                 previous_output = source.replace(run_root / filename)
                 emit(config, "output_ready", sha256=sha, size_bytes=size, **segment_fields)
+        except GenerationInterrupted as exc:
+            keep_comfy_alive = bool(exc.keep_comfy)
+        except BaseException:
+            keep_comfy_alive = False
+            raise
         finally:
-            try:
-                reaped = kill_group(process)
-            finally:
-                if guard is not None:
-                    if guard.poll() is None:
-                        guard.terminate()
-                        if not reap(guard, 3):
-                            guard.kill()
-                            reap(guard, 3)
-            if not reaped:
-                print("cleanup: the ComfyUI process group was not reaped after SIGKILL", flush=True)
+            alive_now = (process.poll() is None) if process is not None else (comfy_pid is not None and _pid_alive(comfy_pid))
+            if keep_comfy_alive and alive_now and server_file.is_file():
+                _comfy_interrupt_and_clear(port)
+                emit(config, "comfy_kept_warm", port=port, pid=comfy_pid)
+            else:
+                try:
+                    if process is not None:
+                        reaped = kill_group(process)
+                    elif comfy_pid is not None and _pid_alive(comfy_pid):
+                        try:
+                            if hasattr(os, "killpg"):
+                                os.killpg(os.getpgid(comfy_pid), signal.SIGKILL)
+                            else:
+                                os.kill(comfy_pid, signal.SIGKILL)
+                        except OSError:
+                            try:
+                                os.kill(comfy_pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                finally:
+                    server_file.unlink(missing_ok=True)
+                    if guard is not None:
+                        if guard.poll() is None:
+                            guard.terminate()
+                            if not reap(guard, 3):
+                                guard.kill()
+                                reap(guard, 3)
+                if not reaped:
+                    print("cleanup: the ComfyUI process group was not reaped after SIGKILL", flush=True)
 
 
 def run(config):

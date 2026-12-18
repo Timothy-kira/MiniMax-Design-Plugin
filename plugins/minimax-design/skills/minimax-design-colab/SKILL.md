@@ -19,7 +19,17 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 同一个作品因单次时长限制拆成多段，且模型卡、LoRA、参考素材和画幅相同时，用一个 `plan_video` 的 `segments` 提交。按播放顺序填写各段的 `id`、`prompt`、`seconds` 和可选 `seed`。所有段共享一台 Colab VM 和一个 ComfyUI 进程，模型缓存可跨段复用。每段生成后立即下载并校验，在 `segment_outputs` 查看路径。全批交付完成后释放 VM，已校验的分段继续可用。失败时进入审核流程。
 
-**多段成片自动启用原生 22 帧音画重叠接续（全画幅、全段数自动生效，与 Agent 无关）。** 用户在原生 H3 参考生视频卡（`h3-r2v` / `h3-r2v-1080`）上用 `segments` 提交任意多段（2–8 段、横屏/竖屏/方形/21:9 均可，例如 30 秒双 15 秒或 60 秒四 15 秒）时，插件在底层**自动默认**启用 `continuation="previous_tail"`（无需 Agent 专门传参；仅当分镜在接点明确需要硬切独立镜头时显式传 `continuation="independent"`）。后段提示词从接点的构图、人物姿势和动作状态自然起笔，时间码从 00 秒重新计，跨段台词只出现一次。同一批次完整跑完、下载校验并调用 `concat_segments` 合成后，再报告整条成片可用。用户明确要求单次采样时，核对当前模型卡的单段上限并如实说明结果。
+**多段接续与独立镜头控制（支持整批独立、整批接续、逐镜头混排与独立参考图，最多 16 段）。**
+- 在原生 H3 参考生视频卡（`h3-r2v` / `h3-r2v-1080`）上用 `segments` 提交 2–16 段时，整批默认启用 `continuation="previous_tail"`（原生 22 帧音画重叠接续，适合同一场景的 30 秒双 15 秒 / 60 秒四 15 秒连续成片）。
+- **不需要镜头互相关联时（例如一次在同台 A100 上生成 5 个互不相关的独立镜头）**：在 `plan_video` 顶层传 **`continuation="independent"`**，所有镜头互不参考前一段、不额外生成 22 帧重叠预算。
+- **需要混排接续与硬切时**：直接在 `segments` 的单个镜头条目里覆盖 **`"continuation": "independent"`** 或 **`"previous_tail"`**（例如镜头 1–2 连拍，镜头 3 独立新场景，镜头 4–5 独立镜头）。
+- **每个镜头使用不同参考素材**：支持在 `segments` 的单个条目内直接传 **`references`** 或 **`design_references`**（与顶层槽位校验规则一致，相同内容按 `sha256` 自动去重上传；未填则继承顶层 `references`）。
+
+**采样中途热中断、热换镜与热机复用（不丢已抢到的显卡、不重下底模、不重载显存）：**
+- **采样中途直接热换镜（一步到位）**：作业处于 `sampling` / `generating` / `uploading` / `preparing_runtime` 时，直接用新提示词、新分段列表、新参考图或新 LoRA 调用 `plan_video` 生成新计划，再调用 **`resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud=true)`**（要求同账号、同模型卡、同底模权重与当前已分配的 GPU/变体）。插件会立即向远端 ComfyUI 发送 `/interrupt` + 清空队列，**保留当前 Colab VM、ComfyUI 进程与已加载进显存的底模权重**，自动增量同步变动后的参考图/新 LoRA、归档上一轮已下载成品到 `round-N/` 与 `round-outputs-history.json`，并马上在同一台热机上开跑新一轮（必要时自动延长超时截止线）。
+- **只停生成、先保住显卡（暂停待命）**：调用 **`cancel_video(job_id, keep_runtime=true, idle_timeout_seconds=1800)`**（默认 30 分钟空闲上限，范围 60–7200 秒）。只中断当前 ComfyUI 采样并进入 **`warm_idle`** 状态（不会销毁 VM）；改完提示词后随时用 `resume_video` 续跑。
+- **跑完后继续保机复用**：在 `plan_video` 或 `resume_video` 中传 **`keep_runtime=true`**，本轮出片并校验下载后自动停留在 `warm_idle`，可继续用 `resume_video` 推下一批镜头。
+- **防漏计费自动释放**：无论因保机取消还是跑完保机进入 `warm_idle`，只要超过 `idle_timeout_seconds` 仍未收到新计划，或随时调用 **`cancel_video(job_id)`**（`keep_runtime=false`），插件都会立刻销毁 VM 并释放槽位（已完成轮次的 `artifact.json` 与 `round-N/` 成品完整保留）。
 
 原生 H3 默认每个片段生成三个候选，同一作业复用一台 VM。需要减少候选时，在 `plan_video` 设置 `takes: 1` 或 `takes: 2`。候选使用不同 seed。连续分段按候选分别生成完整顺序，上一段的尾帧仅用于同一候选的下一段。状态里的 `segments` 以 `id` 对应下载结果，并用 `segment_id` 和 `take` 标明原分段和候选编号。
 

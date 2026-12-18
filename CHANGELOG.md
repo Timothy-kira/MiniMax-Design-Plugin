@@ -2,6 +2,16 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## Colab 采样中途热中断、热换镜、热机复用与独立多镜头控制（0.2.1）
+
+- **Colab 采样中途热中断、热换镜与热机复用（不再因改镜头丢掉已抢到的显卡）**：
+  - **`cancel_video(job_id, keep_runtime=true, idle_timeout_seconds=1800)`**：仅向远端 ComfyUI 发送 `/interrupt` 与清空队列，中断当前采样并进入 `warm_idle` 待命状态，**保留已分配的 Colab VM、ComfyUI 进程与已加载进显存的底模权重**；超过空闲上限（默认 30 分钟，可设 60–7200 秒）或随时调用 `cancel_video(job_id)` 自动销毁 VM 防止漏计费。
+  - **`resume_video` 支持采样中途一步热换镜与多轮复用**：在 `sampling` / `generating` / `uploading` / `preparing_runtime` / `warm_idle` / `awaiting_generation` 均可直接提交新冻结计划（同账号、同模型卡、同底模权重下可任意更换提示词、分段列表、接续方式、参考图/视频/音频与 LoRA），自动触发远端热中断、增量同步变动素材、清理旧参考图并把上一轮已下载成品归档至 `round-N/` 与 `round-outputs-history.json`，在同一台热机上无缝开跑新一轮；`plan_video` 与 `resume_video` 同时新增 `keep_runtime=true` 跑完保机选项与超时自动补足。
+  - **远端 `runtime_remote.py` 热复用与防重入修复**：新增 `comfy-server.json`（校验 PID、`/proc/<pid>/stat` 启动时间戳与 `/object_info`）与 `control.json` 轮询中断；修复同一 VM 跑第二轮时 `output.mkdir()` / `user.mkdir()` 报 `FileExistsError` 的缺陷，复用热 ComfyUI 前自动清理旧交付文件、调用 `/free`（仅清节点缓存、`unload_models=false` 保留显存底模）并同步刷新 `COMFY_GUARD` 截止线。
+- **独立多镜头批处理、逐镜头接续覆盖与逐镜头独立参考图（最多 16 段）**：
+  - `plan_video` 的 `segments` 上限从 8 段提升至 **16 段**；支持顶层 `continuation="independent"` 一次在同台 VM 上生成多个互不关联的独立镜头，也支持在**单个 segment 内**独立覆盖 `"continuation"`（`"independent"` / `"previous_tail"`，实现同一批内“先连拍、再硬切独立镜头”混排）。
+  - 单个 segment 支持独立传入 `references` / `design_references`，相同文件按 `(sha256, 扩展名)` 自动去重上传，未填则继承顶层 `references`。
+
 ## 音频分离双档架构通用化、全平台支持与严格即刻释放（0.2.0）
 
 - **音频分离双档架构全面通用化、全平台支持与严格即刻释放（MCP 一等公民接入）**：

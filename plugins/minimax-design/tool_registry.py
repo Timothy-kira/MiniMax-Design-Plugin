@@ -46,7 +46,7 @@ FINGERPRINT = {"enum": ["strict", "trusted-local"]}
 OBJECT_LIST = {"type": "array", "items": DICT}
 WATCH_PHASES = {"type": "array", "minItems": 1, "uniqueItems": True,
                 "items": {"type": "string", "enum": [
-                    "awaiting_generation", "review_pending", "cleanup_pending",
+                    "awaiting_generation", "warm_idle", "review_pending", "cleanup_pending",
                     "failed", "completed", "cancelled",
                 ]}}
 
@@ -100,8 +100,11 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
        "Leave variant unset to let the worker run full-bf16 on H100/G4/A100-80GB and auto-adapt in-place to "
        "pruned-bf16/int8 if Colab allocates an A100-40GB. timeout_seconds accepts 60..86400s and can be adjusted "
        "live via update_video_timeout. Native H3 defaults to 3 takes; set takes=1 or 2 to override. "
-       "Multi-segment batches on h3-r2v/h3-r2v-1080 automatically enable native 22-frame AV-overlap continuation "
-       "(previous_tail) across all aspect ratios unless continuation='independent' is explicitly passed. "
+       "Multi-segment batches on h3-r2v/h3-r2v-1080 default to native 22-frame AV-overlap continuation "
+       "(previous_tail) for seamless continuous scenes; pass continuation='independent' for unrelated shots "
+       "(e.g. 5 separate shots with no cross-shot reference), or set continuation/references per individual segment. "
+       "Set keep_runtime=true to keep the allocated GPU VM & ComfyUI warm in warm_idle after completion (auto-releases "
+       "after idle_timeout_seconds, default 1800s) so you can immediately submit revised or follow-up plans via resume_video. "
        "preflight_only checks hardware and storage.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": RUNTIME_SHAPES_ENUM},
@@ -112,9 +115,15 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
         "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]},
         "width": INT, "height": INT, "seconds": NUM, "seed": INT,
         "takes": {"type": "integer", "minimum": 1, "maximum": 3},
-        "segments": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
-            "type": "object", "properties": {"id": {"type": "string", "pattern": SEGMENT_ID_PATTERN},
-                                              "prompt": STR, "seconds": NUM, "seed": INT},
+        "segments": {"type": "array", "minItems": 2, "maxItems": 16, "items": {
+            "type": "object", "properties": {
+                "id": {"type": "string", "pattern": SEGMENT_ID_PATTERN},
+                "prompt": STR, "seconds": NUM, "seed": INT,
+                "continuation": {"type": "string", "enum": ["independent", "previous_tail"]},
+                "references": mapping(STR),
+                "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
+                                              "required": ["project_id", "version_id"], "additionalProperties": False}),
+            },
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
         "gpus": {"type": "array", "items": {"type": "string", "enum": GPU_MEMORY_ENUM}},
         "variant": STR, "loras": mapping(NUM), "references": mapping(STR),
@@ -125,7 +134,8 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
         "scheduler": {"type": "string", "enum": ["simple", "beta", "normal", "sgm_uniform"]},
         "ref_image_size": {"type": "string", "enum": ["match", "max"]},
         "shift_video": NUM, "shift_audio": NUM,
-        "preflight_only": BOOL, "hold_for_generation": BOOL, "queue_hook": QUEUE_HOOK,
+        "preflight_only": BOOL, "hold_for_generation": BOOL,
+        "keep_runtime": BOOL, "idle_timeout_seconds": INT, "queue_hook": QUEUE_HOOK,
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
 expose("start_video", lazy("controller", "start_video", "colab"), "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
@@ -161,8 +171,12 @@ expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
        "AV-overlap prefix frames and applies a 25ms sample-aligned audio crossfade across overlap seams (override via crossfade_ms). "
        "Returns exact edits, audio checks and seam measurements.",
        {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
-expose("cancel_video", lazy("controller", "cancel_video", "colab"), "Cancel one owned run and release its exact Colab session.",
-       {"job_id": STR}, ["job_id"])
+expose("cancel_video", lazy("controller", "cancel_video", "colab"),
+       "Cancel one owned run. By default (keep_runtime=false) stops and releases its exact Colab VM immediately. "
+       "Pass keep_runtime=true to interrupt ONLY the active ComfyUI sampling while keeping the allocated VM, ComfyUI "
+       "server and loaded model weights warm in warm_idle (auto-releases after idle_timeout_seconds, default 1800s) so "
+       "you can push revised prompts/segments/references via resume_video without requeuing.",
+       {"job_id": STR, "keep_runtime": BOOL, "idle_timeout_seconds": INT}, ["job_id"])
 expose("update_video_timeout", lazy("controller", "update_video_timeout", "colab"),
        "Dynamically extend or adjust timeout on a planned or live running Colab video job (up to 86400s) without "
        "altering its frozen plan_sha256. Pushes the updated deadline to both the local monitor and the live Colab VM.",
@@ -176,8 +190,13 @@ expose("reconcile_video_claim", lazy("controller", "reconcile_video_claim", "col
 expose("review_runtime", lazy("controller", "review_runtime", "colab"), "Inspect a retained failed Colab runtime, record a decision to keep it, or release it after review.",
        {"job_id": STR, "action": {"type": "string", "enum": ["inspect", "keep", "release"]}, "reason": STR},
        ["job_id", "action"])
-expose("resume_video", lazy("controller", "resume_video", "colab"), "Submit a frozen plan after retained setup, or resume the exact approved plan after a verified pre-dispatch disconnect.",
-       {"job_id": STR, "plan_job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL},
+expose("resume_video", lazy("controller", "resume_video", "colab"),
+       "Submit or hot-swap a frozen replacement plan (new prompts, segments, continuation, references or LoRAs) onto "
+       "an existing live Colab VM. Works in awaiting_generation, warm_idle, OR directly mid-sampling/generating "
+       "(interrupts the active ComfyUI prompt and immediately starts the replacement on the same warm GPU without "
+       "losing the VM or re-downloading base weights). Also supports pre-dispatch disconnect recovery from review_pending.",
+       {"job_id": STR, "plan_job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL,
+        "keep_runtime": BOOL, "extend_seconds": INT},
        ["job_id", "plan_job_id", "plan_sha256", "authorize_cloud"])
 expose("retry_cleanup", lazy("controller", "retry_cleanup", "colab"), "Recover and release the exact owned session from an unresolved or interrupted job.",
        {"job_id": STR}, ["job_id"])
