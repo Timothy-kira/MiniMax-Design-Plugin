@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "minimax-design",
   "displayName": "MiniMax Design",
-  "version": "0.3.0",
-  "description": "创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。 支持按设备和日期去重导入、绑定原片逐帧粗剪，并在混剪拼接前自动识别和还原已验证的 Pocket 4 D-Log 素材。",
+  "version": "0.4.0",
+  "description": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。",
   "logo": "design-icon.png",
   "skills": "./skills"
 }

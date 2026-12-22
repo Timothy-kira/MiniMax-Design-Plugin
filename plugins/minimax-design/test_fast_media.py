@@ -221,14 +221,13 @@ class FastMediaTests(unittest.TestCase):
             self.assertEqual(calibrate()[1]["status"], "cached")
 
     @unittest.skipUnless(av, "PyAV needed to check the encoded calibration sample")
-    def test_calibration_profiles_time_verified_lut_and_output_layout(self):
+    def test_calibration_profiles_time_verified_quality_and_output_layout(self):
         with (
             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
             patch.dict(os.environ, {"MINIMAX_MEDIA_CACHE": str(self.base / "profiles")}),
         ):
-            from capture_color_lut import resolve_lut
             from fast_media import ENCODERS
-            from media_acceleration import build_routes, calibrated_routes
+            from media_acceleration import SCHEMA, EncoderRoute, build_routes, calibrated_routes
 
             source = self.base / "Ten-bit calibration.mp4"
             self.ff(
@@ -241,31 +240,20 @@ class FastMediaTests(unittest.TestCase):
                 "index": 0, "width": 160, "height": 96,
                 "codec_name": "h264", "pix_fmt": "yuv420p10le",
             }
-            routes = build_routes("libx264", "picture", ENCODERS, 1)
-            lut_file = self.base / "Explicit look's space.cube"
-            lut_file.write_bytes(b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8)
-            lut, _ = resolve_lut({"profile": "unknown"}, str(lut_file))
+            cpu = build_routes("libx264", "picture", ENCODERS, 1, quality_mode="high", source_pix_fmt="yuv420p10le")[0]
+            alt_args = list(cpu.output_args)
+            alt_args[alt_args.index("medium")] = "faster"
+            routes = [cpu, EncoderRoute("libx264", (), tuple(alt_args))]
             samples = []
             run = subprocess.run
 
             def inspect_sample(command, **options):
                 result = run(command, **options)
-                if command[-1] != "sample.mp4" or result.returncode:
+                if command[-1] != "sample-0.mp4" or result.returncode:
                     return result
-                sample_path = options["cwd"] / "sample.mp4"
+                sample_path = options["cwd"] / "sample-0.mp4"
                 data = sample_path.read_bytes()
-                with av.open(str(sample_path)) as container:
-                    context = container.streams.video[0].codec_context
-                    frame = next(container.decode(video=0)).reformat(format="rgb24")
-                    plane = frame.planes[0]
-                    rows = bytes(plane)
-                    rgb = b"".join(
-                        rows[y * plane.line_size:y * plane.line_size + 3 * frame.width]
-                        for y in range(frame.height)
-                    )
-                    tags = (context.colorspace, context.color_primaries, context.color_trc, context.color_range)
-                means = [sum(rgb[index::3]) / (frame.width * frame.height) for index in range(3)]
-                samples.append((means, tags, data.index(b"moov") < data.index(b"mdat")))
+                samples.append(data.index(b"moov") < data.index(b"mdat"))
                 return result
 
             def measure(**options):
@@ -275,22 +263,16 @@ class FastMediaTests(unittest.TestCase):
 
             with patch("media_acceleration.subprocess.run", side_effect=inspect_sample):
                 plain = measure()
-                graded = measure(lut=lut)
-                mdat_first = measure(lut=lut, faststart=False)
-                self.assertEqual(measure(lut=lut)["status"], "cached")
-                lut_file.write_bytes(b"LUT_3D_SIZE 2\n" + b"1 0 0\n" * 8)
-                changed_lut, _ = resolve_lut({"profile": "unknown"}, str(lut_file))
-                changed = measure(lut=changed_lut)
-            profiles = [plain, graded, mdat_first, changed]
-            self.assertTrue(all(profile["status"] == "measured" for profile in profiles))
-            self.assertEqual(len({profile["profile_id"] for profile in profiles}), 4)
-            self.assertEqual(graded["lut_sha256"], lut["sha256"])
-            self.assertEqual(len(samples), 4)
-            self.assertTrue(samples[1][0][2] > 245 and max(samples[1][0][:2]) < 8)
-            self.assertTrue(samples[3][0][0] > 245 and max(samples[3][0][1:]) < 8)
-            self.assertEqual(samples[1][1], (1, 1, 1, 1))
-            self.assertEqual(samples[2][1], (1, 1, 1, 1))
-            self.assertEqual([sample[2] for sample in samples], [True, True, False, True])
+                mdat_first = measure(faststart=False)
+                self.assertEqual(measure()["status"], "cached")
+            self.assertEqual(plain["schema"], SCHEMA)
+            self.assertEqual(plain["status"], "measured")
+            self.assertEqual(mdat_first["status"], "measured")
+            self.assertNotEqual(plain["profile_id"], mdat_first["profile_id"])
+            self.assertEqual(samples, [True, False])
+            row = plain["results"][0]
+            self.assertIsNotNone(row.get("ssim"))
+            self.assertGreater(row["ssim"], 0.94)
 
     def test_windows_auto_omits_qsv_only_for_known_non_intel_devices(self):
         with (
@@ -614,79 +596,11 @@ class FastMediaTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), previous)
         self.cli("segment", self.video, self.video, ok=False)
 
-    def test_segment_grades_source_before_overlay_and_keys_cache_by_lut_content(self):
-        output = self.base / "segment.mp4"
-        cache = self.base / "cache"
-        lut = self.base / "测试 look's (blue).cube"
-        blue_lut = b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8
-        lut.write_bytes(blue_lut)
-
-        def render(*options):
-            return self.cli(
-                "segment", self.video, output, "--encoder", "libx264",
-                "--duration", "0.4", "--cache", cache, *options,
-            )
-
-        def rgb(x, y):
-            samples = self.ff(
-                "-i", output, "-vf", f"crop=4:4:{x}:{y}", "-frames:v", "1",
-                "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
-            )
-            return tuple(sum(samples[i::3]) // 16 for i in range(3))
-
-        normal = render()
-        self.assertEqual((normal["cache"], normal["color_action"], normal["dlog_lut"]),
-                         ("stored", "unchanged", None))
-        ungraded_bytes = output.read_bytes()
-        self.assertEqual(render("--no-auto-dlog")["cache"], "hit")
-        self.assertEqual(output.read_bytes(), ungraded_bytes)
-        first = render("--dlog-lut", lut)
-        self.assertEqual((first["cache"], first["color_action"]), ("stored", "explicit"))
-        self.assertNotEqual(output.read_bytes(), ungraded_bytes)
-        r, g, b = rgb(40, 40)
-        self.assertLess(max(r, g), 12)
-        self.assertGreater(b, 245)
-        hit = render("--dlog-lut", lut)
-        self.assertEqual(hit["cache"], "hit")
-        for key in ("capture_color", "color_action", "dlog_lut"):
-            self.assertEqual(hit[key], first[key])
-
-        lut.write_bytes(b"LUT_3D_SIZE 2\n" + b"0 1 0\n" * 8)
-        changed = render("--dlog-lut", lut)
-        self.assertEqual(changed["cache"], "stored")
-        self.assertNotEqual(changed["dlog_lut"]["sha256"], first["dlog_lut"]["sha256"])
-        r, g, b = rgb(40, 40)
-        self.assertLess(max(r, b), 12)
-        self.assertGreater(g, 245)
-
-        lut.write_bytes(blue_lut)
-        graphic = self.base / "red.png"
-        self.ff("-f", "lavfi", "-i", "color=red:s=20x20", "-frames:v", "1", "-threads", "1", graphic)
-        cues = self.base / "cues.json"
-        cues.write_text(json.dumps([{"path": graphic.name, "start": 0, "end": 0.4}]), encoding="utf8")
-        render("--dlog-lut", lut, "--cues", cues, "--fps", "24")
-        r, g, b = rgb(8, 8)
-        self.assertGreater(r, 220)
-        self.assertLess(max(g, b), 30)
-        r, g, b = rgb(40, 40)
-        self.assertLess(max(r, g), 12)
-        self.assertGreater(b, 245)
-        if av is not None:
-            with av.open(str(output)) as media:
-                codec = media.streams.video[0].codec_context
-                self.assertEqual(
-                    (codec.format.name, codec.colorspace, codec.color_primaries, codec.color_trc, codec.color_range),
-                    ("yuv420p", 1, 1, 1, 1),
-                )
-
-    def test_segment_cache_hit_verifies_lut_but_does_not_stage_it(self):
-        lut = self.base / "blue.cube"
-        lut_bytes = b"LUT_3D_SIZE 2\n" + b"0 0 1\n" * 8
-        lut.write_bytes(lut_bytes)
+    def test_segment_cache_reuses_and_validates_source_integrity(self):
         args = SimpleNamespace(
             source=self.video, output=self.base / "segment.mp4", start=0.0,
             duration=0.4, encoder="libx264", cache=self.base / "cache",
-            cues=None, fps=None, ass=None, dlog_lut=lut,
+            cues=None, fps=None, ass=None, quality_mode="high",
         )
         with (
             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
@@ -696,19 +610,14 @@ class FastMediaTests(unittest.TestCase):
 
             first = fast_media.segment(args)
             self.assertEqual(first["cache"], "stored")
+            self.assertEqual(first["quality_report"]["quality_mode"], "high")
             rendered = args.output.read_bytes()
 
             with patch.object(shutil, "copyfile", wraps=shutil.copyfile) as copy:
                 hit = fast_media.segment(args)
-            self.assertEqual((hit["cache"], hit["dlog_lut"]), ("hit", first["dlog_lut"]))
+            self.assertEqual(hit["cache"], "hit")
             self.assertEqual([Path(call.args[1]).suffix for call in copy.call_args_list], [".mp4"])
 
-            lut.unlink()
-            with self.assertRaisesRegex(ValueError, "existing absolute .cube file"):
-                fast_media.segment(args)
-            self.assertEqual(args.output.read_bytes(), rendered)
-
-            lut.write_bytes(lut_bytes)
             copyfile = shutil.copyfile
 
             def change_source_after_copy(cached, target):

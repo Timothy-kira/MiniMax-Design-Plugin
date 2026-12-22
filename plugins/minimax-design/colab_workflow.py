@@ -7,7 +7,7 @@ import os
 import re
 
 import controller
-import design_bridge
+import handoffs
 import relax_dependency
 from model_cards import read_json, sha256
 
@@ -76,9 +76,17 @@ def colab_overview(limit=10):
     except (OSError, RuntimeError, ValueError, ImportError) as error:
         accounts = {"items": [], "status": "unavailable", "error_type": type(error).__name__}
     local = controller.settings()
+    pending = []
+    try:
+        import studio_deliverables
+
+        pending = studio_deliverables.pending_sessions(compact=True)
+    except Exception:
+        pending = []
     return {"dependency": dependency, "accounts": accounts, "cards": controller.list_cards(),
             "loras": controller.list_loras(), "history": controller.colab_history_summary(limit=max(20, int(limit or 10))),
-            "recent": design_bridge.list_handoffs(limit)["items"],
+            "recent": handoffs.list_handoffs(limit)["items"],
+            "pending_final_sessions": pending,
             "settings": {key: local.get(key) for key in ("gpus", "cache_dir", "wheelhouse", "drive_cache_relative", "offline")},
             "provider_checked": False}
 

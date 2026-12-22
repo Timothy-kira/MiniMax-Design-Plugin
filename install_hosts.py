@@ -23,7 +23,7 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PIN = re.compile(rb"(MINIMAX_DESIGN_PARALLEL_READS_DIGEST=)(sha256-tree-v1:[0-9a-f]{64})")
 MISSING = object()
 MANIFESTS = ("plugin.json", ".codex-plugin/plugin.json", ".minimax-plugin/plugin.json")
-CORE_FILES = ("controller.py", "managed_cli.py", "relax_dependency.py", "server.py")
+CORE_FILES = ("controller.py", "managed_cli.py", "relax_dependency.py", "server.py", "studio_server.py")
 
 
 def version(files):
@@ -161,12 +161,45 @@ def merge_host_file(name, base, release, local):
     if local == base or local == release:
         return release
     if name in {".mcp.json", "mcp_config.json", "servers.mcp.json"}:
-        # Keep host launch commands, environment, and other explicit overrides.
+        # Preserve host launch commands/env, while auto-migrating removed 18810 HTTP entries or adding studio_server.
+        try:
+            rel_obj = json.loads(release.decode("utf-8"))
+            loc_obj = json.loads(local.decode("utf-8"))
+            rel_srvs = rel_obj.get("mcpServers") or {}
+            loc_srvs = loc_obj.get("mcpServers") or {}
+            mutated = False
+            # Inherit local launcher command & python preference if an existing STDIO server customized it
+            donor = next(
+                (v for v in loc_srvs.values() if isinstance(v, dict) and isinstance(v.get("command"), str)),
+                None,
+            )
+            for srv_key, rel_entry in rel_srvs.items():
+                cur = loc_srvs.get(srv_key)
+                is_legacy_http = isinstance(cur, dict) and any(
+                    "127.0.0.1:18810" in str(cur.get(k, "")) for k in ("url", "serverUrl")
+                )
+                if cur is None or is_legacy_http:
+                    migrated = json.loads(json.dumps(rel_entry))
+                    if donor and isinstance(migrated, dict) and "command" in migrated:
+                        if Path(str(migrated["command"])).name in {"uv", "uvw"} and Path(str(donor["command"])).name in {"uv", "uvw", "uv.exe", "uvw.exe"}:
+                            migrated["command"] = donor["command"]
+                        _ensure_darwin_managed_python(migrated)
+                    loc_srvs[srv_key] = migrated
+                    mutated = True
+            if mutated:
+                loc_obj["mcpServers"] = loc_srvs
+                return (json.dumps(loc_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        except (ValueError, TypeError, AttributeError):
+            pass
         return local
     if (base is None and isinstance(local, bytes) and isinstance(release, bytes)
             and name.endswith((".md", ".py", ".json", ".yaml", ".yml", ".txt"))
             and local.replace(b"\r\n", b"\n") == release.replace(b"\r\n", b"\n")):
         return local
+    if (release is None and isinstance(base, bytes) and isinstance(local, bytes)
+            and name.endswith((".md", ".py", ".json", ".yaml", ".yml", ".txt"))
+            and local.replace(b"\r\n", b"\n") == base.replace(b"\r\n", b"\n")):
+        return None
     if not all(isinstance(value, bytes) for value in (base, release, local)):
         raise ValueError("the host has a different file at an added or removed path")
     old, new, actual = (value.replace(b"\r\n", b"\n") for value in (base, release, local))
@@ -405,7 +438,7 @@ def doubao_connectors(plugin):
                 "env": {"PYTHONIOENCODING": "utf-8", **env}}
 
     return [
-        connector("minimax-design", "doubao_design_server.py"),
+        connector("minimax-design", "studio_server.py"),
         connector("minimax-design-compute", "server.py", MINIMAX_DESIGN_LOCAL_NOTIFICATIONS="1"),
     ]
 
@@ -420,25 +453,31 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     # Use the same local package baseline when the same release is read from an archive.
     manifest_name = ".mcp.json"
     config = json.loads(release[manifest_name])
-    server = config["mcpServers"]["minimax-design-compute"]
-    if launcher and Path(str(server.get("command", ""))).name in {"uv", "uvw"}:
-        mcp_changed = _ensure_darwin_managed_python(server)
-        if server["command"] != launcher:
-            server["command"] = launcher
-            mcp_changed = True
-        if mcp_changed:
-            release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
+    mcp_changed = False
+    for srv_name in ("minimax-design", "minimax-design-compute"):
+        srv = config.get("mcpServers", {}).get(srv_name)
+        if isinstance(srv, dict) and launcher and Path(str(srv.get("command", ""))).name in {"uv", "uvw"}:
+            if _ensure_darwin_managed_python(srv):
+                mcp_changed = True
+            if srv["command"] != launcher:
+                srv["command"] = launcher
+                mcp_changed = True
+    if mcp_changed:
+        release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
     if sys.platform == "darwin" and "mcp_config.json" in release:
         try:
             ag_cfg = json.loads(release["mcp_config.json"])
-            ag_srv = ag_cfg.get("mcpServers", {}).get("compute")
-            if isinstance(ag_srv, dict) and Path(str(ag_srv.get("command", ""))).name == "uv":
-                ag_changed = _ensure_darwin_managed_python(ag_srv)
-                if launcher and ag_srv["command"] != launcher:
-                    ag_srv["command"] = launcher
-                    ag_changed = True
-                if ag_changed:
-                    release["mcp_config.json"] = (json.dumps(ag_cfg, indent=2) + "\n").encode()
+            ag_changed = False
+            for srv_name in ("design-app", "compute"):
+                ag_srv = ag_cfg.get("mcpServers", {}).get(srv_name)
+                if isinstance(ag_srv, dict) and Path(str(ag_srv.get("command", ""))).name == "uv":
+                    if _ensure_darwin_managed_python(ag_srv):
+                        ag_changed = True
+                    if launcher and ag_srv["command"] != launcher:
+                        ag_srv["command"] = launcher
+                        ag_changed = True
+            if ag_changed:
+                release["mcp_config.json"] = (json.dumps(ag_cfg, indent=2) + "\n").encode()
         except (ValueError, KeyError, TypeError):
             pass
     requested = version(release)
@@ -510,8 +549,8 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         if name == "Codex source":
             codex_expected = effective
         elif name == "Doubao Work":
-            if "doubao_design_server.py" not in effective:
-                raise ValueError("This release has no Doubao Work connector")
+            if "studio_server.py" not in effective:
+                raise ValueError("This release has no Doubao Work Studio Vault connector")
             from doubao_plugin_zip import build_doubao_plugin_zip_bytes
 
             doubao_zip_payload = build_doubao_plugin_zip_bytes(root, release)

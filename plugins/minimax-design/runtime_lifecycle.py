@@ -6,9 +6,9 @@ Pure stdlib so importing this module adds negligible startup overhead (~0 ms):
   actually called (``initialize`` and ``tools/list`` load zero feature modules).
 - ``OnDemandPoolManager`` creates concurrency lane ``ThreadPoolExecutor``s lazily on first
   request and shuts down idle lanes automatically when unused (0 idle worker threads).
-- Idle subsystem reaper closes persistent Design MCP sessions, clears module caches,
-  optionally prunes stale ``source-cache`` graded frames, runs ``gc.collect()``, and hints
-  the OS to release freed physical working-set pages (Windows / Linux / macOS).
+- Idle subsystem reaper clears module caches, optionally prunes stale ``source-cache``
+  entries, runs ``gc.collect()``, and hints the OS to release freed physical working-set
+  pages (Windows / Linux / macOS).
 - When all subsystems and pools are asleep, no watchdog timer remains armed (0% idle CPU).
 """
 
@@ -28,19 +28,21 @@ from typing import Any, Callable
 
 
 FEATURE_MODULES = frozenset({
+    "asset_vault",
     "audio_library",
     "audio_separation",
     "cleanup_tools",
     "colab_eta",
     "colab_workflow",
     "controller",
-    "design_bridge",
-    "device_import",
-    "device_import_jobs",
     "editorial_tools",
     "episode_index",
     "h3_posts",
+    "handoffs",
+    "job_log",
     "local_assets",
+    "lora_evidence",
+    "managed_cli",
     "media_tools",
     "model_cards",
     "prompt_bindings",
@@ -48,6 +50,8 @@ FEATURE_MODULES = frozenset({
     "runtime_remote",
     "series_cleanup",
     "storyboard_markdown",
+    "studio_audio",
+    "studio_deliverables",
 })
 
 DEFAULT_POOL_IDLE_SECONDS = 120.0
@@ -326,24 +330,14 @@ class RuntimeLifecycle:
         return executor.submit(_wrapped)
 
     def _release_group_resources(self, group: str) -> None:
-        if group == "design":
-            db = sys.modules.get("design_bridge")
-            if db is not None:
-                for attr in ("READS", "DELIVERIES"):
-                    sess = getattr(db, attr, None)
-                    if sess is not None and hasattr(sess, "close"):
-                        try:
-                            sess.close()
-                        except Exception:
-                            pass
-        elif group == "audio":
+        if group == "audio":
             asep = sys.modules.get("audio_separation")
             if asep is not None:
                 for attr in ("_HASH_CACHE", "_RUNTIME_CACHE"):
                     cache = getattr(asep, attr, None)
                     if isinstance(cache, dict):
                         cache.clear()
-        elif group in ("edit", "device"):
+        elif group == "edit":
             mt = sys.modules.get("media_tools")
             if mt is not None:
                 mp = getattr(mt, "media_python", None)
@@ -375,7 +369,7 @@ class RuntimeLifecycle:
             if prune_disk_cache and (
                 force or (groups_to_release and (now - self._last_disk_prune) >= DEFAULT_DISK_PRUNE_INTERVAL_SECONDS)
             ):
-                if force or any(g in ("edit", "device") for g in groups_to_release):
+                if force or any(g == "edit" for g in groups_to_release):
                     self._last_disk_prune = now
                     should_prune_disk = True
 

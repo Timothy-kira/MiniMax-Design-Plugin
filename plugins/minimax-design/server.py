@@ -5,7 +5,7 @@ import threading
 
 import os
 from pathlib import Path
-from read_tools import LOCAL_READS, DESIGN_READS
+from read_tools import LOCAL_READS
 from runtime_lifecycle import LIFECYCLE
 
 with open(os.path.join(os.path.dirname(__file__), "plugin.json"), encoding="utf-8") as manifest:
@@ -41,8 +41,6 @@ def dispatch(packet, *, progress=None):
         args = params.get("arguments", {})
         if not valid_arguments(schema, args):
             raise ValueError("Invalid tool arguments")
-        if params["name"] == "import_device_media" and progress is not None:
-            args = {**args, "on_item": progress}
         result = tool(**args)
         structured = result if isinstance(result, dict) else {"items": result}
         return {"structuredContent": structured,
@@ -71,35 +69,12 @@ def is_local_read(packet):
             or binding_read)
 
 
-def is_design_read(packet):
-    """Design reads can proceed while an unrelated cloud operation is pending."""
-    params = packet.get("params")
-    return (packet.get("method") == "tools/call" and isinstance(params, dict)
-            and (params.get("name") in DESIGN_READS or params.get("name") == "ensure_design"))
-
-
 def main():
     output_lock = threading.Lock()
 
     def respond(packet):
         try:
-            params = packet.get("params")
-            meta = params.get("_meta") if isinstance(params, dict) else None
-            token = meta.get("progressToken") if (isinstance(meta, dict)
-                                                    and params.get("name") == "import_device_media") else None
-            if isinstance(token, str) or type(token) is int:
-                completed = 0
-
-                def progress(item, result):
-                    nonlocal completed
-                    completed += 1
-                    write({"jsonrpc": "2.0", "method": "notifications/progress",
-                           "params": {"progressToken": token, "progress": completed,
-                                      "message": json.dumps(item, ensure_ascii=False)}})
-
-                result = dispatch(packet, progress=progress)
-            else:
-                result = dispatch(packet)
+            result = dispatch(packet)
             reply = {"jsonrpc": "2.0", "id": packet["id"], "result": result}
         except NotImplementedError as error:
             reply = {"jsonrpc": "2.0", "id": packet["id"], "error": {"code": -32601, "message": str(error)}}
@@ -118,9 +93,8 @@ def main():
     def respond_edit(packet):
         params = packet["params"]
         args = params.get("arguments") or {}
-        key = {"render_edit_segment": "output", "confirm_rough_cut": "receipt",
-               "export_video_screenshots": "directory", "align_edit_timeline": "output",
-               "concat_edit_videos": "output"}.get(params["name"])
+        key = {"render_edit_segment": "output", "export_video_screenshots": "directory",
+               "align_edit_timeline": "output", "concat_edit_videos": "output"}.get(params["name"])
         if key and isinstance(args, dict) and isinstance(args.get(key), str):
             try:
                 identity = os.path.normcase(str(Path(args[key]).resolve()))
@@ -128,7 +102,7 @@ def main():
                 identity = args[key]
             with writes[hash(identity) % len(writes)]:
                 respond(packet)
-        elif params["name"] in {"preview_rough_cut", "render_edit_segment", "confirm_rough_cut", "align_edit_timeline",
+        elif params["name"] in {"render_edit_segment", "align_edit_timeline",
                                 "process_audio_bgm", "concat_edit_videos"}:
             respond(packet)
         else:
@@ -151,13 +125,11 @@ def main():
             if packet.get("method") != "tools/call":
                 respond(packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
-                "find_local_assets", "clear_local_asset_index", "upsert_audio_assets", "scan_device_media"
+                "find_local_assets", "clear_local_asset_index", "upsert_audio_assets"
             }:
                 LIFECYCLE.submit("asset_reads", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "read_batch":
                 LIFECYCLE.submit("batches", 1, respond, packet)
-            elif isinstance(packet.get("params"), dict) and packet["params"].get("name") == "import_device_media":
-                LIFECYCLE.submit("imports", 1, respond, packet)
             elif (isinstance(packet.get("params"), dict) and packet["params"].get("name") == "process_audio_bgm"
                   and isinstance(packet["params"].get("arguments"), dict)
                   and (packet["params"]["arguments"].get("mode") == "cancel"
@@ -167,19 +139,14 @@ def main():
                 "align_edit_timeline", "extract_edit_dialogue", "match_edit_clip", "trim_segment_to_edit_frames",
                 "concat_segments", "concat_edit_videos", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
-                "preview_rough_cut", "confirm_rough_cut", "render_edit_segment", "export_video_screenshots",
-                "process_audio_bgm",
+                "render_edit_segment", "export_video_screenshots", "process_audio_bgm",
             }:
                 LIFECYCLE.submit("media_edits", 2, respond_edit, packet)
             elif is_local_read(packet):
                 LIFECYCLE.submit("local_reads", read_workers, respond, packet)
-            elif is_design_read(packet):
-                LIFECYCLE.submit("design_reads", 1, respond, packet)
             elif isinstance(packet.get("params"), dict) and packet["params"].get("name") in {
                 "start_video", "cancel_video", "resume_video", "review_runtime", "retry_cleanup",
-                "prepare_video_watch", "authorize_video_watch", "deliver_video_to_design", "deliver_asset_to_design",
-                "reconcile_video_claim",
-                "start_device_import", "cancel_device_import", "resume_device_import", "remove_device_import_job",
+                "prepare_video_watch", "authorize_video_watch", "reconcile_video_claim",
                 "prepare_audio_separation_model",
             }:
                 # Existing jobs have frozen plans; start/cancel/review retain FIFO ordering.

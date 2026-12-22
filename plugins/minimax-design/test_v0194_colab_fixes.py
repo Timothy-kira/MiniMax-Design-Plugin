@@ -396,7 +396,7 @@ class V0194ColabFixesTests(unittest.TestCase):
               patch.object(controller, "list_cards", return_value=[]),
               patch.object(controller, "list_loras", return_value=[]),
               patch.object(controller, "settings", return_value={}),
-              patch.object(colab_workflow.design_bridge, "list_handoffs", return_value={"items": []})):
+              patch.object(colab_workflow.handoffs, "list_handoffs", return_value={"items": []})):
             ov = colab_workflow.colab_overview()
         self.assertEqual(ov["history"]["scanned_jobs"], 1)
 

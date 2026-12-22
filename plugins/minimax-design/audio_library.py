@@ -211,6 +211,24 @@ def upsert_audio_assets(index, assets):
             ids.append(asset_id)
         if updated != existing:
             save(path, {"version": 1, "assets": list(updated.values())})
+    # Best-effort mirror sync into Studio Vault's open editing audio library
+    try:
+        import studio_audio
+
+        for asset_id in dict.fromkeys(ids):
+            row = updated[asset_id]
+            full_path = (path.parent / row["path"]).resolve()
+            if full_path.is_file():
+                studio_audio.register_audio(
+                    full_path,
+                    audio_role=row["kind"],
+                    title=row.get("title"),
+                    artist=row.get("artist"),
+                    tags=row.get("tags") or [],
+                    notes=row.get("origin"),
+                )
+    except Exception:
+        pass
     return {
         "index": str(path),
         "assets": [_view(path, updated[asset_id]) for asset_id in dict.fromkeys(ids)],

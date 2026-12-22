@@ -87,10 +87,9 @@ def test_original_10bit_screenshot_matches_native_decoded_pixels(screenshot_medi
         "yuv420p10le", "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
     )
     destination = tmp_path / "\u539f\u753b\u622a\u56fe"
-    result = _result(_screenshot(source, destination, frames=[2], auto_dlog=False, bit_depth=16))
+    result = _result(_screenshot(source, destination, frames=[2], bit_depth=16))
     assert result["frame_indices"] == [2]
     assert (result["width"], result["height"], result["bit_depth"]) == (864, 480, 16)
-    assert result["color_action"] == "disabled"
     png, = map(Path, result["files"])
     assert png.parent == destination
     assert _png_layout(png) == (864, 480, 16)
@@ -155,46 +154,22 @@ def test_original_screenshots_use_vfr_presentation_time_and_protect_existing_fil
         assert not any(invalid.glob("*.png"))
 
 
-def test_original_screenshot_applies_explicit_lut_in_16bit_at_native_size(screenshot_media, tmp_path):
-    ffmpeg, encode = screenshot_media
-    source = encode("source.mp4", "testsrc2=s=864x480:r=8:d=0.5", "yuv420p")
-    lut = tmp_path / "\u8fd8\u539f.cube"
-    lut.write_text("LUT_3D_SIZE 2\n" + "0 0 1\n" * 8, encoding="ascii")
-    result = _result(_screenshot(source, tmp_path / "graded", frames=[0], dlog_lut=str(lut), bit_depth=16))
-    png, = map(Path, result["files"])
-    assert result["color_action"] == "explicit"
-    assert (result["width"], result["height"], result["bit_depth"]) == (864, 480, 16)
-    assert _png_layout(png) == (864, 480, 16)
-    assert _png_cicp(png) == bytes((1, 1, 0, 1))
-    pixels = ffmpeg("-i", png, "-frames:v", 1, "-pix_fmt", "rgb48le", "-f", "rawvideo", "-")
-    (tmp_path / "reference.cube").write_bytes(lut.read_bytes())
-    reference = ffmpeg("-i", source, "-frames:v", 1, "-vf",
-                       "scale=out_range=full,format=gbrp16le,lut3d=file=reference.cube",
-                       "-pix_fmt", "rgb48le", "-f", "rawvideo", "-", cwd=tmp_path)
-    assert len(pixels) == 864 * 480 * 6
-    assert pixels == reference
-    assert pixels[:6] == b"\x00\x00\x00\x00\xff\xff"
-
-def test_candidates_and_final_share_lut_and_eight_bit_pixels(screenshot_media, tmp_path):
+def test_candidates_and_final_share_eight_bit_pixels(screenshot_media, tmp_path):
     ffmpeg, encode = screenshot_media
     source = encode("source-sdr.mp4", "testsrc2=s=864x480:r=10:d=1", "yuv420p")
-    lut = tmp_path / "restore.cube"
-    lut.write_text("LUT_3D_SIZE 2\n" + "0 0 1\n" * 8, encoding="ascii")
     review = tmp_path / "review"
-    preview = _result(_screenshot(source, review, times=[0.5], dlog_lut=str(lut)))
+    preview = _result(_screenshot(source, review, times=[0.5]))
     assert preview["mode"] == "candidates"
     assert preview["frame_indices"] == [3, 4, 5, 6, 7]
     assert [p["frame_seconds"] for p in preview["screenshots"]] == [0.3, 0.4, 0.5, 0.6, 0.7]
-    assert preview["color_action"] == "explicit"
     assert not list(review.glob("*.png"))
     candidate = next(p for p in preview["screenshots"] if p["frame"] == 6)
     out = tmp_path / "delivery"
-    final = _result(_screenshot(source, out, frames=[6], dlog_lut=str(lut)))
+    final = _result(_screenshot(source, out, frames=[6]))
     assert final["mode"] == "final" and final["frame_indices"] == [6]
     assert (final["width"], final["height"], final["bit_depth"]) == (864, 480, 8)
     png, = map(Path, final["files"])
     assert list(out.glob("*.png")) == [png]
-    assert _png_cicp(png) == bytes((1, 1, 0, 1))
     candidate_pixels = ffmpeg("-i", candidate["path"], "-frames:v", 1,
                               "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
     final_pixels = ffmpeg("-i", png, "-frames:v", 1,
@@ -211,30 +186,3 @@ def test_candidate_near_edges_and_precise_frame(screenshot_media, tmp_path):
     assert all(p["bit_depth"] == 8 for p in preview["screenshots"])
     result = _result(_screenshot(source, tmp_path / "output", frames=[1]))
     assert result["frame_indices"] == [1] and len(result["files"]) == 1
-
-def test_dlog_candidate_uses_separate_quick_and_accurate_cache(screenshot_media, tmp_path):
-    _, encode = screenshot_media
-    source = encode("colored.mp4", "testsrc2=s=480x270:r=12:d=1", "yuv420p10le")
-    lut = tmp_path / "nonlinear.cube"
-    rows = [f"{r * g} {g * b} {b * r}" for b in range(2) for g in range(2) for r in range(2)]
-    lut.write_text("LUT_3D_SIZE 2\n" + "\n".join(rows) + "\n", encoding="ascii")
-    args = {"times": [0.5], "dlog_lut": str(lut), "preview_width": 144, "bit_depth": 16}
-    review = tmp_path / "review"
-    quick = _result(_screenshot(source, review, **args))
-    accurate = _result(_screenshot(source, review, **args, accurate_preview=True))
-    warmed = _result(_screenshot(source, review, **args))
-    assert quick["preview_color_order"] == "resize-then-lut"
-    assert accurate["preview_color_order"] == "lut-then-resize"
-    assert quick["frame_indices"] == accurate["frame_indices"] == warmed["frame_indices"]
-    assert quick["dlog_lut"] == accurate["dlog_lut"]
-    assert quick["cached_frames"] == accurate["cached_frames"] == 0
-    assert warmed["cached_frames"] == len(quick["frame_indices"])
-    assert all(_png_layout(Path(path)) == (144, 81, 16) for path in quick["files"])
-    assert all(_png_cicp(Path(path)) == bytes((1, 1, 0, 1)) for path in warmed["files"])
-    quick_png = [Path(path).read_bytes() for path in quick["files"]]
-    assert quick_png == [Path(path).read_bytes() for path in warmed["files"]]
-    assert quick_png != [Path(path).read_bytes() for path in accurate["files"]]
-    final = _result(_screenshot(source, tmp_path / "final", frames=[quick["frame_indices"][0]],
-                               dlog_lut=str(lut), bit_depth=16))
-    assert _png_layout(Path(final["files"][0])) == (480, 270, 16)
-    assert final["dlog_lut"] == accurate["dlog_lut"]

@@ -7,13 +7,13 @@ from pathlib import Path
 import struct
 import tempfile
 import threading
+import os
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import controller
-import design_bridge
 import server
 from model_cards import make_plan, sha256
 
@@ -1240,37 +1240,30 @@ class ControllerTests(unittest.TestCase):
         for path, checksum in saved:
             self.assertEqual(sha256(path), checksum)
 
-    def test_plan_uses_pinned_design_file_with_existing_local_references(self):
-        design_file = self.root / "design-project" / "store" / "ver_reference.png"
-        design_file.parent.mkdir(parents=True)
-        design_file.write_bytes(b"stored canvas version")
+    def test_plan_uses_vault_references_with_existing_local_references(self):
+        import asset_vault
+
+        vault_file = self.root / "vault-asset.png"
+        vault_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
         local = self.root / "other-reference.png"
         local.write_bytes(b"user reference")
-        refs = {"image_1": {"project_id": "project", "version_id": "ver_reference"}}
         self.profile["verified_email"] = "fixture@example.com"
-        args = {"card": "h3-r2v", "prompt": "Open the door", "takes": 1,
-                "gpus": ["A100"], "references": {"image_2": str(local)}, "design_references": refs}
-        with (patch.object(controller, "backend", return_value=(self.accounts, ColabFixture(), self.pool)),
-              patch.object(design_bridge.READS, "query", return_value={
-                  "versionId": "ver_reference", "path": str(design_file), "kind": "image"}) as lookup):
+        with (patch.dict(os.environ, {"MINIMAX_STUDIO_VAULT": str(self.root / "studio-vault")}),
+              patch.object(controller, "backend", return_value=(self.accounts, ColabFixture(), self.pool))):
+            asset_vault._INITIALIZED.clear()
+            registered = asset_vault.studio_asset("register", path=str(vault_file), asset_tier="origin")
+            args = {"card": "h3-r2v", "prompt": "Open the door", "takes": 1, "gpus": ["A100"],
+                    "references": {"image_2": str(local)},
+                    "vault_references": {"image_1": registered["id"]}}
             result = server.dispatch({"method": "tools/call",
                 "params": {"name": "plan_video", "arguments": args}})
             self.assertNotIn("isError", result, result)
-            lookup.assert_called_once_with("get_output", project="project", versionId="ver_reference")
             reply = result["structuredContent"]
             job = controller.directory(reply["job_id"])
             plan = controller.read_json(job / "plan.json")
-            self.assertEqual(plan["design_references"], refs)
             uploaded = plan["candidates"][0]["uploads"]
             self.assertEqual({item["local_path"]: item["sha256"] for item in uploaded},
-                             {str(p.resolve()): sha256(p) for p in (local, design_file)})
-            self.assertFalse(list(job.glob("*.png")))
-            with self.assertRaisesRegex(ValueError, "either a local path or a Design version"):
-                controller.plan_video(**{**args, "references": {"image_1": str(local)}})
-            lookup.assert_called_once()
-            lookup.return_value["versionId"] = "ver_other"
-            with self.assertRaisesRegex(ValueError, "did not return the requested version"):
-                controller.plan_video(**args)
+                             {str(p.resolve()): sha256(p) for p in (local, vault_file)})
 
     def test_reference_order_from_number_not_input_object(self):
         a, b = self.root / "first.jpg", self.root / "second.jpg"
@@ -1915,32 +1908,6 @@ class ControllerTests(unittest.TestCase):
         events = [json.loads(line) for line in (self.job / "events.jsonl").read_text().splitlines()]
         self.assertIn("diagnostic_required", [event["event"] for event in events])
 
-    def test_batch_segments_have_distinct_idempotent_design_imports(self):
-        payload = b"verified bytes"
-        receipt = {"size_bytes": len(payload), "sha256": hash_bytes(payload).hexdigest()}
-        controller.save(self.job / "segment-outputs.json", [{"id": key, **receipt} for key in ("first", "second")])
-        for key in ("first", "second"):
-            (self.job / f"video-{key}.mp4").write_bytes(payload)
-        calls = []
-
-        @contextmanager
-        def connect():
-            def call(method, **args):
-                if method == "open_project":
-                    return {"project": {"folderPath": str(self.root)}}
-                calls.append(args)
-                return {"requestId": args["requestId"]}
-            yield call
-
-        with patch.object(design_bridge, "connect", connect), patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession()):
-            first = design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "First", segment_id="first")
-            second = design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "Second", segment_id="second")
-            self.assertEqual(first, design_bridge.deliver_video(self.job.name, "test-project", "test-cut", "First",
-                                                               segment_id="first"))
-        self.assertNotEqual(first, second)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(Path(calls[0]["sources"][0]["path"]).read_bytes(), payload)
-
     def test_rejected_hardware_checks_absence_before_allocating_again(self):
         provider = ColabFixture(rejected_gpu=True)
         self.exercise(self.plan(gpus=["H100", "A100"]), provider, "completed")
@@ -2213,19 +2180,6 @@ class ControllerTests(unittest.TestCase):
         sessions_stderr["value"] = "warning: `--no-project` was provided, but no project was found\n"
         self.assertTrue(controller.cleanup(self.job, provider, {"account": "test"}, lease))
         self.assertEqual(lease["release_evidence"], "no_active_server_sessions")
-
-    def test_design_wakeup_running_and_closed(self):
-        with patch.object(design_bridge, "port_ready", return_value=True), \
-                patch.object(design_bridge.subprocess, "Popen") as launch:
-            self.assertEqual(design_bridge.wake_design(), {"launched": False})
-            launch.assert_not_called()
-        executable = self.root / "Design"
-        executable.touch()
-        with patch.object(design_bridge, "port_ready", side_effect=[False, True]), \
-                patch.object(design_bridge, "settings", return_value={"design_executable": str(executable)}), \
-                patch.object(design_bridge.subprocess, "Popen") as launch:
-            self.assertEqual(design_bridge.wake_design(), {"launched": True})
-            self.assertEqual(launch.call_args.args[0], [str(executable)])
 
     def test_disconnected_generation_waits_for_busy_session_and_recovers_remote_output(self):
         provider = ColabFixture()

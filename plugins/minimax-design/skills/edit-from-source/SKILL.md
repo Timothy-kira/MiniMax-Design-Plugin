@@ -1,105 +1,48 @@
 ---
 name: edit-from-source
-description: 从已挂载的相机、存储卡或本地文件夹批量导入去重后的原片，用本地工程剪辑视频、编辑音轨、字幕和音乐标识。用剧集索引查询剧本、分镜、工程和季集关系。按已确认的终版及清理清单延后处理中间产物。
+description: 视觉无损高画质本地工程剪辑、双语字幕烧录、音乐标识、开放式剪辑音效（SFX）/BGM 库（studio_audio）、剧集索引与类 Git 轻量成片账本及可重复挂起定稿清理（studio_deliverable）。
 ---
 
-# 从原片剪辑
+# 本地高画质剪辑与成片账本
 
-每个片段或成片使用一个固定入口 `edit-project.json`。首次建立工程时从 [工程模板](assets/edit-project.json) 复制到项目目录，把示例素材换成用户指定的真实本地文件。以后用户说「改上一版」时，打开该版的工程决定，修改点名的项目，从登记的源素材重新渲染。
+每个剪辑工程沿用统一入口 `edit-project.json`（HEAD），完整提交历史自动收口至同目录 `.edit-ledger/ledger.json` 与共享 Studio Vault SQLite（不再平铺一堆 `edit-project-A..O.json`）。`edit-project.json` 保持 100% 兼容 `align_edit_timeline` 与既有工程。
 
-## 按日期导入原片工作流
+## 跨窗口成片定稿与挂起协议（必查）
 
-- 先用 `scan_device_media` 扫描用户指定的已挂载设备、读卡器或本地素材目录。列出各日段数、容量和日期依据。用户已经指定日期时直接使用；需要选择时，用宿主提问工具列出实际扫描到的日期，不让用户手抄文件名。大疆相机通常选择盘符内的 `DCIM`。
-- 用 `import_device_media` 传入 `source` 和 `destination` 的绝对路径，并通过 `dates` 传已选 `YYYY-MM-DD` 日期列表。需要跨批去重时复用同一个目标目录。命令行使用同一实现。在插件根目录运行 `python -X utf8 -B device_import.py scan "<设备素材目录>"`；导入执行 `python -X utf8 -B device_import.py import "<设备素材目录>" "<本地素材总目录>" --device "<设备名称>" --date YYYY-MM-DD`。多选时重复 `--date`。
-- 只导入扫描结果里的指定文件时，将其绝对路径填入 `allowed_paths`。短批次用 `import_device_media`，支持 MCP 进度通知。较长批次用 `start_device_import`，拿到 `job_id` 后检查 `device_import_status`。传上次的 `next_cursor` 为 `since` 可取新增事件。暂停本地复制用 `cancel_device_import`，卡重新挂载到原路径后用 `resume_device_import` 从已保存的清单与逐文件回执继续。终止后可用 `remove_device_import_job` 删除任务记录，已归档素材留在本地。
-- 后台导入默认让数据读写和落盘重叠。短批次可给 `import_device_media` 传 `pipeline=true`。不能并行读写的设备使用 `pipeline=false`。复制完成的文件逐个同步到存储后才按批发布。后台监控会落盘记录进度、停滞和失败，并发送系统本地通知。查看持久记录可在插件根目录运行 `python -B device_import_jobs.py status "<job_id>"`。
-- 按设备和日期归档时，`destination` 传素材总目录（例如 Windows 的「视频」），另传 `device="Pocket 4"`（命令行加 `--device "Pocket 4"`）。原片进入 `Pocket 4/原片/YYYY-MM-DD`，剪辑单独存入 `Pocket 4/剪辑`。如大疆标准文件名包含拍摄日期，使用该日期；其他文件按最后修改日期归类，并在结果中标出依据。去重覆盖该设备的所有日期目录。
-- 工具递归读取常见视频、照片和音频原片，按字节内容核对同批及目标目录中的重复项。真正重复的素材返回已有本地路径；同名但不同内容的素材加序号保存。相机和卡内原片保留在原位。大文件确认重复时仍需读取设备上的候选原片，节省的是重复写入及之后的传输。
-- 检查返回的 `copied`、`duplicates`、`errors`，向用户说明已复制、已复用及失败的数量。剪辑工程用每项的本地 `destination` 登记素材，同一本地路径只登记一次。设备断开后可重连并用相同目标重试，已完成项会被复用。
+新开剧本、切换集数或开始新剪辑前，先调用 `studio_deliverable(action="pending", window_id=<当前会话ID>)`（也可直接从 `studio_script` / `studio_project(stats)` / `colab_overview` 附带的 `pending_final_sessions` 读取）：
+- 若存在待定稿会话，温和列出候选成片、所占体积与已挂起次数（`deferred_count`），询问用户：
+  1. **选定 1 个或多个终版成片并执行安全清理**（`preview_finalize` → 用户确认 `preview_id` 与原话 → `finalize_and_clean`，默认推荐 `policy="final_and_ledger_only"` 保留成片 + 轻量可还原账本 + 100% 共享母资产/SFX/BGM，回收废稿、中间文件与本轮独享一次性原片；也可选 `policy="keep_sources"`）；
+  2. **这次先挂起（可无限次继续挂起）**：调用 `studio_deliverable(action="defer", session_id=..., window_id=..., note=...)`，**当前窗口后续不再重复打扰**，下次换新窗口/换 Agent 时再次提醒；
+  3. **整轮作废清理**：`abandon_and_clean`。
+- 已有历史目录（含 `edit-project-A..O.json` 与 `edit-project.json`）用 `studio_deliverable(action="import_edit_project", project_path=...)` 一步无损导入为连续 Git 提交链；每轮修改剪辑调用 `studio_deliverable(action="record_commit", session_id=..., message=..., output_path=..., quality_report=...)` 更新 HEAD 与轻量账本，随时 `log` / `diff` / `export_recipe`。
 
-## 工程与修订
+## 视觉无损高画质本地剪辑与导出（防暗中降质）
 
-- `sources` 是素材路径表。给每份原片及实际使用的外部配音、音乐、字幕、图标分配稳定 ID。相对路径以工程文件所在目录为基准，也接受绝对路径。用媒体探针核对实际时长、流索引、画幅、帧率、音频采样率和流起点。有同名素材或需要重新定位时核对文件指纹。找不到原片时先查找原文件或核实的新路径，不能拿上版导出顶替。
-- `timeline` 记录本版使用的源 ID、流索引、原片入出点与成片落点。模板中时间均为秒，入点包含、出点不包含；`at` 是成片时间，按原速时结束点为 `at + out - in`。遇到按帧指定的剪点，记录来源帧号、从零或一开始及实际 PTS，尤其注意可变帧率。变速、定格、淡入淡出、响度自动化等操作在相关条目里记录实际参数及其时间基准。
-- 修 B 到 C 时，先保存 B 的工程快照，再修改当前工程、更新版本和输出路径。若用户点名更早版本，从那个版本的工程快照开始。预览和已导出的成片仅用来定位反馈、比较听感或动作。输出路径须与源文件分开。若历史只有成片而无工程，先用成片对照原片重建需要保留的剪点和混音，并说明仍无法确认的部分。
-- 执行时由本地渲染器（例如 FFmpeg）读取工程中的实际输入；生成的命令或脚本从工程取源路径和剪点。音画分离、对白分离和光流等工作文件若被复用，须能追溯至原片、原始音轨、区间和处理参数。工程本身是剪辑决定清单，双击 JSON 不会自动导出。
-
-## 逐帧选点与粗剪工作流
-
-- 用户给出大致入点和出点时，调用 `preview_rough_cut`，传已导入的原片和独立剪辑目录的绝对路径。按设备和日期管理素材时，例如用 `Pocket 4/原片/2026-12-06` 保存原片，剪辑目录用 `Pocket 4/剪辑/2026-12-06`。工具按原片的实际呈现时间在入点和出点前后各 0.2 秒逐帧导图，也可用 `radius` 调整秒数。
-- 粗剪默认使用 `trusted-local`，在受支持的本地文件系统上复用同一原片的 SHA-256 与帧表。网络或无法确认文件身份的磁盘使用完整哈希。确认导出沿用预览的指纹策略，也可在预览或确认时传 `fingerprint="strict"` 强制完整重读。每轮联络表和帧图独立保存。使用同一原片、LUT 和宽度重看或移动剪点时，复用 `.mm-index` 中已还原的预览帧，只有新帧需要重新解码和套 LUT。每集缓存有容量上限，可在本集清理预览回收。
-- 分开给用户看入点和出点的编号总览图及单帧链接。让用户选第一帧和**最后一帧要保留的画面**。收到用户选择才调用 `confirm_rough_cut`，带对应预览回执路径、两个帧号和用户原话。它会校验原片哈希，另存含原声的粗剪 MP4 和 `edit-project.json`。工程登记原片路径、原片哈希、视频轨和音轨以及确切帧号；内部出点是最后一帧保留画面的下一帧时间。粗剪修改仍从原片取材。
-- 粗剪和工程都写入成功后，自动清理这一轮预览的单帧图和总览图。保留原片、最终粗剪、剪辑工程和选帧清单。还在选帧或导出失败时，保留预览供重试。
-- 宿主未加载工具时，在技能目录运行 `python -X utf8 -B scripts/rough_cut.py preview "<原片>" "<剪辑目录>" 1.5 4.0`，得到用户选帧后再运行 `python -X utf8 -B scripts/rough_cut.py confirm "<frame-review.json>" 36 96 --user-request "从第 36 帧开始，保留到第 96 帧"`。
+- **默认 `quality_mode="high"`（视觉无损档）**：所有本地渲染管线（`render_edit_segment` / `fast_media.py segment` / `assemble` / `concat_edit_videos` / `export_edit_subtitles` / `burn_approved_subtitles` / `trim_segment_to_edit_frames` / `concat_segments`）均默认走 `high` 视觉无损参数（`libx264 -preset medium -crf 14`、宽松防爆安全顶 + 2.0× VBV 缓冲、NVENC 满血 AQ/Lookahead/Multipass、macOS VideoToolbox `-q:v 88` 无冲突码率封顶、单声道 192k / 立体声 320k AAC），按需可显式切 `quality_mode="master"`（`crf 11` 无上限、10-bit 源保留 `yuv420p10le` High10）或 `quality_mode="balanced"`（体积友好档）。
+- **内置 SSIM/PSNR 画质门禁（`SCHEMA = 4`）**：自动硬件编码校准不再只看速度——硬件路由必须同时通过相对 `libx264` 的 SSIM / PSNR / 码率防塌陷门禁，否则自动标为 `quality_rejected` 淘汰，杜绝核显等低质硬件编码器暗中胜出。
+- **透明 2× 超采样字幕层叠加**：烧录 ASS 字幕时仅对透明 2× RGBA 字幕层做超采样反走样与 `unpremultiply` 后以 `overlay=0:0:format=yuv420:alpha=straight` 合成，**字幕区域以外的原视频像素 100% 逐比特无损（PSNR = ∞）**，且全链路 `setparams` 透传 BT.709 / 源色彩标签。
+- **验收 `quality_report`**：每次导出自动返回 `quality_report`（`quality_mode`、`encoder`、`route`、`source_bitrate_bps`、`output_bitrate_bps`、`bitrate_ratio`、`pix_fmt`、`color_tags` 与告警），并将其随提交写入类 Git 剪辑账本。
+- **原生 YUV420P 管线与精确探针**：找剪点或核对规格先用 `probe_edit_media` 读取真实 `fps`、`nb_frames`、`is_vfr` 与 `bit_rate`；常规裁剪拼接优先用 `fast_media.py assemble` 或 `concat_edit_videos`（参数兼容时零重编码流复制，不兼容时仅重编码差异段），绝不在常规剪辑中用 Python 逐帧转 RGB 管道灌流。只改声音时用 `remux-audio` 流复制画面。
 
 ## 导出原画截图
 
-- 用 `export_video_screenshots` 从原片导出截图，传原片和输出目录的绝对路径。用户已指定准确原片帧号时直接用 `frames`，不得擅自替换；该参数从 0 开始，可一次导出多个明确帧。
-- 用户给出约某秒或允许在邻近帧任意挑选时先传 `times`，工具返回每个时间附近约 ±0.2 秒的候选（含当时正在显示的帧）、单张编号总览图 `contact_sheet`，以及帧号、相对第一帧的实际呈现时间和单帧图片。工具不自动识别人物或表情：Agent 先读一次 `contact_sheet` 快速初筛，再只放大查看最接近意图的 1–2 张候选单帧确认眼睛睁闭与微表情（减少逐张读取多张大 PNG 的交互开销）；无法判断时取最接近所指定时间的候选。选择后同一原片、同一色彩参数调用 `frames` 导出，不需要为这一内部选帧再次征询用户。没有时间范围时先用 `overview` 找候选时段。候选不是最终交付图，不以缩略图判断清晰度。
-- 最终截图按原尺寸输出，默认 8 位 PNG 无损编码；从高位深转换到 8 位会量化，不属于转换前后逐像素无损。仅明确指定时用 `bit_depth=16`。已验证 D-Log 默认应用匹配的 Rec.709 LUT；`auto_dlog=false` 保留录制色彩，`dlog_lut` 可指定匹配 LUT。候选与最终沿用相同色彩参数，某一场地单独确认的校色不自动用于其他素材。
-- 宿主未加载工具时，先用 `python -X utf8 -B scripts/fast_media.py screenshot "<原片>" "<候选目录>" --time 3.5`；目视选择后用 `python -X utf8 -B scripts/fast_media.py screenshot "<原片>" "<交付目录>" --frame 82`。仅对需要检查细节的候选提高 `--preview-width`，最大 3840。
+- 用 `export_video_screenshots` 传入原片与输出目录绝对路径。用户已给准确帧号用 `frames`（从 0 起算）；给出约某秒时先传 `times` 获取 ±0.2 秒候选与单张编号总览图 `contact_sheet`，确认后再用 `frames` 导出原尺寸无损 PNG（默认 8 位，需 16 位时传 `bit_depth=16`）。
 
+## 开放式剪辑用音效（SFX）、BGM、环境底噪与声纹库（`studio_audio`）
 
-## 本地剪辑与导出速度
+> 严格针对**剪辑用音效与音乐素材**（如动耳朵、眨眼、亲嘴、键盘、心跳、烟花、无损 BGM、环境底噪、角色声纹），**绝不与 `audio-separation` 临时分离分轨混杂**。入库默认受保护（`asset_tier="origin"`），定稿清理 100% 防误删。
 
-- 粗剪预览和按时间挑截图时，先定位原片所选帧。带 LUT 的候选图默认先缩图再应用已核验的 Rec.709 LUT。混合像素的颜色会随顺序略有变化，精看颜色时传 `accurate_preview=true`，按原尺寸还原后再缩图。最终截图、确认导出和独立抽帧使用原尺寸画面套 LUT。
-- 用 `probe_edit_color` 核对录制色彩。自动识别限于已验证的 Osmo Pocket 4 拍摄固件 `01.03.10.05`，要求大疆私有模式标记与伽马记录一致；普通色彩及 `unknown` 保留原色。不能用文件名后缀、10-bit 或通用 BT.709 标签推断 D-Log。
-- `preview_rough_cut` 识别到该固件的 D-Log 时，自动使用官方标准 V1.0 LUT。将官网下载的 `DJI OSMO Pocket 4 D-Log to Rec.709 V1.0.cube` 放在 `~/.minimax-design/luts`，或用 `MINIMAX_DESIGN_LUT_DIR` 指定 LUT 目录。插件校验该官方 LUT 的指纹，文件缺失或内容不同会在预览结果中提示，保持原色。需要输出原录制色彩时传 `auto_dlog=false`（CLI 用 `--no-auto-dlog`）。
-- 其他已明确核实为 D-Log 的原片，可在粗剪传 `dlog_lut`，或在独立抽帧 `fast_media.py frames` 加 `--dlog-lut`，指定匹配相机、录制模式及拍摄时固件的本地 Rec.709 `.cube`。预览和确认导出沿用同一 LUT，工程记录色彩识别依据和 LUT 指纹。Pocket 4 所拍素材固件 `v01.04.12.08` 及以后使用[标准 V2.0 LUT](https://www.dji.com/cn/downloads/softwares/osmo-pocket-4-dlog-to-rec709-lut-2)，早期固件用 V1.0。
-- 多原片混剪时，用 `render_edit_segment`（CLI 为 `fast_media.py segment`）从各原片渲染要用的画面区间，工具在拼接前逐段判断并还原已验证的 D-Log。普通色彩、模式未知或已渲染的剪辑片段直接沿用原色。检查每段的 `capture_color`、`color_action` 和 LUT 指纹，拼接已处理的画面，再按工程合成原声和配乐。自动选编码路线时，用同一份 LUT 和实际全尺寸调色链做短测。已还原的片段不重复套 LUT。
-- 已为普通 SDR 8-bit 画面、需要按精确帧区间裁剪、切除中段坏帧、跨片硬切拼接并一次合入成片混音或 ASS 字幕时，默认使用原生 YUV420P 滤镜管线 `fast_media.py assemble`（单次 FFmpeg `filter_complex` 走 `trim/concat/ass` 并自动接入 `--encoder auto` 硬件编码校准与回退）。不要在常规剪辑、拼接和烧录字幕时用 Python 逐帧解码成 RGB/BGR `rawvideo` 再向 FFmpeg `stdin` 管道灌流（既增加 `YUV420P -> RGB -> YUV420P` 色彩往返与巨量内存拷贝，也容易因未及时读取 `stderr=PIPE` 发生管道死锁）；仅在个别转场帧确实需要自定义逐像素混合/形变时才对相关转场帧做像素合成，并避免未消费的 `Popen(..., stderr=PIPE)`。
+- **开放可扩展 SFX 分类与触发动作检索**：调用 `studio_audio(action="register", audio_role="sfx", path=..., sfx_category=..., trigger_actions=["动耳朵", "弹耳朵", ...])` 或 `studio_audio(action="import_folder", folder_path=..., audio_role="sfx")` 随时导入任意新音效包（绝无封闭分类限制，自动读取旁侧 `音效来源.txt` 提取作者/URL/CC0 或 CC-BY 协议，并自动探针补全精确时长、采样率与无损规格）。剪辑找音直接用 `studio_audio(action="search", audio_role="sfx", trigger_action="动耳朵"|"亲嘴"|"键盘"|"心跳", max_duration_s=...)`。
+- **BGM 多版本聚合、试听防呆与高潮标点**：同一首歌的试听版、完整版与无损 FLAC 登记为 `audio_role="bgm"` 后自动聚合在同一 `asset_id` 下，自动把 **完整无损版** 设为当前版本，误选 `preview_clip` 时主动预警；用 `add_cue` 记录前奏/副歌/高潮/进拍秒点，用 `check_reuse` 跨剧本防撞歌，用 `bind_theme` 绑定角色主题曲或场景默认环境底噪。
+- **兼容既有 `edit-audio-library.json`**：用 `studio_audio(action="import_legacy", index_path=...)` 一键导入既有目录库；旧 `upsert_audio_assets` / `find_audio_assets` 仍完整可用并自动双向镜像入 Vault。
 
-- 找剪点或核对成片规格时，优先调用 `probe_edit_media`（多个素材时合并进 `read_batch` 一次往返并发读取），将原片或成片的绝对路径传给 `source`。工具会直接返回实测 `fps`、`nb_frames`、`is_vfr`、`profile`、`level` 与 `bit_rate`——**绝不可凭经验按 25 fps 估算录屏或高帧率素材帧号**！对 59 fps / 60 fps / VFR 录屏抽帧时，直接用 `fast_media.py frames "<原片>" "<目录>" --time 3.2 4.8` 或 `--window 3.0 4.0 --step 0.1`，由工具按真实 PTS 索引精确落帧并返回 `frame_seconds`。工具在本地可信磁盘上优先进程内直读并复用共享 `source-cache` 媒体规格缓存（文件改动自动失效且自动限量裁剪）；宿主没有该 MCP 工具时，在本技能目录运行 `python -X utf8 -B scripts/fast_media.py metadata "<素材绝对路径>"`。
-- 拼接多段来源规格不同的 MP4（例如一段 H.264 Main@4.2 且色彩标记为空/`color=0`，另一段 High@4.0 `bt709`、SPS/PPS 不一致）时，直接调用 `concat_edit_videos`（CLI：`fast_media.py concat "<输出.mp4>" "<段1>" "<段2>" [...]`）。工具在参数兼容时走零重编码流复制；不兼容时自动清洗非法 `color=0`/`2` 色彩标记（避免传给 `x264` 报错）、只对不匹配的那一段按锚点规格做源码率感知的高画质单次转码，保持匹配段零重编码，并以 PyAV 逐帧复核接缝帧数。所有重编码管线（`segment`、`assemble`、`rough_cut`、`burn_subtitles`、`concat`、`h3_edit_trim`）均按源视频码率自动匹配高质量 VBV 上限，在保持高画质的前提下杜绝 3 MB 原片剪辑后暴涨到 12 MB 的体积膨胀。
-- 剪切、烧录字幕和叠加图标可以按发生改动的源区间调用 `segment`。时间相对各区间起点。对白、译文和歌词可一起写入 ASS，在最终画幅上以两倍尺寸绘字再缩回，平滑所有文字层的边缘。已审定样式的歌词和图标也可用带透明度的静态 PNG，每张只解码一次。H.264 SDR 画面可选本集的分段缓存，记录原片、资源、剪点和编码选项，把实际生成且可重建的缓存文件登记在 `cleanup.intermediates`。
-- 局部试听、对齐台词和测响度时，按流索引和样本区间读取源轨。压缩音频预留解码提前量，反复试听复用已校验的 PCM。见[按样本试听和测量音轨](references/audio-window.md)。
-- 混合原声和 BGM 时，使用 fast_media.py 的 audio-window 按同一混音采样率和整数样本数提取音源。按视频帧确定长度时，将帧数除以帧率的分数直接交给工具，避免把小数秒另交给 FFmpeg 再舍入。
-- 只改声音时，以原片或当前工程决定对应的已核验画面流为底，用 `remux-audio` 合入最终混音并流复制画面。只改外挂字幕时直接更新字幕文件。只加软字幕时复用源画面和音轨。烧录字幕时从当前工程登记的原片或对应的干净画面缓存做一次有损编码。
-- `segment` 在实际片段上验证硬件编码，失败时回退，并报告采用的编码器及错误。CPU 上的字幕合成可搭配硬件编码。HDR、透明通道、特定色彩或交付编码约束继续走工程原有编码设置。命令、歌词清单和依赖见[本地媒体工具用法](references/fast-media.md)。
+## 原片对白、配乐与双语字幕对齐
 
-## 原片对白、配乐与新版对齐
+- 新建 ASS 复制[默认字幕模板](assets/default-subtitles.ass)（横屏 1920×1080 基准：中文 Microsoft YaHei 45、英文 Segoe UI 33、顶部歌词 Segoe UI 39，描边 1.25px），角色人名一律保留原文不音译。
+- 已有核准字幕或旧工程时，用 `align_edit_timeline` 重新计算字幕与 BGM 落点；缺少时间时调用 `extract_edit_dialogue` → `review_dialogue_draft` → `approve_dialogue_draft`。独立原速片段定位用 `match_edit_clip`。
+- 直接加字幕用 `export_edit_subtitles`（带用户原话），逐项审阅后用 `approve_subtitle_export` + `burn_approved_subtitles`（均流复制原声音轨，支持 `music_icon` 白色圆描边小音符，并用 `subtitle_review.py` 在成片尺寸验收）。
 
-- 新建 ASS 时复制[默认字幕模板](assets/default-subtitles.ass)，按成片时间写入已核准的对白和歌词。横屏以 1920×1080 为基准，中文对白用 Microsoft YaHei 45，英文对白用 Segoe UI 33，顶部英文歌词用 Segoe UI 39，描边 1.25 像素。双语使用同一条事件，按模板把中文和英文分行，各行居中。其他画幅根据成片尺寸调整设计分辨率与边距。核对目标机器有相应字体，缺少字体时在该工程明确选择替代字体。已有自定义 ASS 直接使用。台词中念出的人名随原话保留，隐藏歌名只处理音乐标识。
+## 剧集索引与旧清理工具兼容
 
-- 已有核准字幕时，用 `align_edit_timeline` 读取现有字幕，或使用已核准的旧工程和新版切点重新计算字幕落点。只有原片缺少对白时间时，才调用 `extract_edit_dialogue`。有剧本或分镜就传入 Markdown，由原声确认说话时间。文件里的秒点用来缩小搜索范围。对白差异的 `name_spelling_hint` 提示参考里已确认的角色拼写。核对原声后将实际台词和确认的拼写写进定稿。
-- 将识别草稿保存为 JSON，调用 `review_dialogue_draft` 取得差异编号。用户复核后，用 `approve_dialogue_draft` 逐项登记保留识别文字、删除或用已确认文字替换，包含修改后的时间和用户原话。将返回的核准字幕 JSON 交给 `align_edit_timeline`。草稿可以先预览对位，结果仍标为 `draft`。
-- 只有独立导出的原速连续片段时，`match_edit_clip` 可以从可匹配的原声定位原片区间，并保存供校准复用的收据。拼了多段或音频明显重混时使用工程记录的原片切点。
-- BGM 也可从已确认的旧工程对齐。按音乐与画面的关系选择跟随画面或连续铺轨。同一音乐源在新时间轴与音乐源时间都连续时再合并，去掉分段接缝多余的淡出与淡入。明确的跨曲交叉淡化按原决定保留。
-- 用户直接要求给本地原片添加字幕时，核对原声、完成 ASS 后，用 `export_edit_subtitles` 保存为新成片，带上用户的原始剪辑指示。这条路径登记为直接剪辑请求。用户逐项审阅了对白与 ASS 的情况下，调用 `approve_subtitle_export` 绑定原片、ASS 和已核准的对白文件，再用 `burn_approved_subtitles` 交付新成片。两种导出都流复制原声音轨。中英字幕需逐行居中时，两行使用相同的中心横坐标，ASS 设居中对齐和相等的左右边距。用 `subtitle_review.py` 同批抽取字幕边界并在成片尺寸验收字边、位置和音画。[本地媒体工具用法](references/fast-media.md)
-
-## 共用 BGM 与音效
-
-- 用户指定曲目时，先确认要用的录音版本；按可核对的专辑、发行版和用户提供的称呼检索。同名录音、翻奏和重新发行的版本可能不同。先查本地素材库，再查文件名、别名和音频内嵌标签；在线获取使用实际提供下载的入口。
-- 用户要完整音源时，用 `probe_edit_media`（CLI：`fast_media.py metadata`）读取下载后文件的实际音轨时长，与同一录音版本的发行时长核对。细微差异应符合时长显示取整或编码填充；用 `audio-window` 校验接近结尾的音轨能解码。网页标注的时长、文件名和开头能播放都不足以确认完整。只有取得用户同意才把试听、片段或其他版本用于混音。
-- 在工程里分别登记音源的版本、来源和实测时长，以及时间线实际使用的入点、出点和落点。交付完整音源时链接完整文件，短片里按需剪入。完整音源仍缺失或无法核验时，保留已完成的画面或同期声版本，并如实说明配乐状态。
-
-- 用 `upsert_audio_assets` 把现有本地文件登记到指定共用目录的 `edit-audio-library.json`。每项写绝对路径和 `kind`（配乐为 `bgm`，音效为 `sfx`）。有已知歌名、作者、来源或用途时，可补 `title`、`artist`、`origin` 和 `tags`。例如用“悬疑”“心跳”“环境声”做用途标签。登记只写索引，媒体留在原路径。
-- 用 `find_audio_assets` 按类别、标题或作者搜索，也可同时匹配多个标签。选好后按 `asset_id` 查询并核对源指纹。把返回的 `project_source` 以该资产 ID 加入本集 `sources`，在 `timeline.audio` 引用该 ID，`role` 填返回的 `kind`，`stream` 填返回的音轨索引。进出点、落点、增益和淡变仍按本集剪辑决定填写。
-- 总库跨集复用。文件移动后可按新位置重新登记，同一内容和音轨复用原 ID。普通搜索依据文件状态提示缺失或变化，按 ID 读取时另查 SHA-256。只把项目独享的试听和中间分轨列入清理。
-
-## 开始剪下一集
-
-- 在剧集共用目录维护 `edit-series.json`。用 `upsert_series_episode` 登记稳定集 ID、标题、已确认的季集号、剧本和工作工程。`files` 可按 `script`、`storyboard`、`trial` 或 `project` 等分类登记多个文件。路径可相对索引。顺序待确认时用 `position_confirmed=false`，仍可搜索该集。特别篇用 `kind="special"`。
-- 用 `series_index` 查询。以集 ID、标题、剧本或工程路径定位，`before` 和 `after` 决定前后各取几集，`season` 返回指定季和相邻已登记季，`file_kind` 筛文件类别。旧两字段索引仍按声明顺序读取。查阅和登记文件不会推进剪辑进度。
-- 剪辑时将**本集独享、可丢弃的实际产物**登记为 `cleanup.exports`（可供选择的旧成片）或 `cleanup.intermediates`（试听、预览、渲染缓存、临时分轨等）。两者均为相对本集工程的单个文件路径。把要保留的外挂字幕、独立交付音轨、不可重建素材及跨集复用文件写入 `cleanup.keep`。原始输入继续登记在 `sources`。工程快照写入 `cleanup.snapshots`，快照内的素材路径相对快照本身。共用目录里的音乐、素材以及归属不明的文件不作为中间产物登记。旧版工程从已有快照或渲染记录补登记能核实归属的输出，其余文件留在原处。
-- 已建立剧集索引时，`series_cleanup(action="status")` 查询进度和到期状态。默认隔三个已确认的正片，例如开剪第 4 集时第 1 集到期。要提前授权，请用户选定终版，再用 `action="preview"` 展示中间产物清单。确认后用 `action="schedule"` 传同一 `final`、`preview_id`、`confirm=true` 和用户原话。
-- 真正开剪一集时调用 `series_cleanup(action="advance")`，绑定已确认的正片 ID。只执行同时到期且已授权的清单。特别篇、顺序待确认的集和回头重开旧集不推进进度。文件或工程变动时重新预览确认。取消等待中的清理用 `action="cancel"`。
-- 用户明确要求立即清理单集时，可用 `episode_cleanup`。确认已定稿并结束导出后执行。延迟清理只处理 `cleanup.intermediates`，保护终版、其他成片、原始素材和登记文件。
-
-优先调用 `episode_cleanup`。先用 `action="list"` 读候选，用 `action="preview"` 和用户选定的 `final` 获取清单，用户确认后传原 `preview_id` 和 `confirm=true` 执行 `action="apply"`。没有 MCP 时，在技能目录运行以下同等操作，带空格的路径用引号括起。
-
-```text
-python scripts/episode_cleanup.py "<上一集工程>/edit-project.json"
-python scripts/episode_cleanup.py "<上一集工程>/edit-project.json" --final "exports/edit-B.mp4"
-python scripts/episode_cleanup.py "<上一集工程>/edit-project.json" --final "exports/edit-B.mp4" --apply --expect-preview "<preview_id>"
-```
-
-前两条只读。最后一条按确认的选择删除已登记文件，将确认状态写入该集的 `.episode-cleanup.json`。即使成片在工程外，已登记的 `output.path` 也可作为终版保留。预览范围包括本集目录中登记的 `exports` 或 `intermediates`，以及本集 `.mm-index` 中可重建的时间戳记录。
-
-## 时间线
-
-- **画面与声音。** 同一原片的视频、同期声可共用一个 `link` 标识。联动剪辑时两条轨一起调整，保留原有同步偏移；只删张嘴画面、保留一句对白或做声音先入时，各自设置源区间和成片落点，显式解除相关区间的联动。掐掉成片中的时间时，明确后续轨道及字幕、音乐标识是否随剪点前移。
-- **对白、环境、特效与配乐。** 分轨记录实际存在的各声部。原片若只有一条混音，先定位具体要动的词、动作及区间；能用源轨剪点、包络或已有分轨完成时直接处理，确需分离才针对相关原声区间操作。替换时避免同一句或同一环境声叠两遍。交叉淡化、衰减、配乐起拍和对白之间的音量按该版决定保存。
-- **字幕。** 在成片时间线上记录台词与译文，或链接原始字幕文件并注明时间基准。记录语言排列、字体、位置及交付方式（烧录／软字幕／外挂）。按新剪点核对台词起落，纸面翻译等局部字幕单独定位。烧录在最终画面变速、补帧和尺寸调整后完成。
-- **音乐标识。** 按用户要求显示歌名和小音符。只要音符时，歌词照常写进 ASS，给 `export_edit_subtitles` 传入 `music_icon` 的显示时段、横坐标和歌词中心纵坐标 `lyric_center_y`。1080p 的音符按 32 像素图框高度绘制，相对歌词中心上移 4 像素，其他画幅按画面高度等比调整。自定义位置和大小可传绝对 `y` 和 `width`。默认用随插件安装的白色圆描边音符，也可用已确认的透明 PNG。一个音符可在多个不连续时段重复显示。走逐项审批时，同一配置交给 `approve_subtitle_export`，后续从回执读取。它的显示区间独立于 BGM 的播放区间；例如可在首句字幕出现或角色露脸前收掉标识，让音乐继续。已有音乐的素材才按项目约定加音乐标识。
-- 每次导出核对真实打开的源路径。回看改动前后剪点，检查口型、动作特效、字幕与图标，再核对总时长、画幅与音轨。交付本版成片与固定工程文件的本地链接。
+- 在剧集目录维护 `edit-series.json`（`upsert_series_episode` / `series_index`），可用 `studio_project(action="scan", root_path=...)` 同步入 Studio Vault 的 `scripts` 层级。
+- 新项目优先使用 `studio_deliverable` 类 Git 账本与可重复挂起清理；既有单集/剧集清理工具 `episode_cleanup` / `series_cleanup` 仍保留兼容。

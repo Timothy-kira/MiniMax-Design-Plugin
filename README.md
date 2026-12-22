@@ -1,27 +1,22 @@
 # MiniMax Design Plugin
 
-面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的本地视频创作插件。创作和修改短剧剧本，准备角色与场景参考，编写包含运镜和人物表演的分镜提示词，按时长拆分试拍。可在 Colab 上用 MiniMax H3 或 ComfyUI 生成视频、管理模型卡和 LoRA，也可在本地剪辑原片、调整音轨和字幕，并在确认成片后自动清除中间产物。
-
-本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
+面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.3.0）
+## 更新日志（0.4.0）
 
-- **ComfyUI 完整原生能力深度释放（缓存复用、实时预览、全节点参数与高速下载）**：
-  - **稳定语义节点 ID 与跨轮 DAG 缓存保留**：`native_graph` 改用稳定语义 ID（`unet` / `clip` / `video_vae` / `audio_vae` / `lora_<hash>` / `ref_img_<i>` / `sampler` 等），热机复用默认保留 ComfyUI 节点执行缓存（不再误清未变动的参考图与文本编码，仅跨底模切换时按需 `/free unload_models=true`）；同时本地自动落盘每轮完整 ComfyUI API 图 `workflow-round-N.json`，方便随时复现或拖入本地 ComfyUI。
-  - **采样实时预览、RFC 6455 完整 WebSocket 与系统遥测**：支持 `comfy_options.preview_method`（`latent2rgb` / `taesd` / `auto` / `none`），完整支持分片帧与 `ping/pong` 心跳、二进制预览帧实时落盘至 `preview-latest.jpg`（保留最近 8 帧快照），并持续向 `video_status` 汇报当前执行节点（`executing_node`）、缓存命中数与 `/system_stats` 显存/内存占用。
-  - **显存与加速参数全开放 + 逐段独立全参数覆盖**：`comfy_options` 开放 `vram_mode`、`reserve_vram_gib`、`async_offload`、`cache_lru`、`fast`、`attention`、`weight_dtype`、`clip_device`、`vae_decode_tiled` 等启动与节点参数；支持最多 12 个 `takes`、`sweep` 参数网格扫描（2–16 组独立变体一次跑完）、13 种采样器与 8 种调度器、以及单段独立的 `audio_mode` / `loras` / `steps` / `sampler` / `scheduler` / `resolution` / `denoise` / `continue_from`（A/B 分支续拍）/ `guide_video`（外接视频续拍）/ `priority="front"`。
-  - **12 路并发流式下载与流水线哈希**：远端权重拉取优先使用 `aria2c`，回退 12 路并行 Range 分片下载并边下边按顺序后台计算 SHA-256（跨主机跳转自动剥离 `HF_TOKEN` 防泄露，Token 仅走子进程环境变量绝不落盘）；`register_lora` 支持自动推断本地 LoRA 兼容变体及直接 HTTPS 链接注册。
-- **模块化可自由组装的模型卡体系（支持 MAGI-2、自定义 ComfyUI 分叉与 GGUF 权重）**：
-  - 新增 `register_component` / `list_components` / `unregister_component` / `compose_card` 与 `unregister_card` / `unregister_lora`：将模型卡拆分为可自由复用的 **权重（`weight`，支持 `.safetensors`/`.gguf`/`.pt`/`.ckpt`/`.bin`）**、**自定义节点包（`custom_node`，40 位 SHA 锁定白名单）**、**工作流图（`workflow`）** 与 **引擎（`engine`，支持自定义 ComfyUI fork `comfy_repository` 与启动参数）** 四类组件，一键拼装并运行第三方视频模型。
-- **Colab 交互极致提效与稳定性全链路修复**：
-  - **一步改参热换镜与实时队列控制**：新增 **`patch_video`**（一步克隆并局部改提示词/LoRA/分段参数或 480p→1080p 升格，原 VM 存活时自动热换镜复用）与 **`control_video_queue`**（运行中实时跳过当前段 `skip_segment`、删未跑段 `delete_segments` 或追加新段 `append_segments`）；支持跨卡/跨变体热换镜（`h3-r2v ↔ h3-r2v-1080` 零卸载复用）、`resume_video(allow_modified_plan=true)` 从 `review_pending` 改计划原地抢救、`review_timeout_seconds`（默认 1800s）失败兜底自动释放防过夜烧 CU、`attach_session` 挂接已有 Colab 会话及 `fallback_accounts` + `check_cu_before_start` 多账号容灾。
-  - **彻底修复 3 项高频线上故障**：① 修复 Windows 下 `colab_accounts(action="verify")` 因 `uvw` 与嵌套 `CREATE_NO_WINDOW` 丢失管道输出导致 `whoami` 误报失败（实测直通）；② `cancel_video` 默认自动停掉绑定该作业的 Relax `stage_watch` 监听（`stop_watches=true`），不再因旧取消事件打断会话；③ `finish()` 增加本地资源池释放重试，`_auto_reconcile_stale_claims` 对已释放/终态租约立即零延迟校平，杜绝 VM 已释放但本地仍报 2/2 满槽阻塞新任务。
-- **音频分离持久化分轨缓存（零重复推理）与视频导出画质修复**：
-  - **快/高质量双档分轨持久化缓存**：`process_audio_bgm` 新增 `use_stem_cache=true`（默认开启，LRU 上限防膨）与 `reuse_stems_dir`；无论快速（UVR-MDX-NET）还是高质量三轨（Bandit-v2 + BS-RoFormer），同一源文件跑过全片或覆盖区间分轨后，后续任何子区间去音乐（如只去 `10s–25s`）、改增益或换 BGM 任务均直接按精确采样切片复用缓存分轨，**0 次重复 ML 推理、亚秒级完成**。
-  - **彻底修复视频导出暗中降质**：升级硬件校准架构至 `SCHEMA = 3`，移除 AMD `h264_amf` 导致严重马赛克的 `-rc qvbr` 改用高质量 CQP（`qp_i 14/15, qp_p 15/16`），提升 `libx264`（CRF 14/16）、Apple `h264_videotoolbox`（`q:v 82/85`）、NVENC/QSV/VAAPI 画质档位与码率裕度，并统一 H3 裁剪/拼接导出为 256 kbps AAC 与显式 `yuv420p` + `bt709` 色彩标签。
-- **macOS 零 Xcode CLT / 无头环境与 Windows 真正开箱即用安装器**：
-  - `install.sh` 强制 `--python-preference only-managed` 并新增 `uv` GitHub Release 二进制压缩包回退；`install_hosts.py` 新增 `_git_usable()` 守卫，在未装 Xcode Command Line Tools 的 macOS 上永不触碰 `/usr/bin/git` 或 `/usr/bin/python3` 存根弹窗；macOS `.mcp.json` 自动写入绝对 `uv` 路径与 `--python-preference only-managed`；`--all-hosts` 遇到未装 `codex` CLI 时优雅跳过并正常安装 Antigravity / MiniMax Code；新增 Windows 一键引导脚本 **`install.ps1`**。
+- **彻底脱离外部 MiniMax Design 桌面客户端 & 精简剥离 3 块重型非核心功能**：
+  - 彻底删除 `127.0.0.1:18810`、`design_bridge.py`、`doubao_design_server.py` 及 11 个旧 Design 代理工具；剥离并删除按设备/日期扫描导入（7 工具）、绑定原片逐帧粗剪（2 工具）与 Pocket 4 D-Log 自动识别/LUT 还原（`probe_edit_color` 及全链路 LUT 代码），`minimax-design-compute` 净减 **21 个冗余工具** 与 **11 个旧文件**。
+  - 历史 MiniMax Design 本地目录可通过原生 `studio_project(action="import_design_folder", folder_path=...)` 纯静态离线迁移，无需安装或运行旧版桌面客户端。
+- **全新原生 STDIO 服务 `studio_server.py` 原地取代原 `minimax-design` / `design-app` 槽位（零端口、零 Electron、跨宿主共享 SQLite WAL）**：
+  - **三层复用空间 + 正交 4 维分类 + 原始母资产保护**：支持共享宇宙/公共资产池（`projects`）→ 剧本/剧集/特别篇/AU（`scripts`，自动兼容吸收 `edit-series.json`）→ 多对多零拷贝绑定（`script_entities` / `script_assets`）；以 `asset_tier`（`origin`/`variant`/`working`/`output`）× `kind` × `category` × `reuse_scope`（`global`/`universe`/`script_only`）管理不可变版本 `v1..vN` 与完整血缘（`lineage`），默认原地零拷贝 `reference` 并支持按需跨平台 CoW/硬链接快照（APFS `clonefile` / Linux `FICLONE` / NTFS `os.link`）。
+  - **多对人物与场景关系图谱（`studio_relation`）+ 毫秒级跨剧本检索（`studio_search`）**：支持双视角态度、信息差/误会、多人两两矩阵（`between`）、1–2 跳关系网（`network`）与剧情演进轴（`timeline`）；基于 SQLite FTS5 Trigram 实现中英文子串、别名与跨剧本复用毫秒检索（`scope` / `exclude_script_id` / `co_appears_with`）。
+  - **开放可扩展的剪辑用 SFX 音效 / BGM / 环境底噪 / 声纹库（`studio_audio`）**：与 `audio-separation` 临时分轨严格隔离；SFX 分类与 `trigger_actions`（如动耳朵、眨眼、亲嘴、键盘、心跳及随时新导入的任意自定义音效）完全开放无封闭枚举，自动解析同目录 `音效来源.txt`（作者/URL/CC0 或 CC-BY 协议）；BGM 同曲多版本（试听/完整版/无损 FLAC）自动聚合并优先完整无损版、误选试听预警，支持 `add_cue` 高潮标点、`check_reuse` 跨剧防撞歌与 `bind_theme`；`process_audio_bgm` 支持直传 `new_bgm_asset_id`。
+  - **无缝衔接 `edit-project.json` 的类 Git 轻量成片账本与可重复挂起定稿清理（`studio_deliverable`）**：100% 兼容既有 `edit-project.json` 与 `align_edit_timeline`，支持无损导入历史 `edit-project-A..O.json` 形成连续 Commit 链并收口至 `.edit-ledger/ledger.json`；跨窗口/跨 Agent 主动感知待定稿会话，支持单/多成片绑定、**无限次可重复挂起（`defer`）且当前窗口不再打扰**，以及 4 重防误删安全清理（100% 保护全部共享 `origin` / 跨剧资产 / 剪辑 SFX 与 BGM）。
+- **彻底根治本地剪辑视频导出暗中降质（默认 `quality_mode="high"` 视觉无损档）**：
+  - **校准器升级至 `SCHEMA = 4` + 内置 FFmpeg `ssim` / `psnr` 画质门禁**：硬件编码路由必须同时通过相对 `libx264` 的 SSIM / PSNR 与防码率塌陷门禁，否则标为 `quality_rejected` 自动淘汰，杜绝核显等低质编码器凭速度微弱优势暗中击败 `libx264`/NVENC。
+  - **移除 `1.55× / 1.0×` 窄 VBV 扼喉并开放三档画质**：默认 `high`（`libx264 -preset medium -crf 14` + 宽松防爆安全顶 + 2.0× 缓冲、NVENC 满血 AQ/Lookahead/Multipass、macOS VideoToolbox `-q:v 88` 去冲突码率封顶、单声道 192k / 立体声 320k AAC），支持按需切 `master`（`crf 11` 无上限、10-bit 源保留 `yuv420p10le` High10）或 `balanced`。
+  - **透明 2× 超采样字幕层叠加（非字幕区 100% 逐比特无损）+ 全链路色彩标记与 `quality_report`**：在透明 2× RGBA 画布渲染 `ass=filename=...:alpha=1` 经 `unpremultiply` 后以 `overlay=0:0:format=yuv420:alpha=straight` 合成（字幕外区域实测 `PSNR = ∞ / SSIM = 1.0`），全链路 `setparams` 写入完整 BT.709 / 源色彩标签并返回可核验的 `quality_report` 回执。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
@@ -36,16 +31,14 @@
   - **CPU 兜底**：`libx264`（按可用逻辑核数自动设线程）
 - 插件可从剧本或分镜读取对白和预估时间窗，再以原声确定字幕落点。原片的识别与已核准的字幕时间独立保存，换字幕文案、摘取片段或重剪时直接复用。
 - 用 `align_edit_timeline` 将已确认的对白与 BGM 时间对齐到新版剪点（`tracks="both"` 进程内共享文件指纹一次完成）。同一首歌连续拼接时移除接缝处的分段淡化。字幕可一次烧录并直拷原音轨（`export_edit_subtitles` / `burn_approved_subtitles` 均支持 600 秒长渲染超时），再批量抽取字幕边界供验收。[本地媒体工具用法](plugins/minimax-design/skills/edit-from-source/references/fast-media.md)
-- 按日期导入原片时，用 `scan_device_media` 查看已挂载的相机、读卡器或素材目录各天的素材，再用 `import_device_media` 导入已选日期。指定设备名称时，按「设备/原片/日期」归档，并在「设备/剪辑」保存后续剪辑。重复内容复用已有文件，同名的不同片段分别保存。
-- 粗剪时用 `preview_rough_cut` 给出大致入点和出点，每个点默认前后各取 0.2 秒的所有呈现帧。用户选定帧号后，用 `confirm_rough_cut` 输出本地 MP4 和绑定原片的剪辑工程，并清理本次选帧图片。已确认的 D-Log 原片可在预览时指定匹配的本地 LUT，导出自动沿用同一份 LUT。
-- 用 `probe_edit_color` 核对已验证的 Pocket 4 录制模式。识别到指定固件的 D-Log 且本地官方 LUT 可用时，粗剪和 `render_edit_segment` 会自动还原至 Rec.709。混剪时先逐段渲染，再拼接并合入音轨。其他模式保持原色；已确认的其他对数录制模式可手动指定匹配 LUT。
-- 用 `upsert_audio_assets` 和 `find_audio_assets` 管理共用的本地 BGM 与音效。按类别、作品名、作者或用途标签找到素材，核对源文件后放入本集工程。素材库只保存引用和来源记录。
+- 用 `studio_audio` 管理开放可扩展的剪辑用 SFX 音效（动耳朵、眨眼、亲嘴、键盘、心跳及任意新导入分类）、无损/多版本 BGM、环境底噪与角色声纹（旧 `upsert_audio_assets` / `find_audio_assets` 仍兼容并自动镜像入库）。
+- 用 `studio_deliverable` 管理无缝兼容 `edit-project.json` 的类 Git 轻量剪辑账本、单/多成片绑定、跨窗口无限次挂起（`defer`）与四重防误删安全清理。
 - 本地加字幕时，`export_edit_subtitles` 读取已编校的 ASS，生成带字幕的新文件。需要记录用户对确切字幕字节的审核时，使用 `approve_subtitle_export` 和 `burn_approved_subtitles`。
 - 分镜修改可用 `sync_markdown_storyboard` 核对母稿和现行分段的对应镜头，预览指定镜头的修改并同步写回。各段沿用自己的时间码和素材编号。
 
 ## 安装
 
-需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+ 和 uv。剧本、分镜、画布和本地剪辑可以直接使用。Relax Agent 是 Colab 生成与会话通知的配套插件。
+需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+ 和 uv。剧本、分镜、素材资产库和本地剪辑可以直接使用。Relax Agent 是 Colab 生成与会话通知的配套插件。
 
 - **Antigravity**：将 `plugins/minimax-design` 安装或同步到 `~/.gemini/config/plugins/minimax-design`（使用 `plugin.json` 与 `mcp_config.json`）。Windows 下可将 `mcp_config.json` 中本地服务的 `command` 设为无控制台 `uvw.exe`；后台监听与工作进程支持自动通过 WMI 脱离受限作业对象。插件可复用 Antigravity 安装的 Relax Agent。[Antigravity 本地插件](https://antigravity.google/docs/ide/plugins/)
 - **Codex / 全宿主开箱即用安装**：macOS（含无图形界面 / 未安装 Xcode Command Line Tools / 无系统 `python3` / 无 `git` / 无 `uv`）或 Linux 直接执行 `sh install.sh`（或 `sh install.sh --all-hosts`）；Windows 直接执行 `.\install.ps1`（或 `.\install.ps1 --all-hosts`），也可在已有 Python 环境中执行 `python install.py`。引导脚本自动安装静态 `uv` 并拉取受管独立 Python 3.12（`--python-preference only-managed`），在无 `codex` CLI 时 `--all-hosts` 会优雅跳过 Codex 注册并正常安装 Antigravity 与 MiniMax Code。
@@ -55,7 +48,7 @@
 
 ### 豆包工作
 
-在豆包工作选择「本地电脑」。推荐采用 **个人私有插件 ZIP（插件卡片 + 全部 14 项技能）+ 2 个本机 STDIO 连接器（画布与本地计算）** 的方式接入，不再需要手动查找 `.user_skills` 目录：
+在豆包工作选择「本地电脑」。推荐采用 **个人私有插件 ZIP（插件卡片 + 全部 14 项技能）+ 2 个本机 STDIO 连接器（Studio Vault 素材账本与本地计算）** 的方式接入，不再需要手动查找 `.user_skills` 目录：
 
 #### 1. 部署本机运行时并生成豆包插件包
 
@@ -79,22 +72,22 @@ python install.py --doubao-work
 
 #### 3. 添加 2 个本机 STDIO 连接器
 
-豆包 ZIP 插件协议中的 `mcp.json` 仅允许公网 HTTPS 远程服务、不支持本地 `stdio` 或 `127.0.0.1`，因此画布读写与本地视频计算通过自定义 STDIO 连接器接入（固定路径，只需填写一次）：
+豆包 ZIP 插件协议中的 `mcp.json` 仅允许公网 HTTPS 远程服务、不支持本地 `stdio` 或 `127.0.0.1`，因此 Studio Vault 素材/关系/音频/账本服务与本地视频计算服务通过自定义 STDIO 连接器接入（固定路径，只需填写一次）：
 
-打开「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」，选择 **STDIO**，对照 `doubao-work-connectors.json` 分别添加 `minimax-design`（画布、原生生成和资产；重启 MiniMax Design 后只读发现会自动重连）和 `minimax-design-compute`（H3/Colab、本地剪辑和素材）。填写表单时请严格区分字段：
+打开「插件 · 技能 · 伙伴 → 插件 → 添加 → 新建自定义连接器」，选择 **STDIO**，对照 `doubao-work-connectors.json` 分别添加 `minimax-design`（原生 Studio Vault：素材资产、关系图谱、开放音效/BGM 库与类 Git 成片账本，零外部桌面客户端依赖）和 `minimax-design-compute`（Colab 云端算力 ComfyUI、本地高画质剪辑与音频分离）。填写表单时请严格区分字段：
 
 | 表单栏位 | `minimax-design` | `minimax-design-compute` |
 | --- | --- | --- |
 | 服务器名称 | `minimax-design` | `minimax-design-compute` |
 | 传输类型 | `STDIO` | `STDIO` |
 | 命令（只填 Python 路径，勿填连接器名或 `-B`） | 回执中的 `command`（如 `...\python.exe`） | 回执中的 `command`（如 `...\python.exe`） |
-| 参数（分 **2 条** 逐条添加） | 第 1 条 `-B`，第 2 条 `...\doubao-work\doubao_design_server.py` | 第 1 条 `-B`，第 2 条 `...\doubao-work\server.py` |
+| 参数（分 **2 条** 逐条添加） | 第 1 条 `-B`，第 2 条 `...\doubao-work\studio_server.py` | 第 1 条 `-B`，第 2 条 `...\doubao-work\server.py` |
 | 环境变量 | `PYTHONIOENCODING=utf-8` | `PYTHONIOENCODING=utf-8`、`MINIMAX_DESIGN_LOCAL_NOTIFICATIONS=1` |
 
 #### 4. 验收与后续升级
 
 - **连接器状态**：保存并启用后，两个连接器会进入正常启用区（不再停留在「运行失败」）。自定义本机 MCP 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 中挂载（手机端远程控电脑或云端沙箱 `cloud_vm` 不会加载桌面端自定义连接器），且当前登录的豆包配置（如 `Default`）需与登记连接器的配置一致。
-- **验收**：在桌面端「本地电脑」任务中试用 `list_projects` 与 `list_cards`。使用 STDIO `doubao_design_server.py` 时，落在具体项目上的画布操作需显式带 `projectId`（支持多任务并发访问不同项目）；若改用直连本地 HTTP `http://127.0.0.1:18810/mcp`，则先调用 `open_project` 选定项目。[豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins) · [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
+- **验收**：在桌面端「本地电脑」任务中试用 `studio_project(action="stats")` 与 `list_cards`。[豆包工作连接器](https://www.doubao.com/work/docs/zh-cn/articles/705018132598-plugins) · [豆包工作技能帮助](https://www.doubao.com/work/docs/zh-cn/articles/081010973544)
 - **升级**：以后用新发布包运行 `python install.py --all-hosts` 或 `python install.py --doubao-work`，会自动更新 `doubao-work\` 本机脚本并生成新版 `minimax-design-doubao-plugin-v<版本>.zip`。连接器指向固定路径，重启连接器即可加载新版代码；如新版本更新了技能内容，将新版 ZIP 重新拖入「上传插件」更新即可。
 - **旧版目录同步兼容**：如需继续同步本地 `.user_skills` 目录，仍兼容运行 `python install.py --doubao-work "<当前豆包用户的 .user_skills 目录>"`（多配置环境会对照 `User Data\Local State` 校验当前配置并在不一致时给出 `active_profile_warning`）。
 
@@ -110,26 +103,26 @@ python install.py --doubao-work
 
 ## 配套 Skill 与适用场景
 
-查找、保存、替换画布素材等直接项目操作走 Design 工具。撰写或优化视频分镜提示词，包括初稿、试稿和只改现有分镜运镜的请求，均使用官方 `sd25-pe`。完成分镜自检后，对有人物情绪表演的镜头调用微表情技能做只读复核；有建议时先提问，经用户确认才最小化修改表演措辞。已有定稿要求直接生成时沿用用户原文。
+查找、登记、复用素材与管理跨窗口剪辑状态走原生 `minimax-design`（`studio_server.py`）工具。撰写或优化视频分镜提示词，包括初稿、试稿和只改现有分镜运镜的请求，均使用官方 `sd25-pe`。完成分镜自检后，对有人物情绪表演的镜头调用微表情技能做只读复核；有建议时先提问，经用户确认才最小化修改表演措辞。已有定稿要求直接生成时沿用用户原文。
 
-- **`minimax-h3-design`**：配合本地 **MiniMax Design 画布** 整理角色/道具/场景素材、复用画布资产、撰写 H3 分镜提示词，并通过 `read_design_workflow` / `deliver_video_to_design` 与 Design 客户端双向联动。
+- **`minimax-h3-design`**：配合本地 **Studio Vault** 整理角色/道具/场景素材、跨剧本复用资产、撰写 H3 分镜提示词，并通过 `vault_references` / `from_prompt_binding` 直连 Colab H3 工作流。
 - **`sd25-pe`**：撰写与优化 **Seedance 2.5（SD 2.5）** 文生视频、多参考生成、关键帧、分镜与音视频编辑提示词。平时直接使用随包版本，仅在用户明确要求升级时更新。
 - **`higgsfield-fight-scene`** 收录作者原版 Higgsfield Fight Scene v2.4，用于影视打戏的动作编排、分拍设计与镜头提示词。完整保留原包 56 个文件，随插件安装，可离线读取。提供截拳道与咏春的动作、表演反应及摄影参考。[技能入口](plugins/minimax-design/skills/higgsfield-fight-scene/SKILL.md)
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
 - **`camera-movement`** 支持短剧构思、写剧本和改稿，并把场景中的动作转成具体的机位、构图和运镜提示词。可以只调整指定镜头，按需制作白模预演。
 - **`split-video-draft`** 按试拍时长把分镜拆成可独立使用的提示词，保留跨段动作和台词的衔接。收到试拍反馈后，同步修订母稿与对应片段。
-- **`edit-from-source`** 用本地工程从原片剪辑，支持按设备与日期去重导入、原生 YUV420P 多段帧级组接与全平台硬件加速、共享缓存快速探针与时间轴对齐、分轨调音和双语字幕烧录。后续改稿可按工程记录从源素材重新渲染；开始剪下一集时会询问上一集保留哪个终版，确认后清理已登记的中间产物并报告释放的空间。
-- **`audio-separation`** 本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨、区间去背景音乐（保留对白与瞬态音效、区间外原声不动）、流式混入新 BGM 与视频零重编码无损回填，支持授权断点续传模型、全平台硬件自适应与长音频独立后台作业。
-- **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，根据参考图片设计或复刻场景；先逐场交付可复制的静帧提示词，再按选择生成或交用户在其他 App 使用。
+- **`edit-from-source`** 视觉无损高画质本地工程剪辑（默认 `quality_mode="high"`、`SCHEMA = 4` SSIM/PSNR 硬件画质门禁、透明 2× 超采样字幕层叠加与 `quality_report`）、原生 YUV420P 多段帧级组接、共享缓存快速探针与时间轴对齐、开放式剪辑 SFX/BGM 库（`studio_audio`）、剧集索引与类 Git 轻量成片账本及跨窗口可重复挂起定稿清理（`studio_deliverable`）。
+- **`audio-separation`** 本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨、区间去背景音乐（保留对白与瞬态音效、区间外原声不动）、流式混入新 BGM（支持直传 `new_bgm_asset_id`）与视频零重编码无损回填，支持快/高质量双档分轨持久化缓存、授权断点续传模型、全平台硬件自适应与长音频独立后台作业。
+- **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，先检索 Studio Vault 可跨剧复用的空景母版，再按参考图片设计或复刻场景；逐场交付可复制的静帧提示词。
 - **`star-entrance`** 用于明星或重要角色出场的分镜设计。按场面需要选用局部亮相、目击者反应、跟拍或环绕，把剪点落在人物动作和视线变化上。
-- **`design-character-lookup`**：在写分镜或分配 `<Picture N>` 前，从 MiniMax Design 画布资产中解析角色昵称、别名与固定外观设定。角色换整套造型时，以完整清晰的身份原图一次换好左侧大头像和右侧三视图，核对穿法、版型后再按需本地打码。
-- **`partial-wardrobe`**：微调已确认造型的单品或装饰。改动在大头像取景之外时只编辑右侧并无损拼回；进入头像画面时同步修改对应可见区域。
-- **`fuse-bead-pattern`**：先逐张判断是否要转 Q 版。写实照片用宿主的图片生成工具做 Q 版底稿，已有插画直接处理。再用本地代码生成带坐标、色号和用量的拼豆图纸及透明预览，支持批次共用色号。此 Skill 不启动 Design 或 Colab。
-- **`minimax-design-colab`**：在 Google Colab GPU 上执行原生 H3（T2V / I2V / Ref2VA）与自定义 ComfyUI 工作流，管理模型卡、LoRA、增量素材传输、断连恢复与算力释放。
+- **`design-character-lookup`**：在写分镜或分配参考槽位前，从原生 Studio Vault 解析角色昵称、多语别名、人物关系图谱与受保护 `origin` 原始母设定图。角色换整套造型时，以完整清晰的身份原图一次换好左侧大头像和右侧三视图，核对穿法、版型后再按需本地打码，并按 `variant` 血缘归档。
+- **`partial-wardrobe`**：微调已确认造型的单品或装饰。改动在大头像取景之外时只编辑右侧并无损拼回；进入头像画面时同步修改对应可见区域，并作为派生版本归档至 Studio Vault。
+- **`fuse-bead-pattern`**：先逐张判断是否要转 Q 版。写实照片用宿主的图片生成工具做 Q 版底稿，已有插画直接处理。再用本地代码生成带坐标、色号和用量的拼豆图纸及透明预览，支持批次共用色号。此 Skill 不启动 Colab。
+- **`minimax-design-colab`**：链接 Google Colab 云端算力运行 ComfyUI（原生 H3 T2V / I2V / Ref2VA 与模块化自定义模型卡）视频工作流，支持采样中途热换镜、实时队列控制、LoRA、增量素材传输、断连恢复与算力自动释放。
 
 Windows、macOS 和 Linux 使用同一包。插件优先在宿主系统运行经过账号验证的官方 Colab CLI，兼容当前 Windows 上的 WSL 账户配置。首次打开插件和每次新任务启动都会检查 PyPI 官方版本，按版本隔离安装，用当前账户的官方 `whoami` 验证。升级失败时尝试已验证的 0.8.0 或已有传输。正运行的任务固定其 CLI 与账户。若 Relax Agent 安装在非标准目录，通过 `H3_COLAB_RELAX_MCP` 指定其 `mcp` 目录。
 
-首次 Design 查询会探测 18810 并在需要时启动客户端。`ensure_design` 可用于诊断连接。Windows 与 macOS 使用标准安装位置。Linux 在有可运行的 Design 客户端时从 PATH 启动，也可通过 `configure_runtime(design_executable=…)` 指定绝对路径。已有运行中的本地 Design MCP 可以直接连接。无需运行 Design 即可用 Colab 生成。
+本地资产、人物/场景关系图谱、开放音效/BGM 库与跨窗口剪辑状态机由独立原生 STDIO 服务 `studio_server.py` 驱动，与 `server.py` 共享同一份 SQLite WAL 数据库（`~/.minimax-design/vault/studio.sqlite3`），**零端口、零 Electron、彻底脱离外部 MiniMax Design 桌面客户端**；如需导入历史旧版 Design 本地目录，调用 `studio_project(action="import_design_folder", folder_path=...)` 即可纯静态离线迁移。
 
 ## 可核对的短剧工作流
 
@@ -162,13 +155,13 @@ return (cards.data?.items ?? JSON.parse(cards.output)).map(card => card.id)
 3. `list_cards` 查看 `h3-t2v`、`h3-i2v` 或 `h3-r2v`。I2V 传 `first_frame` 与可选 `last_frame`。R2V 使用 `image_1` 到 `image_9` 连续编号，提示词用 `<Picture 1>` 等标记。默认 480×864、5 秒，对齐到 H3 的 24 fps 与 17k+5 帧格。卡内时长和显存只是规划值，实际 GPU 和内存由 Colab 启动后核验。
 4. `plan_video` 返回精度从高到低的候选项、模型体积和待上传素材。用获授权的 `job_id` 和 `plan_sha256` 调用 `start_video`。可用候选按精度排序。只有明确分配被拒，或显存、内存检查失败且 VM 已确认释放时，才尝试下一候选。只想检查显卡和磁盘空间时，选择 `preflight_only: true`。这种计划在启动后短暂分配 GPU，生成检查回执并释放会话，期间无需上传项目素材、下载权重或挂载 Drive。开启 Drive 缓存时，单独预检不核验缓存容量。
 5. Colab 工作进程在每个视频可下载时发出 `output_ready`。插件钩子下载 MP4 并校验 SHA-256 和大小，独立监控进程在整个任务结束后释放该 Colab 会话。用 `video_status` 查看文件路径与 `runtime_released`。失败、超时或取消也走有上限的清理。若连接中断致使释放未获确认，状态显示 `cleanup_pending` 并保留租约，可用 `retry_cleanup` 做一次额外恢复。
-6. 成片需要进入 Design 时，指定项目与现有 Composition，将本地文件通过 `deliver_video_to_design` 写入对应资源。批次指定 `segment_id` 导入单段。Design MCP 对单个工作区文件的交付上限为 50 MiB。任务视频原件保存在本机。插件确认画布已保存一份内容一致的独立成片后，会回收本次建立的中转文件。
+6. 生成结果保存在本机并通过 `studio_asset` / `studio_deliverable` 登记版本血缘、绑定至对应剧本并纳入跨窗口定稿清理流程。
 
-画布素材可用 `place_design_asset` 按当前版本引用。生成计划的 `design_references` 接收项目 ID 与版本 ID，用于复用画布保管的同一份素材。
+生成计划可通过 `vault_references` 按槽位直接引用 Studio Vault 资产或精确版本 ID，或通过 `from_prompt_binding` 自动加载 `<提示词>.assets.json` 中已绑定的有序素材。
 
-运行、阶段、错误和清理回执分别写到同一个任务目录的 `status.json`、`run.log`、`events.jsonl` 和 `lease.json`。桌面通知在系统通知可用时发送。后台进程独立于 Codex 对话。若电脑休眠、断网、关机或 Colab 服务长期不可用，本地监控不能保证立即释放 VM。远端进程有截止时间，VM 释放仍以 Colab 回执为准。
+运行、阶段、错误和清理回执分别写到同一个任务目录的 `status.json`、`run.log`、`events.jsonl` 和 `lease.json`。桌面通知在系统通知可用时发送。后台进程独立于宿主对话。若电脑休眠、断网、关机或 Colab 服务长期不可用，本地监控不能保证立即释放 VM。远端进程有截止时间，VM 释放仍以 Colab 回执为准。
 
-可恢复的上传瞬断自动重试一次，分段下载按文件大小动态放宽超时并最多重试 3 次；`previous_tail` 接点参考视频采用 `crf=8` 近无损编码，长任务自动在远端脱离后台运行并由本地短 `exec` 增量轮询（支持实时 `/ws` 采样步数与瞬断续接）。终止失败或释放仍未确认时，监控器在 `events.jsonl` 写入 `diagnostic_required`，供后续修复读取。以已有的文件、下载或租约恢复路径处理故障，保留已验证的分段及原任务回执。
+可恢复的上传瞬断自动重试一次，分段下载按文件大小动态放宽超时并最多重试 3 次；`previous_tail` 接点参考视频采用无损 `crf=0` 22 帧音画重叠锚定（`MiniMaxH3AddGuide`），长任务自动在远端脱离后台运行并由本地短 `exec` 增量轮询（支持实时 `/ws` 采样步数与瞬断续接）。终止失败或释放仍未确认时，监控器在 `events.jsonl` 写入 `diagnostic_required`，供后续修复读取。以已有的文件、下载或租约恢复路径处理故障，保留已验证的分段及原任务回执。
 
 ### 同一任务分段生成
 
@@ -178,7 +171,7 @@ return (cards.data?.items ?? JSON.parse(cards.output)).map(card => card.id)
 
 完整 30 秒横屏 H3 参考生视频默认提交一项 Colab 作业，包含两个各 15 秒的独立提示词。此时省略 `continuation` 会使用 `previous_tail`，也可以显式选 `independent`。接续计划用 `concat_segments` 合并同一 take 的两个原片，按每段 360 帧导出，共 720 帧、30 秒（24 fps）。单段模型卡的时长限制仍适用。
 
-在一次 `plan_video` 调用里用 `segments` 提交 2–8 段。各段独立设置提示词、秒数和可选种子，共享模型卡、LoRA、参考素材、画幅和采样设置。
+在一次 `plan_video` 调用里用 `segments` 提交 2–16 段。各段支持独立提示词、秒数、种子、参考素材与单段 `continuation`（`previous_tail` / `independent`）覆盖，共享同一台 Colab VM 与 ComfyUI 显存底模缓存。
 
 ```json
 {
@@ -209,7 +202,7 @@ return (cards.data?.items ?? JSON.parse(cards.output)).map(card => card.id)
 | `graph` | API 图内可用 `{"$bind":"prompt"}`、`{"$bind":"asset.unet"}`、`{"$bind":"ref.first_frame"}` 或 `{"$bind":"strength.my_lora"}` 绑定 |
 | `bindings` | 调用 `plan_video` 时传入图中声明的自定义字段 |
 
-Design 节点可通过 `read_design_workflow` 读取草稿与模型依赖。UI 格式工作流先在 ComfyUI 导出 API 格式，工作流结构核实为 API 图之后再注册卡片。插件运行固定版本的 ComfyUI 内置节点。
+第三方模型可通过 `register_component` / `compose_card` 自由组合权重（支持 `.safetensors`/`.gguf`/`.pt`/`.ckpt`）、SHA 锁定自定义节点包、ComfyUI API 工作流图与自定义引擎分叉（`comfy_repository`）；UI 格式工作流请先在 ComfyUI 中导出为 API 格式后再注册。
 
 可通过 `cache_dir` 复用当前 VM **已经挂载**的可持久化目录。预置权重放置于该目录的 `preseeded/<资产路径>`，固定 ComfyUI checkout 放置于 `comfy/<Git SHA>`，`wheelhouse` 可指向环境对应的离线 wheel 仓。固定版本环境复用已验证的 Python/CUDA 依赖与模型；没挂载缓存的新 VM 会冷启动，完整 BF16 组件约 124 GB，首次的读盘和传输耗时需实测。所有下载受启动时限控制。关闭 Colab VM 后其本地缓存随实例回收。
 

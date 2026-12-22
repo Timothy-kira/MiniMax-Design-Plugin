@@ -7,18 +7,19 @@ import os
 from pathlib import Path
 import shutil
 
-from fast_media import call, ffmpeg, metadata
-from media_acceleration import adapt_codec_options, probe_source_bitrate_bps
+from fast_media import build_quality_report, call, ffmpeg, metadata
+from media_acceleration import DEFAULT_QUALITY_MODE, adapt_codec_options, probe_source_bitrate_bps, validate_quality_mode
 from media_index import digest
 
 FPS = 24
 FRAME_TICK = Fraction(1, FPS)
-PICTURE_CODEC = ("-c:v", "libx264", "-preset", "fast", "-crf", "14")
+PICTURE_CODEC = ("-c:v", "libx264", "-preset", "medium", "-crf", "14")
 COLOR_TAGS = ("-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709")
 
 
-def picture_codec_args(sources, *, width=None, height=None):
-    """Select source-bitrate-aware studio libx264 flags preserving crisp visual quality."""
+def picture_codec_args(sources, *, width=None, height=None, quality_mode=DEFAULT_QUALITY_MODE):
+    """Select faithful studio libx264 flags preserving crisp visual quality without tight VBV choking."""
+    mode = validate_quality_mode(quality_mode)
     bitrates = []
     for item in sources:
         try:
@@ -29,8 +30,10 @@ def picture_codec_args(sources, *, width=None, height=None):
         except (OSError, RuntimeError, ValueError):
             continue
     max_bps = max(bitrates) if bitrates else None
-    opts = adapt_codec_options("libx264", list(PICTURE_CODEC[2:]), "picture",
-                               source_bitrate_bps=max_bps, width=width, height=height)
+    opts = adapt_codec_options(
+        "libx264", list(PICTURE_CODEC[2:]), "picture",
+        source_bitrate_bps=max_bps, width=width, height=height, quality_mode=mode,
+    )
     return ("-c:v", "libx264", *opts, *COLOR_TAGS)
 
 
@@ -198,8 +201,9 @@ def trim_segment(segment, output):
     overlap = _audio_overlap(source_probe, start, end)
     audio = ["-an"]
     if overlap is not None:
+        audio_bitrate = "192k" if source_probe["channels"] == 1 else "320k"
         audio = ["-map", "0:a:0", "-af", audio_filter(source_probe, 0, wanted)
-                 + f",aresample={source_probe['sample_rate']}:first_pts=0", "-c:a", "aac", "-b:a", "256k"]
+                 + f",aresample={source_probe['sample_rate']}:first_pts=0", "-c:a", "aac", "-b:a", audio_bitrate]
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror",
         "-copyts", "-i", str(source), "-map", "0:v:0", "-vf",
@@ -213,5 +217,11 @@ def trim_segment(segment, output):
     ):
         raise ValueError("H3 trim output did not match the planned frame range or dimensions")
     _verify_trim_audio(source_probe, rendered, overlap)
+    src_bps = probe_source_bitrate_bps(metadata(source), source)
+    qrep = build_quality_report(
+        src_bps, target, quality_mode=DEFAULT_QUALITY_MODE, encoder="libx264", route_id="libx264",
+        color_tags=list(COLOR_TAGS[2:]),
+    )
     return {**media_receipt(target, rendered), "source_frames": expected, "trimmed_frames": expected - wanted,
-            "audio_silence_prefix_seconds": float(overlap[0]) if overlap is not None else None}
+            "audio_silence_prefix_seconds": float(overlap[0]) if overlap is not None else None,
+            "quality_report": qrep}

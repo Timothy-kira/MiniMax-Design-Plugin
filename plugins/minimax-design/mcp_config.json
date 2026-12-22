@@ -1,7 +1,9 @@
 {
   "mcpServers": {
     "design-app": {
-      "serverUrl": "http://127.0.0.1:18810/mcp"
+      "command": "uv",
+      "args": ["run", "--no-project", "--python", ">=3.11", "python", "-B", "${PLUGIN_ROOT}/studio_server.py"],
+      "env": { "PYTHONIOENCODING": "utf-8", "RELAX_AGENT_HOST": "antigravity" }
     },
     "compute": {
       "command": "uv",

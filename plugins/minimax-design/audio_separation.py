@@ -1408,6 +1408,8 @@ def process_audio_bgm(
     harmonic_weight: float = 1.25,
     crossfade_seconds: float = 0.1,
     new_bgm_path: str | None = None,
+    new_bgm_asset_id: str | None = None,
+    script_id: str | None = None,
     bgm_gain_db: float | None = None,
     voice_gain_db: float = 0.0,
     bgm_start: float = 0.0,
@@ -1519,13 +1521,41 @@ def process_audio_bgm(
     protected = [src_path]
     bgm_path: Path | None = None
     if mode in {"replace_bgm", "mix_bgm"}:
+        if not new_bgm_path and new_bgm_asset_id:
+            import asset_vault
+
+            is_ver = isinstance(new_bgm_asset_id, str) and new_bgm_asset_id.startswith("ver-")
+            resolved_bgm = asset_vault.resolve_asset_file_path(
+                asset_id=None if is_ver else new_bgm_asset_id,
+                version_id=new_bgm_asset_id if is_ver else None,
+            )
+            if not resolved_bgm:
+                raise ValueError(f"无法从 Studio Vault 解析 new_bgm_asset_id：{new_bgm_asset_id}")
+            new_bgm_path = resolved_bgm
         if not new_bgm_path or not isinstance(new_bgm_path, str):
-            raise ValueError(f"{mode} 模式必须提供 new_bgm_path")
+            raise ValueError(f"{mode} 模式必须提供 new_bgm_path 或 new_bgm_asset_id")
         bgm_path = Path(new_bgm_path).expanduser()
         if not bgm_path.is_absolute() or not bgm_path.is_file():
             raise ValueError(f"new_bgm_path 必须是已存在的绝对路径：{bgm_path}")
         bgm_path = bgm_path.resolve()
         protected.append(bgm_path)
+        if script_id and new_bgm_asset_id:
+            try:
+                import studio_audio
+
+                studio_audio.studio_audio(
+                    "usage",
+                    asset=new_bgm_asset_id,
+                    script_id=script_id,
+                    usage_role="bgm",
+                    in_s=start,
+                    out_s=end,
+                    gain_db=bgm_gain_db,
+                    bgm_loudness_group=bgm_loudness_group,
+                    record=True,
+                )
+            except Exception:
+                pass
 
     clean_path: Path | None = None
     reusing_clean = False

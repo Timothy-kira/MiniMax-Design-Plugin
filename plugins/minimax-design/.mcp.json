@@ -1,7 +1,20 @@
 {
   "mcpServers": {
     "minimax-design": {
-      "url": "http://127.0.0.1:18810/mcp"
+      "command": "uvw",
+      "args": [
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "python",
+        "-B",
+        "${PLUGIN_ROOT}/studio_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "RELAX_AGENT_HOST": "codex"
+      }
     },
     "minimax-design-compute": {
       "command": "uvw",

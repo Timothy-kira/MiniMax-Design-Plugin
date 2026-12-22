@@ -58,6 +58,7 @@ H3_SCHEDULER_ENUM = [
     "simple", "beta", "normal", "sgm_uniform", "karras", "exponential", "ddim_uniform", "linear_quadratic",
 ]
 COMPONENT_KIND_ENUM = ["weight", "custom_node", "workflow", "engine"]
+QUALITY_MODE_ENUM = ["high", "master", "balanced"]
 
 
 def mapping(value):
@@ -90,7 +91,7 @@ expose("configure_runtime", lazy("controller", "configure_runtime", "colab"), "R
         "cache_dir": STR, "drive_cache_relative": STR, "wheelhouse": STR, "offline": BOOL, "asset_workers": INT,
         "download_streams": INT, "preview_method": {"type": "string", "enum": ["none", "latent2rgb", "taesd", "auto"]},
         "hf_token_env": STR, "review_timeout_seconds": INT, "comfy_options": DICT,
-        "design_executable": STR, "queue_hook": QUEUE_HOOK})
+        "queue_hook": QUEUE_HOOK})
 expose("colab_accounts", lazy("controller", "account", "colab"), "List, add, sign in, verify, select, rename or remove saved Colab accounts, or read usage. Use ADC file paths only; auth returns the official interactive sign-in command.",
        {"action": {"type": "string", "enum": ["list", "add", "auth", "verify", "use", "rename", "remove", "usage"]},
         "name": STR, "new_name": STR, "expected_email": STR, "credential_file": STR, "config_path": STR,
@@ -165,14 +166,20 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
                 "width": INT, "height": INT,
                 "priority": {"type": "string", "enum": ["normal", "front"]},
                 "references": mapping(STR),
-                "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
-                                              "required": ["project_id", "version_id"], "additionalProperties": False}),
+        "vault_references": mapping(STR),
+        "from_prompt_binding": STR,
+        "vault_project_id": STR,
+        "vault_script_id": STR,
+                "vault_references": mapping(STR),
             },
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
         "gpus": {"type": "array", "items": {"type": "string", "enum": GPU_MEMORY_ENUM}},
         "variant": STR, "loras": mapping(NUM), "references": mapping(STR),
-        "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
-                                      "required": ["project_id", "version_id"], "additionalProperties": False}),
+        "vault_references": mapping(STR),
+        "from_prompt_binding": STR,
+        "vault_project_id": STR,
+        "vault_script_id": STR,
+        "vault_collection_id": STR,
         "bindings": DICT, "steps": INT,
         "sampler": {"type": "string", "enum": H3_SAMPLER_ENUM},
         "scheduler": {"type": "string", "enum": H3_SCHEDULER_ENUM},
@@ -274,23 +281,9 @@ expose("control_video_queue", lazy("controller", "control_video_queue", "colab")
        ["job_id", "action"])
 expose("retry_cleanup", lazy("controller", "retry_cleanup", "colab"), "Recover and release the exact owned session from an unresolved or interrupted job.",
        {"job_id": STR}, ["job_id"])
-expose("design_projects", lazy("design_bridge", "list_projects", "design"), "Read the local MiniMax Design project list.")
-expose("ensure_design", lazy("design_bridge", "ensure_design", "design"),
-       "Start the installed local MiniMax Design app when needed, wait for its MCP, verify list_projects, and optionally open/switch to a target project by project_id or project_name.",
-       {"project_id": STR, "project_name": STR})
-expose("list_task_handoffs", lazy("design_bridge", "list_handoffs", "design"),
-       "Find recent Design handoffs and Colab jobs from any MCP client using the same local state directory.",
+expose("list_task_handoffs", lazy("handoffs", "list_handoffs", "colab"),
+       "Find recent local Colab jobs from any MCP client using the same local state directory.",
        {"limit": INT})
-expose("design_asset_search", lazy("design_bridge", "design_asset_search", "design"),
-       "Search compositions and their member names in one Design project. Keep filters unchanged when following nextCursor.",
-       {"project_id": STR, "text": STR, "type": STR, "attributes": mapping(STR),
-        "lifecycle": {"type": "array", "items": {"enum": ["active", "archived", "deleted"]}},
-        "order": {"type": "object", "properties": {"by": {"enum": ["createdAt", "updatedAt", "position"]},
-                  "direction": {"enum": ["asc", "desc"]}}, "required": ["by", "direction"]},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR}, ["project_id"])
-expose("design_asset_members", lazy("design_bridge", "design_asset_members", "design"),
-       "Read composition members in one project, batching native reads, following member cursors and preserving per-item results in input order.",
-       {"project_id": STR, "composition_ids": TEXT_LIST}, ["project_id", "composition_ids"])
 expose("probe_edit_media", lazy("media_tools", "probe_edit_media", "edit"),
        "Read a local media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
        "without modifying it. Accepts an absolute path. Uses PyAV when ffprobe is unavailable.",
@@ -320,50 +313,26 @@ expose("export_video_screenshots", lazy("media_tools", "export_video_screenshots
        "Export native-resolution lossless PNG screenshots from a local video. Provide either zero-based original "
        "frame numbers or seconds from the first displayed picture. Frames export directly; times return neighboring "
        "candidates with original frame numbers and presentation times for visual review; select a frame and call again. "
-       "Default 8-bit PNG is lossless after quantization; 16-bit is available on request. Verified D-Log uses its Rec.709 LUT by default; "
-       "set auto_dlog=false to keep recorded color, or supply a matching absolute dlog_lut. "
-       "Set accurate_preview=true to apply the LUT at original resolution before resizing candidates.",
+       "Default 8-bit PNG is lossless after quantization; 16-bit is available on request.",
        {"source": STR, "directory": STR,
         "frames": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
         "times": {"type": "array", "minItems": 1, "items": {"type": "number", "minimum": 0}},
-        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT,
-        "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840}, "accurate_preview": BOOL,
+        "fingerprint": FINGERPRINT,
+        "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840},
         "bit_depth": {"type": "integer", "enum": [8, 16]}}, ["source", "directory"])
-expose("preview_rough_cut", lazy("media_tools", "preview_rough_cut", "edit"),
-       "Export every original presentation frame in two windows around approximate cut points in seconds. "
-       "Default window is ±0.2 s per point. Writes frame images, contact sheets and a source-bound review receipt "
-       "to a separate local edit directory. Show the frames to the user for selection. Verified DJI Pocket 4 D-Log "
-       "uses the installed official LUT automatically. The optional dlog_lut specifies a matching LUT explicitly; "
-       "the confirmed export reuses the exact LUT bound during preview. Set accurate_preview=true to grade "
-       "before resizing the preview frames, or auto_dlog=false to retain recorded color.",
-       {"source": STR, "edit_directory": STR, "start": NUM, "end": NUM,
-        "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 2},
-        "width": {"type": "integer", "minimum": 64, "maximum": 1920},
-        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT, "accurate_preview": BOOL},
-       ["source", "edit_directory", "start", "end"])
-expose("probe_edit_color", lazy("media_tools", "probe_edit_color", "edit"),
-       "Read the original file's capture color mode. Recognizes verified DJI Pocket 4 firmware and its metadata "
-       "signatures; unverified files return unknown. Does not edit or export media.",
-       {"source": STR}, ["source"])
 expose("render_edit_segment", lazy("media_tools", "render_edit_segment", "edit"),
-       "Render one silent picture segment from an original before assembling a mixed edit. "
-       "Automatically restore verified D-Log with the matched local LUT before encoding; normal, unknown, "
-       "and previously rendered sources keep their color. Set auto_dlog=false to preserve the recording color "
-       "or pass an explicit matching .cube for other confirmed Log sources. Mix the original audio separately.",
+       "Render one silent picture segment from a local source with SSIM/PSNR-gated high-fidelity encoding "
+       "(default quality_mode='high'; also supports 'master' and 'balanced') and preserved color signaling.",
        {"source": STR, "output": STR, "start": NUM, "duration": NUM, "cache": STR, "encoder": STR,
-        "dlog_lut": STR, "auto_dlog": BOOL, "fingerprint": FINGERPRINT}, ["source", "output"])
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
+        "fingerprint": FINGERPRINT}, ["source", "output"])
 expose("concat_edit_videos", lazy("media_tools", "concat_edit_videos", "edit"),
        "Join two or more local MP4 clips with zero re-encoding when compatible, or automatically re-encode ONLY "
        "mismatched clip(s) (e.g. different H.264 profile/level/SPS-PPS or invalid color=0 tags) to match the untouched "
-       "anchor clip while preventing file-size bloat and verifying total decoded frames.",
-       {"sources": TEXT_LIST, "output": STR, "anchor_index": INT, "encoder": STR},
+       "anchor clip with high visual fidelity and verified total decoded frames.",
+       {"sources": TEXT_LIST, "output": STR, "anchor_index": INT, "encoder": STR,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["sources", "output"])
-expose("confirm_rough_cut", lazy("media_tools", "confirm_rough_cut", "edit"),
-       "After the user selects frame numbers from both rough-cut review windows, record their exact request "
-       "and render a new local MP4 with the original audio. Both selected frames are retained. "
-       "Writes an edit project bound to the original SHA-256.",
-       {"receipt": STR, "start_frame": INT, "end_frame": INT, "user_request": STR, "fingerprint": FINGERPRINT},
-       ["receipt", "start_frame", "end_frame", "user_request"])
 expose("upsert_audio_assets", lazy("audio_library", "upsert_audio_assets", "edit"),
        "Register existing local BGM and sound effects in an edit-audio-library.json file. "
        "Each asset needs an absolute path and kind (bgm or sfx), with optional title, artist, origin, tags and absolute stream index. "
@@ -433,50 +402,19 @@ expose("approve_subtitle_export", lazy("editorial_tools", "approve_subtitle_expo
         "music_icon": MUSIC_ICON},
        ["source", "ass", "user_request", "output"])
 expose("burn_approved_subtitles", lazy("editorial_tools", "burn_approved_subtitles", "edit"),
-       "Verify the approved ASS, source and optional music icon, then burn the approved overlays into a new MP4.",
-       {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT},
+       "Verify the approved ASS, source and optional music icon, then burn the approved overlays into a new MP4 "
+       "using transparent 2x supersampled subtitle compositing (preserving untouched source pixels) and high-fidelity encoding.",
+       {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "approval", "output"])
 expose("export_edit_subtitles", lazy("media_tools", "export_subtitles", "edit"),
-       "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles. "
-       "Keep the original audio stream and record the request separately from exact-text approval. "
-       "An optional standalone music note can appear during multiple windows without a song title.",
+       "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles using transparent 2x "
+       "supersampled subtitle compositing and high-fidelity encoding. Keep the original audio stream and record the "
+       "request separately from exact-text approval. An optional standalone music note can appear during multiple windows.",
        {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT,
-        "music_icon": MUSIC_ICON},
+        "music_icon": MUSIC_ICON, "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "output", "user_request"])
 
-expose("scan_device_media", lazy("device_import", "scan_device_media", "device"),
-       "Read an explicit mounted camera, card or media directory. List supported originals, sizes, "
-       "and date totals before choosing what to import. Pass dates as YYYY-MM-DD to narrow results. "
-       "Does not copy or modify media.",
-       {"source": STR, "dates": TEXT_LIST}, ["source"])
-expose("import_device_media", lazy("device_import", "import_device_media", "device"),
-       "Copy original media from an explicit mounted camera, card or media folder to a local project folder. "
-       "Recursively find media and skip exact copies already in the destination or imported earlier in the batch. "
-       "Specify a device label to group under destination/device/原片/YYYY-MM-DD and create a sibling 剪辑 directory. "
-       "Uses the DJI filename recording date when available and last modified date otherwise. "
-       "Supply dates in YYYY-MM-DD format to copy only the chosen dates. "
-       "Pass allowed_paths from the scan result to import an exact selection. Set pipeline=true to overlap I/O. "
-       "Use an MCP progress token to receive per-file updates. Returns local paths and leaves originals intact.",
-       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
-        "pipeline": BOOL}, ["source", "destination"])
-expose("start_device_import", lazy("device_import_jobs", "start_device_import", "device"),
-       "Start a detached, resumable local copy from a mounted camera, card or media directory. "
-       "Returns a job ID immediately. Defaults to a bounded transfer pipeline. "
-       "Use device_import_status for progress; the job survives the MCP connection ending.",
-       {"source": STR, "destination": STR, "device": STR, "dates": TEXT_LIST, "allowed_paths": TEXT_LIST,
-        "pipeline": BOOL}, ["source", "destination"])
-expose("device_import_status", lazy("device_import_jobs", "device_import_status", "device"),
-       "Read a local import's durable progress and events. Pass the previous next_cursor as since to read newer events.",
-       {"job_id": STR, "since": {"type": "integer", "minimum": 0}}, ["job_id"])
-expose("cancel_device_import", lazy("device_import_jobs", "cancel_device_import", "device"),
-       "Request a local device import to stop. Verified files already published are kept for resume.",
-       {"job_id": STR}, ["job_id"])
-expose("resume_device_import", lazy("device_import_jobs", "resume_device_import", "device"),
-       "Continue a cancelled, failed or interrupted local import using its saved selection and verified file receipts.",
-       {"job_id": STR}, ["job_id"])
-expose("remove_device_import_job", lazy("device_import_jobs", "remove_device_import_job", "device"),
-       "Remove the local control state of a terminal device import. Published media is kept.",
-       {"job_id": STR}, ["job_id"])
 expose("find_local_assets", lazy("local_assets", "search", "edit"),
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "
        "Use scanned_at/refresh_recommended to assess freshness. Raise scan budgets for large roots or select a subfolder. "
@@ -487,38 +425,6 @@ expose("find_local_assets", lazy("local_assets", "search", "edit"),
 expose("clear_local_asset_index", lazy("local_assets", "clear_index", "edit"),
        "Reclaim the plugin's rebuildable local index for one directory. Original assets stay in place. "
        "The next search without a cursor rebuilds the inventory.", {"root": STR}, ["root"])
-expose("find_design_tasks", lazy("design_bridge", "project_tasks", "design"),
-       "Read tasks in one Design project; pass nextCursor unchanged with the same filters.",
-       {"project_id": STR, "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "cursor": STR,
-        "status": {"type": "array", "items": {"enum": ["accepted", "running", "waiting_user", "unknown",
-                                                     "completed", "failed", "cancelled"]}},
-        "operation": {"type": "array", "items": {"enum": ["generate_image", "generate_video",
-                                                          "generate_speech", "generate_music"]}},
-        "resource_id": STR, "composition_id": STR}, ["project_id"])
-expose("continue_design_task", lazy("design_bridge", "continue_task", "design"),
-       "Record the original project and task IDs for handoff, then inspect the same task and its recovery actions. Set wait for one provider wait on that task.",
-       {"project_id": STR, "task_id": STR, "wait": BOOL}, ["project_id", "task_id"])
-expose("recover_design_task", lazy("design_bridge", "recover_design_task", "design"),
-       "Verify and record one exact Design task by ID or by the original session plus tool call or user message. Return ambiguous candidates without recording them.",
-       {"project_id": STR, "task_id": STR, "session_id": STR, "tool_use_id": STR, "user_message_id": STR},
-       ["project_id"])
-expose("place_design_asset", lazy("design_bridge", "place_design_asset", "design"),
-       "Place a confirmed current Design asset version in an existing composition by reference, without copying its file. "
-       "Retry an unknown result with the same arguments.",
-       {"project_id": STR, "composition_id": STR, "version_id": STR, "role": STR},
-       ["project_id", "composition_id", "version_id", "role"])
-expose("read_design_workflow", lazy("design_bridge", "read_workflow", "design"), "Read a real Design ComfyUI node's draft and model preflight.",
-       {"project_id": STR, "source_node_id": STR}, ["project_id", "source_node_id"])
-expose("deliver_video_to_design", lazy("design_bridge", "deliver_video", "design"), "Import a verified MP4 up to 50 MiB into Design. Supply segment_id when importing a specific batch segment.",
-       {"job_id": STR, "project_id": STR, "composition_id": STR, "name": STR, "segment_id": STR},
-       ["job_id", "project_id", "composition_id", "name"])
-expose("deliver_asset_to_design", lazy("design_bridge", "deliver_asset_to_design", "design"),
-       "Import one or more local images, audio or video files (up to 50 MiB each) into a Design project and optional "
-       "canvas composition. Automatically wakes Design, opens closed projects (avoiding PROJECT_NOT_OPEN), fixes "
-       "mismatched image extensions from magic bytes, and cleans up staging copies after verified read-back.",
-       {"project_id": STR, "paths": TEXT_LIST, "composition_id": STR, "composition_name": STR,
-        "role": STR, "names": TEXT_LIST},
-       ["project_id", "paths"])
 expose("audio_separation_status", lazy("audio_separation", "audio_separation_status", "audio"),
        "Read-only cross-platform probe for both fast (UVR-MDX-NET) and high-quality (Bandit-v2 DnR v3 + BS-RoFormer) "
        "audio separation readiness: Python interpreter, dependencies, model integrity, honest active accelerator backend "
@@ -566,7 +472,7 @@ expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio
         "provider": {"type": "string", "enum": ["auto", "cpu", "cuda", "dml", "coreml", "rocm", "openvino"]},
         "num_threads": INT, "chunk_seconds": NUM, "overlap_seconds": NUM, "model_path": STR,
         "sfx_gain": NUM, "harmonic_weight": NUM, "crossfade_seconds": NUM,
-        "new_bgm_path": STR, "bgm_gain_db": NUM, "voice_gain_db": NUM,
+        "new_bgm_path": STR, "new_bgm_asset_id": STR, "script_id": STR, "bgm_gain_db": NUM, "voice_gain_db": NUM,
         "bgm_start": NUM, "bgm_fade_in": NUM, "bgm_fade_out": NUM,
         "bgm_loop": BOOL, "bgm_region_only": BOOL,
         "auto_align_bgm": BOOL, "bgm_headroom_db": NUM,

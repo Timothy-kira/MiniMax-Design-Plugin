@@ -2,6 +2,18 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 原生 Studio Vault 知识图谱/开放剪辑音效库/类 Git 成片账本、彻底剥离外部客户端与视觉无损本地导出（0.4.0）
+
+- **彻底脱离外部 MiniMax Design 桌面客户端 & 精简剥离 3 块非核心功能**：
+  - 彻底删除 `127.0.0.1:18810`、`design_bridge.py`、`doubao_design_server.py` 及 11 个旧 Design 代理工具；剥离并删除按设备/日期扫描导入（7 工具）、绑定原片逐帧粗剪（2 工具）与 Pocket 4 D-Log 自动识别/LUT 还原（`probe_edit_color` 及全链路 LUT 代码），`minimax-design-compute` 净减 **21 个冗余工具** 与 **11 个旧文件**。
+  - 提供纯静态离线迁移工具 `studio_project(action="import_design_folder", folder_path=...)` 读取历史 Design 本地 `store/` 目录，零外部客户端依赖。
+- **全新原生 STDIO 服务 `studio_server.py` 原地取代 `minimax-design` / `design-app`（共享 SQLite WAL）**：
+  - **宇宙/剧本/实体/多对关系图谱与跨剧本复用（`asset_vault.py`）**：三层复用空间 + 正交 4 维分类（`asset_tier` × `kind` × `category` × `reuse_scope`）+ 不可变版本链与血缘 DAG + `origin` 母资产保护 + 跨平台零拷贝参考/CoW 快照 + `studio_relation`（双视角态度、信息差、群组 `between` 矩阵、1–2 跳 `network` 与 `timeline`）+ FTS5 Trigram 毫秒跨剧检索。
+  - **开放可扩展的剪辑用 SFX / BGM / 环境底噪 / 声纹库（`studio_audio.py`）**：与 `audio-separation` 分离分轨彻底隔离；支持任意自定义 SFX 分类与 `trigger_actions`、自动解析旁侧 `音效来源.txt`（作者/URL/协议）、BGM 同曲多版本聚合自动优选完整无损版并预警试听、高潮标点 `add_cue`、跨剧防撞歌 `check_reuse` 与 `process_audio_bgm(new_bgm_asset_id=...)` 直取。
+  - **无缝衔接 `edit-project.json` 的类 Git 轻量剪辑账本与可重复挂起清理（`studio_deliverables.py`）**：100% 兼容 `edit-project.json` 与 `align_edit_timeline`，支持无损导入历史 `edit-project-A..O.json` 形成连续 Commit 链并收口至 `.edit-ledger/ledger.json`；支持单/多成片绑定、**无限次可重复挂起（`defer`）且当前窗口不再打扰**、跨窗口/跨 Agent 主动感知与 4 重防误删安全清理。
+- **彻底根治本地剪辑视频导出暗中降质（默认 `quality_mode="high"`）**：
+  - 校准器升级至 `SCHEMA = 4` 并内置 FFmpeg `ssim` / `psnr` 画质门禁（淘汰低质硬件路线）；默认 `high` 视觉无损档移除窄 VBV 扼喉并开放 `master`（10-bit 保留）/ `balanced`，修复单声道 AAC 高码率截断（单声道 192k / 立体声 320k）；透明 2× 超采样字幕叠加（`unpremultiply` + `overlay=format=yuv420:alpha=straight`）保持字幕外像素 `SSIM = 1.0 / PSNR = ∞`，全链路 `setparams` 写入完整 BT.709 / 源色彩标签并输出 `quality_report`。
+
 ## ComfyUI 深度能力、模块化可组合模型卡、音频分轨持久化缓存、视频画质与零 CLT 开箱安装（0.3.0）
 
 - **ComfyUI 完整原生能力深度释放（缓存复用、实时预览、全节点参数与高速下载）**：

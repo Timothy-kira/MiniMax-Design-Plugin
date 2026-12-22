@@ -13,7 +13,7 @@ description: 用于短剧灵感讨论、写剧本与改剧本，衔接 Markdown 
 
 ### 剧本创作与改稿
 
-- **人物关系与剧情走向。** 先读用户已标注的人物关系、剧情走向和已确认的前后场。写新场时，在剧本备注里用一两句标出「人物关系」「本场走向」：两人此刻怎样看待彼此，谁知道或误解了什么，哪件事让谁从什么状态走到什么状态。保留已定的暧昧、误会或悬念。局部改稿只复核受影响的场次。
+- **剧本、人物关系与跨窗口成片核对。** 开写新剧本、切换集数或新开窗口前，先查 `studio_deliverable(action="pending", window_id=...)`（或读取 `studio_script(action="list")` 附带的 `pending_final_sessions`）：若有未定稿剪辑会话，先温和询问用户定稿清理还是本次挂起（`action="defer"` 支持无限次挂起且当前窗口不再打扰）。同时用 `studio_script(action="overview", script_id=...)` 和 `studio_relation(action="between", entities=[...])` 拉取已记录的多对人物关系、双视角态度、信息差与可跨剧复用的场景/角色母版。写新场时，在剧本备注里标出「人物关系」「本场走向」，保留已定的暧昧、误会或悬念。局部改稿只复核受影响的场次。
 - **从动机写表演。** 先问角色此刻想得到、掩饰或弄明白什么，再选能让观众看懂的动作、表情和台词语气。比如角色原想让对方讨厌自己，却发现自己总在想对方，他问出口时可以带着连自己都吓一跳的怀疑。编剧备注留在剧本层；拆分镜时只写可见的反应、可听的语气和已确定的对白或心声。
 - **让最后一拍承担收尾。** 根据本场的情绪落点和下一场的开头选择最后一个画面或声音。比如角色犹豫后发出一句难以启齿的问题，消息气泡出现就能收住。交稿前连看相邻场的结尾，避免习惯性追加「切黑」。用户指定切黑，或黑场本身有明确的叙事作用时使用。
 
@@ -75,4 +75,4 @@ description: 用于短剧灵感讨论、写剧本与改剧本，衔接 Markdown 
 - **白模高速引擎与一步联络表。** 制作或更新白模时，直接使用本技能内置的 [blockout_primitives.py](scripts/blockout_primitives.py) 与 [blockout_engine.py](scripts/blockout_engine.py)（详见 [白模预演引擎指南](references/blockout-engine.md)），不再翻找历史项目拷贝旧基座或手写拼图脚本。静态环境一次上传 GPU、动态角色/粒子走 GPU 实例化、多点辉光与 Y 轴翻转迁入着色器、HUD 与小地图复用缓存底图；检查帧用 `render_contact_sheet(..., max_side=1800)` 内存直出单张 `≤ 1800px` JPEG 联络表并结合 `framing` 构图与深度遮挡诊断快速校准；正式出片用 `render_video(..., shots=..., shot_signature_fn=...)` 开启按镜头增量缓存、边渲边出验证图及 `-f concat -c copy` 局部无损拼接。
 - **白模中间产物自动清理。** 确认成片验证联络表后，自动运行 `blockout_engine.py clean <白模目录>`（或 `finalize=True`）清理 `.blockout_cache/`、`检查帧/`、草稿及验证联络表、`.asset_check_*.jpg` 与临时渲染文件，保留成片 `*.mp4`、白模脚本 `*.py`、剧本/提示词 `.md`、`.assets.json` 与 `.doc-revisions/`，并报告清理结果。
 - **剧本/提示词版本记录、素材绑定与场次顺序。** 写完或修订剧本 `.md` 后调用 `prompt_asset_bindings(action="snapshot", doc_kind="script", summary=...)` 留痕；写完或修订分镜提示词 `.md` 后立即调用 `prompt_asset_bindings(action="bind", prompt_path=..., assets=[...], summary=...)` 生成/更新 `<提示词>.assets.json` 与 `.doc-revisions/` 快照（替代旧稿时传 `supersede_paths`）。不再使用的旧版用 `action="mark", lifecycle="discarded"` 打标，防止跨 Agent 误选；查版本史与改动用 `history` / `diff`；同集多场或单场拆为多段 15s/30s 时用 `action="sequence"` 维护 `prompt-sequence.json` 并自动回写各段的 `prev_path`/`next_path`。核对多张参考图时直接用 `prompt_asset_bindings(action="pack", ...)` 或 `blockout_engine.py pack-images`。
-- **拆解录屏/高帧率参考视频。** 复刻参考视频抽帧前先看 `probe_edit_media` 返回的真实 `fps` 与 `is_vfr`，一律用 `fast_media.py frames ... --time` / `--window` 按秒数精确取帧，绝不按 25 fps 手算帧号。把本地参考图导入 Design 画布时直接调用 `deliver_asset_to_design`（自动唤醒并打开未在界面打开的目标项目，不会因 `PROJECT_NOT_OPEN` 中断）。
+- **拆解录屏/高帧率参考视频。** 复刻参考视频抽帧前先看 `probe_edit_media` 返回的真实 `fps` 与 `is_vfr`，一律用 `fast_media.py frames ... --time` / `--window` 按秒数精确取帧，绝不按 25 fps 手算帧号。把本地参考图归档入库时直接调用 `studio_asset(action="register", ...)`（原地零拷贝登记，无需打开外部画布客户端）。

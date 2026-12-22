@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import controller
-import design_bridge
+import handoffs
 import model_cards
 import server
 import tool_registry
@@ -34,10 +34,9 @@ class LocalStatusIOTests(unittest.TestCase):
         invalid.parent.mkdir()
         invalid.write_text("{")
         missing.mkdir()
-        controller.save(self.root / "design-task-handoffs" / "bad.json", [])
-        items = design_bridge.list_handoffs()["items"]
-        self.assertEqual(len(items), 3)
-        self.assertEqual(len([row for row in items if "error" in row]), 2)
+        items = handoffs.list_handoffs()["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(len([row for row in items if "error" in row]), 1)
         self.assertIn({"provider": "colab", "task_id": valid.parent.name,
                        "status": "completed", "runtime_released": None}, items)
         with self.assertRaisesRegex(ValueError, invalid.parent.name):

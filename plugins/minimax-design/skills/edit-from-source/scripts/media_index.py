@@ -12,7 +12,6 @@ import zlib
 
 SAMPLE_BYTES = 64 * 1024
 PROJECT_INDEX = ".mm-index"
-GRADED_FRAME_PATTERN = r"g-[a-f0-9]{24}\.pngc"
 FINGERPRINTS = ("strict", "trusted-local")
 
 
@@ -271,69 +270,6 @@ def digest(path, cache=None, policy="strict"):
             raise ValueError("Source changed while its content was being hashed")
         _write_record(record, {"signature": signature, "sha256": full})
         return full
-
-
-def prime_digest(path, sha256, *, expected_stat):
-    """Store a complete digest already proven by the importer for this published file."""
-    path = Path(path).resolve(strict=True)
-    cache = source_cache(path)
-    if cache is None or not _is_digest(sha256):
-        return
-    with path.open("rb") as stream:
-        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
-        if stamp[:4] != _identity(expected_stat) or not stamp[1] or not stamp[-1]:
-            return
-        signature = _signature(stream, stamp)
-        if source_stamp(path) == stamp:
-            _write_record(cache / ("d-" + _key(path)[:24] + ".json"),
-                          {"signature": signature, "sha256": sha256})
-
-
-def cached_capture(source, cache=None, source_digest=None):
-    from dji_capture_color import detect_capture_color
-
-    source = Path(source).expanduser()
-    if not source.is_absolute() or not source.is_file():
-        raise ValueError("Provide an absolute path to a local recording file")
-    source = source.resolve(strict=True)
-    def probe():
-        try:
-            return detect_capture_color(source)
-        except ImportError:
-            return {"source": str(source), "profile": "unknown", "model": None, "firmware": None,
-                    "evidence": {"reason": "pyav_unavailable"}}
-
-    if cache is None:
-        return probe()
-    with source.open("rb") as stream:
-        stamp = _file_stamp(stream, os.fstat(stream.fileno()))
-        if not stamp[1] or not stamp[-1]:
-            return probe()
-        signature = _signature(stream, stamp)
-    # Bump when packet interpretation changes. The proof is valid across the
-    # host interpreters and does not require loading PyAV again on a warm read.
-    version = 1
-    record = Path(cache) / ("c-" + _key(source)[:24] + ".json")
-    saved = _read_record(record)
-    capture = saved.get("capture")
-    reusable = (
-        saved.get("signature") == signature and saved.get("version") == version
-        and isinstance(capture, dict) and capture.get("source") == str(source)
-        and capture.get("profile") in {"unknown", "normal", "d-log", "hlg", "d-log-m"}
-        and {"model", "firmware", "evidence"} <= capture.keys()
-        and isinstance(capture["evidence"], dict)
-        and (source_digest is None or saved.get("sha256") == source_digest)
-    )
-    if not reusable:
-        capture = probe()
-    if source_stamp(source) != stamp:
-        raise ValueError("Source changed while its capture color was checked")
-    if capture["evidence"]["reason"] in {"pyav_unavailable", "packet_read_failed"}:
-        return capture
-    if not reusable or (source_digest and not saved.get("sha256")):
-        _write_record(record, {"signature": signature, "version": version, "capture": capture,
-                               "sha256": source_digest})
-    return capture
 
 
 def cached_metadata(source, probe_fn, cache=None):

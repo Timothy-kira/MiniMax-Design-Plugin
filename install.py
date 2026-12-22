@@ -149,15 +149,20 @@ def main():
                          "Use --all-hosts to update that source from a release.")
     manifest = root / "plugins/minimax-design/.mcp.json"
     config = json.loads(manifest.read_text(encoding="utf-8"))
-    server = config["mcpServers"]["minimax-design-compute"]
     if args.dry_run:
         print(f"Codex would install {PLUGIN_ID} from {root} using {command}.")
         print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))
         return
-    changed = ensure_platform_mcp_args(server)
-    if server["command"] != command:
-        server["command"] = command
-        changed = True
+    changed = False
+    for srv_name in ("minimax-design", "minimax-design-compute"):
+        srv = config.get("mcpServers", {}).get(srv_name)
+        if not isinstance(srv, dict) or "command" not in srv:
+            continue
+        if ensure_platform_mcp_args(srv):
+            changed = True
+        if srv["command"] != command:
+            srv["command"] = command
+            changed = True
     if changed:
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     activate_codex(root, registered)

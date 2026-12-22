@@ -10,7 +10,7 @@ import stat
 import tempfile
 
 
-from media_index import GRADED_FRAME_PATTERN, PROJECT_INDEX
+from media_index import PROJECT_INDEX
 
 
 RECEIPT = ".episode-cleanup.json"
@@ -224,8 +224,7 @@ def generated_indexes(root):
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
         return set()
     return {path for path in cache.iterdir() if re.fullmatch(
-        r"(?:f-[a-f0-9]{24}\.pts\.z|frames-[a-f0-9]{64}\.(?:pts\.z|json)|source-[a-f0-9]{64}\.json)"
-        + "|" + GRADED_FRAME_PATTERN,
+        r"(?:f-[a-f0-9]{24}\.pts\.z|frames-[a-f0-9]{64}\.(?:pts\.z|json)|source-[a-f0-9]{64}\.json)",
         path.name,
     ) and path.is_file() and not path.is_symlink()}
 

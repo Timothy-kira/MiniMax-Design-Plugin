@@ -213,13 +213,13 @@ def _normalize_tag_and_slot(entry: dict[str, Any], next_slot: dict[str, int]) ->
     return kind, slot, tag
 
 
-def _try_resolve_design_path(project_id: str | None, version_id: str | None) -> str | None:
-    if not (isinstance(project_id, str) and project_id.strip() and isinstance(version_id, str) and version_id.strip()):
+def _try_resolve_vault_path(asset_id: str | None, version_id: str | None) -> str | None:
+    if not (isinstance(asset_id, str) and asset_id.strip()) and not (isinstance(version_id, str) and version_id.strip()):
         return None
     try:
-        import design_bridge
+        import asset_vault
 
-        return design_bridge.version_file(project_id.strip(), version_id.strip())
+        return asset_vault.resolve_asset_file_path(asset_id=asset_id, version_id=version_id)
     except Exception:
         return None
 
@@ -737,11 +737,11 @@ def bind_prompt_assets(
         else:
             role = role.strip()
 
-        design_pid = raw.get("design_project_id") or project_id
+        asset_id = raw.get("asset_id")
         version_id = raw.get("version_id")
         resolved_path = _normalize_asset_path(raw.get("path"))
-        if not resolved_path and design_pid and version_id:
-            resolved_path = _normalize_asset_path(_try_resolve_design_path(design_pid, version_id))
+        if not resolved_path and (asset_id or version_id):
+            resolved_path = _normalize_asset_path(_try_resolve_vault_path(asset_id, version_id))
 
         record: dict[str, Any] = {
             "slot": slot,
@@ -752,6 +752,10 @@ def bind_prompt_assets(
         for opt_key in (
             "character",
             "asset_name",
+            "asset_id",
+            "entity_id",
+            "vault_project_id",
+            "script_id",
             "design_project_id",
             "design_project_name",
             "composition_id",
@@ -835,6 +839,24 @@ def bind_prompt_assets(
 
     sync = _sync_summary(prompt_tags, [a["tag"] for a in normalized])
     missing_files = [a["tag"] for a in normalized if not a.get("path") or not Path(a["path"]).is_file()]
+    vault_sync: dict[str, Any] = {}
+    try:
+        import asset_vault
+
+        slots_for_vault = [
+            {
+                "tag": a["tag"],
+                "path": a.get("path"),
+                "sha256": a.get("sha256"),
+                "vault_asset_id": a.get("asset_id"),
+                "vault_version_id": a.get("version_id"),
+            }
+            for a in normalized
+        ]
+        vault_sync = asset_vault.sync_prompt_links(str(prompt_md), slots_for_vault, register_missing=False)
+    except Exception:
+        vault_sync = {}
+    outdated_assets = vault_sync.get("outdated_assets") or []
     return {
         "status": "bound" if (sync["in_sync"] and not missing_files) else "bound_with_warnings",
         "doc_kind": kind_doc,
@@ -848,6 +870,7 @@ def bind_prompt_assets(
         "asset_count": len(normalized),
         "missing_files": missing_files,
         "sync_check": sync,
+        **({"outdated_assets": outdated_assets} if outdated_assets else {}),
         **({"superseded": superseded_results} if superseded_results else {}),
         "manifest": doc,
     }
@@ -931,6 +954,32 @@ def get_prompt_assets(prompt_path: str, *, verify_hash: bool = False) -> dict[st
         target = doc.get("superseded_by") or "a newer version"
         warning = f"DO NOT USE: This prompt version has been superseded by {target}."
 
+    outdated_assets: list[dict[str, Any]] = []
+    if any(a.get("asset_id") or a.get("version_id") for a in enriched_assets):
+        try:
+            import asset_vault
+
+            with asset_vault.connect() as conn:
+                for a in enriched_assets:
+                    aid, vid = a.get("asset_id"), a.get("version_id")
+                    if not aid:
+                        continue
+                    cur = conn.execute(
+                        "SELECT a.current_version_id, v.version_no, v.path FROM assets a "
+                        "JOIN asset_versions v ON v.id = a.current_version_id WHERE a.id = ?",
+                        (aid,),
+                    ).fetchone()
+                    if cur and vid and cur[0] != vid:
+                        old = conn.execute("SELECT version_no FROM asset_versions WHERE id = ?", (vid,)).fetchone()
+                        outdated_assets.append({
+                            "tag": a.get("tag"),
+                            "asset_id": aid,
+                            "bound_version": f"v{old[0]}" if old else vid,
+                            "current_version": f"v{cur[1]}",
+                            "current_path": cur[2],
+                        })
+        except Exception:
+            outdated_assets = []
     revisions = doc.get("revisions") if isinstance(doc.get("revisions"), list) else []
     return {
         "status": status,
@@ -941,6 +990,7 @@ def get_prompt_assets(prompt_path: str, *, verify_hash: bool = False) -> dict[st
         "revision_count": len(revisions),
         **({"sequence": doc["sequence"]} if isinstance(doc.get("sequence"), dict) else {}),
         **({"warning": warning} if warning else {}),
+        **({"outdated_assets": outdated_assets} if outdated_assets else {}),
         **({"superseded_by": doc["superseded_by"]} if doc.get("superseded_by") else {}),
         **({"discard_reason": doc["discard_reason"]} if doc.get("discard_reason") else {}),
         "binding_path": str(binding_file),

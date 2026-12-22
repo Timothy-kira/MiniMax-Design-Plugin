@@ -6,8 +6,9 @@ import math
 from pathlib import Path
 import sys
 
-from fast_media import call, ffmpeg
+from fast_media import build_quality_report, call, ffmpeg, metadata
 from h3_edit_trim import (
+    COLOR_TAGS,
     FPS,
     FRAME_TICK,
     PICTURE_CODEC,
@@ -17,6 +18,7 @@ from h3_edit_trim import (
     probe_video,
     video_interval,
 )
+from media_acceleration import DEFAULT_QUALITY_MODE, probe_source_bitrate_bps
 
 
 AUDIO_RATE = 48000
@@ -308,7 +310,8 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
     if channels:
         filters.append("".join(f"[a{i}]" for i in range(count))
                        + f"concat=n={count}:v=0:a=1,asetpts=N/SR/TB[sound]")
-        audio_args = ["-map", "[sound]", "-c:a", "aac", "-b:a", "256k", "-ar", str(AUDIO_RATE), "-ac", str(channels)]
+        audio_bitrate = "192k" if channels == 1 else "320k"
+        audio_args = ["-map", "[sound]", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", str(AUDIO_RATE), "-ac", str(channels)]
     inputs = [value for segment in segments for value in ("-i", str(segment["source"]))]
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror", "-copyts", *inputs,
@@ -330,5 +333,15 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
         if abs(observed["audio_duration"] - frames * FRAME_TICK) > Fraction(1024, AUDIO_RATE):
             raise ValueError("The joined audio duration did not match the picture timeline")
         measure_audio_seams(output, joins, frames, channels)
+    src_bitrates = [
+        bps for bps in (probe_source_bitrate_bps(metadata(Path(s["source"])), Path(s["source"])) for s in segments)
+        if bps
+    ]
+    qrep = build_quality_report(
+        max(src_bitrates) if src_bitrates else None, output,
+        quality_mode=DEFAULT_QUALITY_MODE, encoder="libx264", route_id="libx264",
+        color_tags=list(COLOR_TAGS[2:]),
+    )
     return {**media_receipt(output, observed), "segments": spans, "seams": joins,
-            "audio": {"mode": "source_with_verified_handles" if crossfades else "source", "sample_rate": observed["sample_rate"]}}
+            "audio": {"mode": "source_with_verified_handles" if crossfades else "source", "sample_rate": observed["sample_rate"]},
+            "quality_report": qrep}

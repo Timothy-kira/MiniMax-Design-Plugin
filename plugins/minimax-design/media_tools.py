@@ -62,8 +62,6 @@ def media_python(required):
 
 def python_for(script, action=None):
     modules = ()
-    if script == "dji_capture_color.py":
-        return media_python(("av",))
     if script in {"burn_subtitles.py", "fast_media.py"}:
         ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
         ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
@@ -84,8 +82,6 @@ def python_for(script, action=None):
             modules = ("av",)
         if not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
             modules += ("imageio_ffmpeg",)
-    elif script == "rough_cut.py":
-        modules = ("av", "PIL")
     elif script == "locate_source_clip.py":
         modules = ("numpy",)
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
@@ -139,56 +135,26 @@ def probe_edit_media(source):
     return run_media_tool("fast_media.py", ["metadata", source])
 
 
-def probe_edit_color(source):
-    from media_index import cached_capture, source_cache
-
-    path = Path(source)
-    result = cached_capture(path, source_cache(path))
-    if result["evidence"]["reason"] != "pyav_unavailable":
-        return result
-    # The uv-managed MCP interpreter can lack extensions available in the local
-    # editing Python; keep that working without probing subprocesses on native hosts.
-    try:
-        python_for("dji_capture_color.py")
-    except ValueError:
-        return result
-    return run_media_tool("dji_capture_color.py", [source, "--source-cache"])
-
-
-def prime_import_digest(path, digest, *, expected_stat):
-    from media_index import prime_digest
-
-    try:
-        prime_digest(path, digest, expected_stat=expected_stat)
-    except OSError:
-        pass  # Optional local cache, after verified publication.
-
-
-
 def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
-                        dlog_lut=None, auto_dlog=True, fingerprint="strict"):
+                        quality_mode="high", fingerprint="strict"):
     if not (Path(source).is_absolute() and Path(output).is_absolute()):
         raise ValueError("Provide absolute source and output paths")
     args = ["segment", source, output, "--start", str(start), "--encoder", encoder,
-            "--fingerprint", fingerprint]
+            "--quality-mode", quality_mode, "--fingerprint", fingerprint]
     if duration is not None:
         args += ["--duration", str(duration)]
     if cache is not None:
         args += ["--cache", cache]
-    if dlog_lut is not None:
-        args += ["--dlog-lut", dlog_lut]
-    if not auto_dlog:
-        args.append("--no-auto-dlog")
     return run_media_tool("fast_media.py", args, timeout=600)
 
 
-def concat_edit_videos(sources, output, anchor_index=None, encoder="auto"):
+def concat_edit_videos(sources, output, anchor_index=None, encoder="auto", quality_mode="high"):
     """Join local MP4 clips with pure stream copy when compatible, or minimal single-clip re-encode on SPS/PPS/profile/color mismatch."""
     if not isinstance(sources, list) or len(sources) < 2 or any(not isinstance(s, str) or not Path(s).is_absolute() for s in sources):
         raise ValueError("Provide at least two absolute local source video paths")
     if not isinstance(output, str) or not Path(output).is_absolute():
         raise ValueError("Provide an absolute local output .mp4 path")
-    args = ["concat", output, *sources, "--encoder", encoder]
+    args = ["concat", output, *sources, "--encoder", encoder, "--quality-mode", quality_mode]
     if anchor_index is not None:
         args += ["--anchor", str(anchor_index)]
     return run_media_tool("fast_media.py", args, timeout=600)
@@ -288,9 +254,8 @@ def match_clip(source, clip, receipt):
     return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
 
 
-def export_video_screenshots(source, directory, frames=None, times=None, dlog_lut=None,
-                             auto_dlog=True, fingerprint="trusted-local", preview_width=1920, bit_depth=8,
-                             accurate_preview=False):
+def export_video_screenshots(source, directory, frames=None, times=None,
+                             fingerprint="trusted-local", preview_width=1920, bit_depth=8):
     if not all(Path(path).is_absolute() for path in (source, directory)):
         raise ValueError("Provide absolute source and screenshot directory paths")
     if (frames is None) == (times is None):
@@ -309,45 +274,19 @@ def export_video_screenshots(source, directory, frames=None, times=None, dlog_lu
         raise ValueError("Preview width must be 64..3840 and bit depth must be 8 or 16")
     args = ["screenshot", source, directory, *selection, "--fingerprint", fingerprint,
             "--preview-width", str(preview_width), "--bit-depth", str(bit_depth)]
-    if dlog_lut is not None:
-        args += ["--dlog-lut", dlog_lut]
-    if not auto_dlog:
-        args.append("--no-auto-dlog")
-    if accurate_preview:
-        args.append("--accurate-preview")
     return run_media_tool("fast_media.py", args, timeout=300)
 
 
-def preview_rough_cut(source, edit_directory, start, end, radius=0.2, width=640, dlog_lut=None,
-                      auto_dlog=True, fingerprint="trusted-local", accurate_preview=False):
-    args = [
-        "preview", source, edit_directory, str(start), str(end), "--radius", str(radius), "--width", str(width),
-        "--fingerprint", fingerprint,
-    ]
-    if dlog_lut is not None:
-        args += ["--dlog-lut", dlog_lut]
-    if not auto_dlog:
-        args.append("--no-auto-dlog")
-    if accurate_preview:
-        args.append("--accurate-preview")
-    return run_media_tool("rough_cut.py", args, timeout=240)
-
-
-def confirm_rough_cut(receipt, start_frame, end_frame, user_request, fingerprint=None):
-    args = ["confirm", receipt, str(start_frame), str(end_frame), f"--user-request={user_request}"]
-    if fingerprint is not None:
-        args += ["--fingerprint", fingerprint]
-    return run_media_tool("rough_cut.py", args, timeout=600)
-
-
-def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None, music_icon=None):
+def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None,
+                     music_icon=None, quality_mode="high"):
     """Burn captions for a direct local edit request, without a review receipt."""
     if not isinstance(user_request, str) or not user_request.strip():
         raise ValueError("Provide the user's request to add subtitles")
     paths = [Path(item) for item in (source, ass, output)]
     if not all(path.is_absolute() for path in paths):
         raise ValueError("Provide absolute source, subtitle and output paths")
-    args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder]
+    args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder,
+            "--quality-mode", quality_mode]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
     if music_icon is not None:

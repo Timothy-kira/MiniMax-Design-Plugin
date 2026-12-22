@@ -354,10 +354,10 @@ def approve_subtitle_export(source, ass, user_request, output, dialogue_approval
     return {**receipt, "output": _new_json(output, receipt)}
 
 
-def burn_approved_subtitles(source, ass, approval, output, encoder="auto", video_stream=None):
+def burn_approved_subtitles(source, ass, approval, output, encoder="auto", video_stream=None, quality_mode="high"):
     """Render only the subtitle bytes bound to the user's final export approval."""
     paths = [str(_absolute(value)) for value in (source, ass, output)]
-    args = [*paths, "--approval", str(_absolute(approval)), "--encoder", encoder]
+    args = [*paths, "--approval", str(_absolute(approval)), "--encoder", encoder, "--quality-mode", quality_mode]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
     return media_tools.run_media_tool("burn_subtitles.py", args, timeout=600)

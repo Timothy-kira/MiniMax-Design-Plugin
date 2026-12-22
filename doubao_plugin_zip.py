@@ -14,8 +14,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 PLUGIN_NAME = "minimax-design"
 SCHEMA_URL = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 PLUGIN_DESCRIPTION = (
-    "MiniMax Design 短剧与视频创作技能包：覆盖画布角色检索与换装、剧本分镜、"
-    "运镜与微表情复核、截拳道打斗编排、原片剪辑、拼豆图纸，以及 MiniMax H3／Colab 工作流。"
+    "MiniMax Design 短剧与视频全流程创作技能包：内置原生 Studio Vault 知识图谱/音效/类 Git 成片账本，"
+    "覆盖角色检索与换装、剧本分镜、运镜微表情、截拳道打斗、视觉无损本地剪辑、离线音频分轨与 H3／Colab 工作流。"
 )
 PLUGIN_DISPLAY_NAME = {
     "zh": "MiniMax Design",
@@ -23,15 +23,15 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 15 项专业技能（画布角色检索与换装、剧本与运镜、"
+        "短剧与视频全流程创作插件包，内置 15 项专业技能（Studio Vault 角色关系图谱与跨剧复用、剧本与运镜、"
         "Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、截拳道打斗编排、"
-        "原片剪辑、本地人声分离与去/换 BGM、拼豆图纸及 MiniMax H3／Colab 工作流）。本地画布与计算能力在 PC 桌面端"
-        "「本地电脑」模式配合自定义 STDIO 连接器使用。"
+        "视觉无损本地剪辑与开放式 SFX/BGM 音效库、本地人声分离与去/换 BGM、拼豆图纸及 MiniMax H3／Colab 工作流）。"
+        "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 15 workflow skills. "
-        "Pair with local STDIO connectors in Doubao Work Desktop Local Computer mode for canvas "
-        "and compute tools."
+        "MiniMax Design video and short-drama creation plugin bundle with 15 workflow skills and native "
+        "Studio Vault knowledge graph, open editing SFX/BGM library, Git-like deliverable ledger, and "
+        "visually lossless local editing + Colab H3 compute."
     ),
 }
 
@@ -53,8 +53,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "查找画布角色、英文名和原始设定图，用于整套换装、制作打码三视图和归档角色造型。",
     },
     "edit-from-source": {
-        "display_name": "原片导入与剪辑",
-        "display_description": "批量导入去重原片，执行本地工程剪辑、音轨混音、双语字幕与音乐标识，并管理剧集索引与中间产物清理。",
+        "display_name": "本地高画质剪辑与成片账本",
+        "display_description": "视觉无损高画质本地剪辑、开放式 SFX/BGM 音效库、双语字幕烧录、剧集索引、类 Git 轻量剪辑账本与可重复挂起定稿清理。",
     },
     "fuse-bead-pattern": {
         "description": (

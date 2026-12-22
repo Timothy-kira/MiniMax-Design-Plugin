@@ -11,12 +11,21 @@ import shutil
 import struct
 import tempfile
 
-from media_acceleration import subtitle_filter
+from media_acceleration import (
+    DEFAULT_QUALITY_MODE,
+    QUALITY_MODES,
+    probe_source_bitrate_bps,
+    subtitle_overlay_graph,
+    validate_quality_mode,
+)
 
 from fast_media import (
     ENCODERS,
     _color_args,
+    _is_10bit_pix_fmt,
+    build_quality_report,
     encoder_routes,
+    ffmpeg,
     mark_route_failed,
     metadata,
     output_path,
@@ -147,23 +156,36 @@ def _place_music_icon(icon, png, video_height):
     return {**icon, "width": width, "height": height, "y": y}
 
 
-def _video_filter(index, route, music_icon):
-    captions = subtitle_filter("subtitle.ass")
-    if music_icon is None:
-        return ["-filter_threads", "4", "-vf", captions + route.video_filter], f"0:{index}"
-    windows = "+".join(
-        f"gte(t,{start})*lt(t,{end})" for start, end in music_icon["intervals"]
-    )
-    graph = (
-        f"[0:{index}]{captions}[captioned];"
-        f"[1:v]trim=end_frame=1,scale={music_icon['width']}:{music_icon.get('height', -1)}:flags=lanczos[icon];"
-        f"[captioned][icon]overlay={music_icon['x']}:{music_icon['y']}:"
-        f"enable='{windows}'{route.video_filter}[composed]"
-    )
+def _video_filter(index, route, music_icon, *, src_is_10bit=False, ffmpeg_exe=None):
+    preserve_10bit = "yuv420p10le" in route.output_args
+    pre_in = f"0:{index}"
+    steps = []
+    if src_is_10bit and not preserve_10bit:
+        steps.append(f"[0:{index}]scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed,format=yuv420p[src8]")
+        pre_in = "src8"
+    steps.append(subtitle_overlay_graph(pre_in, "captioned", "subtitle.ass", ffmpeg_exe=ffmpeg_exe, tag="sub"))
+    cur = "captioned"
+    extra_inputs = []
+    if music_icon is not None:
+        windows = "+".join(
+            f"gte(t,{start})*lt(t,{end})" for start, end in music_icon["intervals"]
+        )
+        steps.append(
+            f"[1:v]trim=end_frame=1,scale={music_icon['width']}:{music_icon.get('height', -1)}:flags=lanczos[icon]"
+        )
+        steps.append(
+            f"[{cur}][icon]overlay={music_icon['x']}:{music_icon['y']}:enable='{windows}':format=auto[with_icon]"
+        )
+        cur = "with_icon"
+        extra_inputs = ["-threads", "1", "-i", "music-icon.png"]
+    if route.video_filter:
+        steps.append(f"[{cur}]{route.video_filter.lstrip(',')}[composed]")
+        cur = "composed"
     return [
-        "-threads", "1", "-i", "music-icon.png",
-        "-filter_complex_threads", "4", "-filter_complex", graph,
-    ], "[composed]"
+        *extra_inputs,
+        "-filter_complex_threads", "4",
+        "-filter_complex", ";".join(steps),
+    ], f"[{cur}]"
 
 
 def burn(args):
@@ -219,13 +241,15 @@ def burn(args):
     )
     if not video:
         raise ValueError("Could not find the requested picture stream")
-    if video.get("pix_fmt") != "yuv420p" or str(video.get("color_transfer")) in {
-        "smpte2084",
-        "arib-std-b67",
-        "16",
-        "18",
-    }:
-        raise ValueError("This H.264 subtitle export requires 8-bit yuv420p SDR")
+    pix_fmt = str(video.get("pix_fmt") or "")
+    if str(video.get("color_transfer")) in {"smpte2084", "arib-std-b67", "16", "18"} or (
+        pix_fmt not in {"yuv420p", "yuv420p10le", "nv12", "p010le"}
+    ):
+        raise ValueError("This H.264 subtitle export requires 8-bit or 10-bit SDR (yuv420p / yuv420p10le)")
+
+    quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
+    src_is_10bit = _is_10bit_pix_fmt(pix_fmt)
+    src_bps = probe_source_bitrate_bps(probe, source, video)
 
     if icon is not None:
         icon = _place_music_icon(icon, icon_data, video["height"])
@@ -236,7 +260,7 @@ def burn(args):
     offset = _start_offset(probe)
     workload = "subtitle-export+overlay" if icon is not None else "subtitle-export"
     routes, calibration = encoder_routes(
-        args.encoder, source, workload, video_index=video["index"], media=probe
+        args.encoder, source, workload, video_index=video["index"], media=probe, quality_mode=quality_mode
     )
 
     timing = [
@@ -275,7 +299,8 @@ def burn(args):
     ]
     if offset:
         mapping.extend(["-output_ts_offset", f"{float(offset):.6f}"])
-    color = _color_args(video)
+    color = _color_args(video, default_hd_bt709=True)
+    ff_exe = ffmpeg()
     attempts = []
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp)
@@ -288,7 +313,9 @@ def burn(args):
             (stage / "music-icon.png").write_bytes(icon_data)
         ready = stage / "delivery.mp4"
         for route in routes:
-            picture_filter, video_map = _video_filter(video["index"], route, icon)
+            picture_filter, video_map = _video_filter(
+                video["index"], route, icon, src_is_10bit=src_is_10bit, ffmpeg_exe=ff_exe
+            )
             try:
                 transcode(
                     [
@@ -316,13 +343,19 @@ def burn(args):
                     os.link(ready, target)
                 else:
                     ready.replace(target)
+                qrep = build_quality_report(
+                    src_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+                    calibration=calibration, color_tags=color,
+                )
                 return {
                     "output": str(target),
                     "encoder": route.name,
                     "route": route.id,
+                    "quality_mode": quality_mode,
                     "audio": "stream copy",
                     "attempts": attempts,
                     "calibration": calibration,
+                    "quality_report": qrep,
                     **({"music_icon": icon} if icon is not None else {}),
                     **provenance,
                 }
@@ -348,6 +381,12 @@ def main():
         "--encoder",
         choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
         default="auto",
+    )
+    parser.add_argument(
+        "--quality-mode",
+        choices=list(QUALITY_MODES),
+        default=DEFAULT_QUALITY_MODE,
+        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
     )
     args = parser.parse_args()
     try:

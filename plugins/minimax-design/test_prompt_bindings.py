@@ -6,7 +6,6 @@ from PIL import Image
 import pytest
 
 import controller
-import design_bridge
 import prompt_bindings
 import server
 import tool_registry
@@ -272,58 +271,3 @@ def test_scene_and_multisegment_sequence_binding_and_warnings(tmp_path, monkeypa
     seq_warn = prompt_bindings.prompt_asset_bindings(action="sequence", directory=str(tmp_path))
     assert seq_warn["status"] == "needs_attention"
     assert any("discarded" in w for w in seq_warn["warnings"])
-
-
-def test_design_asset_members_attaches_local_path_when_store_file_exists(tmp_path, monkeypatch):
-    proj_dir = tmp_path / "SR"
-    store_dir = proj_dir / "store"
-    store_dir.mkdir(parents=True)
-    asset_file = store_dir / "ver_e882b80b015d.jpg"
-    asset_file.write_bytes(b"\xff\xd8\xff\xd9")
-
-    @contextmanager
-    def fake_connect(**_options):
-        def invoke(name, **arguments):
-            if name == "list_projects":
-                return {"projects": [{"projectId": "p_sr", "name": "SR", "folderPath": str(proj_dir)}]}
-            if name == "open_project":
-                return {"project": {"projectId": "p_sr", "folderPath": str(proj_dir)}}
-            if name == "composition_get":
-                return {
-                    "items": [
-                        {
-                            "id": "cmp_1",
-                            "revision": 2,
-                            "members": [
-                                {
-                                    "id": "mem_1",
-                                    "role": "角色参考",
-                                    "resource": {
-                                        "resourceId": "res_1",
-                                        "resource": {"name": "蛋糕", "kind": "image", "currentVersionId": "ver_e882b80b015d"},
-                                    },
-                                },
-                                {
-                                    "id": "mem_2",
-                                    "role": "未落地版本",
-                                    "resource": {
-                                        "resourceId": "res_2",
-                                        "resource": {"name": "缺失", "kind": "image", "currentVersionId": "ver_missing"},
-                                    },
-                                },
-                            ],
-                        }
-                    ]
-                }
-            raise AssertionError(f"Unexpected call {name}")
-        yield invoke
-
-    monkeypatch.setattr(design_bridge, "connect", fake_connect)
-    monkeypatch.setattr(design_bridge, "READS", design_bridge.ReadSession())
-    try:
-        res = design_bridge.design_asset_members("p_sr", ["cmp_1"])
-        members = res["items"][0]["members"]
-        assert members[0]["local_path"] == str(asset_file)
-        assert "local_path" not in members[1]
-    finally:
-        design_bridge.READS.close()

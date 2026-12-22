@@ -63,7 +63,7 @@ class HostInstallTests(unittest.TestCase):
 
     def write_doubao_release(self, root, prompt):
         plugin = root / installers.PLUGIN
-        entry = plugin / "doubao_design_server.py"
+        entry = plugin / "studio_server.py"
         entry.write_text("CONNECTOR = 'minimax-design'\n", encoding="utf-8")
         skill = plugin / "skills/camera-movement/SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -101,7 +101,7 @@ class HostInstallTests(unittest.TestCase):
         state = self.storage / "MiniMaxDesign/installer"
         connectors = {entry["name"]: entry for entry in result["doubao_work"]["connectors"]}
         self.assertEqual(set(connectors), {"minimax-design", "minimax-design-compute"})
-        for name, entrypoint in (("minimax-design", "doubao_design_server.py"),
+        for name, entrypoint in (("minimax-design", "studio_server.py"),
                                  ("minimax-design-compute", "server.py")):
             with self.subTest(connector=name):
                 entry = connectors[name]

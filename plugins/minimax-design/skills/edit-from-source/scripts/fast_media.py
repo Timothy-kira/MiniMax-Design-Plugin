@@ -19,36 +19,22 @@ import tempfile
 import zlib
 
 from media_acceleration import (
+    DEFAULT_QUALITY_MODE,
+    HIGH_QUALITY_OPTIONS,
     PROXY_SCALE,
+    QUALITY_MODES,
     adapt_codec_options,
     build_routes,
     calibrated_routes,
     mark_route_failed,
     probe_source_bitrate_bps,
-    subtitle_filter,
+    subtitle_overlay_graph,
+    validate_quality_mode,
 )
-from media_index import (GRADED_FRAME_PATTERN, atomic_write, cached_metadata, digest, packet_index,
+from media_index import (cached_metadata, digest, packet_index,
                          read_index, source_cache, source_stamp, terminal_time, write_index)
 
-ENCODERS = {
-    "libx264": ["-preset", "fast", "-crf", "15"],
-    "h264_nvenc": [
-        "-preset",
-        "p5",
-        "-tune",
-        "hq",
-        "-rc",
-        "vbr",
-        "-cq",
-        "15",
-        "-b:v",
-        "0",
-    ],
-    "h264_qsv": ["-global_quality", "15"],
-    "h264_amf": ["-quality", "quality", "-rc", "cqp", "-qp_i", "15", "-qp_p", "16"],
-    "h264_videotoolbox": ["-q:v", "82", "-allow_sw", "0"],
-    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "15"],
-}
+ENCODERS = {name: list(opts) for name, opts in HIGH_QUALITY_OPTIONS.items()}
 
 
 def ffmpeg():
@@ -272,13 +258,92 @@ def cpu_threads():
     return os.cpu_count() or 1
 
 
-def codec_args(name):
-    return list(build_routes(name, "picture", ENCODERS, cpu_threads())[0].output_args)
+def codec_args(name, *, quality_mode=DEFAULT_QUALITY_MODE):
+    return list(build_routes(name, "picture", ENCODERS, cpu_threads(), quality_mode=quality_mode)[0].output_args)
+
+
+def _is_10bit_pix_fmt(pix_fmt):
+    if not pix_fmt:
+        return False
+    text = str(pix_fmt).lower()
+    return "10" in text or "12" in text or "16" in text or "p010" in text
+
+
+def build_quality_report(
+    source_bitrate_bps,
+    output_path_obj,
+    *,
+    quality_mode,
+    encoder,
+    route_id,
+    calibration=None,
+    stream_copied=False,
+    color_tags=None,
+    source_pix_fmt=None,
+):
+    """Inspect rendered MP4 metrics so silent bitrate collapse or missing color tags are immediately visible."""
+    out_bps = None
+    out_pix_fmt = None
+    out_color = list(color_tags or [])
+    try:
+        out_meta = metadata(output_path_obj, use_cache=False)
+        vstream = next(
+            (s for s in out_meta.get("streams", []) if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")),
+            None,
+        )
+        out_bps = probe_source_bitrate_bps(out_meta, output_path_obj, vstream)
+        if vstream:
+            out_pix_fmt = vstream.get("pix_fmt")
+            probed_color = _color_args(vstream, default_hd_bt709=False)
+            if probed_color:
+                out_color = probed_color
+    except (OSError, RuntimeError, ValueError, KeyError):
+        pass
+    ratio = round(out_bps / source_bitrate_bps, 3) if (source_bitrate_bps and out_bps) else None
+    cal_ssim = None
+    cal_psnr = None
+    if isinstance(calibration, dict):
+        for row in calibration.get("results") or []:
+            if row.get("id") == route_id:
+                cal_ssim = row.get("ssim")
+                cal_psnr = row.get("psnr")
+                break
+    warnings = []
+    if not stream_copied and ratio is not None and ratio < 0.65 and quality_mode != "balanced":
+        warnings.append(
+            f"Output video bitrate ({out_bps} bps) is {ratio:.2f}x of source ({source_bitrate_bps} bps); "
+            "verify detail preservation or switch to quality_mode='master'."
+        )
+    return {
+        "quality_mode": quality_mode,
+        "encoder": encoder,
+        "route": route_id,
+        "stream_copied": bool(stream_copied),
+        "source_bitrate_bps": source_bitrate_bps,
+        "output_bitrate_bps": out_bps,
+        "bitrate_ratio": ratio,
+        "pix_fmt": out_pix_fmt,
+        **({"source_pix_fmt": source_pix_fmt} if source_pix_fmt else {}),
+        "color_tags": out_color,
+        **({"calibration_ssim": cal_ssim} if cal_ssim is not None else {}),
+        **({"calibration_psnr": cal_psnr} if cal_psnr is not None else {}),
+        "warnings": warnings,
+    }
 
 
 def encoder_routes(
-    requested, source, workload, duration=None, video_index=None, start=0, media=None, *, lut=None, faststart=True
+    requested,
+    source,
+    workload,
+    duration=None,
+    video_index=None,
+    start=0,
+    media=None,
+    *,
+    faststart=True,
+    quality_mode=DEFAULT_QUALITY_MODE,
 ):
+    mode = validate_quality_mode(quality_mode)
     threads = cpu_threads()
     source_bitrate_bps = None
     stream = None
@@ -295,8 +360,7 @@ def encoder_routes(
                 ),
                 None,
             )
-            if lut is None:
-                source_bitrate_bps = probe_source_bitrate_bps(media, source, stream)
+            source_bitrate_bps = probe_source_bitrate_bps(media, source, stream)
     except (OSError, RuntimeError, ValueError, KeyError):
         pass
     routes = build_routes(
@@ -307,9 +371,11 @@ def encoder_routes(
         source_bitrate_bps=source_bitrate_bps,
         width=stream.get("width") if stream else None,
         height=stream.get("height") if stream else None,
+        quality_mode=mode,
+        source_pix_fmt=stream.get("pix_fmt") if stream else None,
     )
-    if requested != "auto":
-        return routes, None
+    if requested != "auto" or len(routes) <= 1:
+        return routes, {"status": "direct", "quality_mode": mode} if requested == "auto" else None
     try:
         if media is None:
             media = metadata(source)
@@ -332,12 +398,12 @@ def encoder_routes(
         if remaining is not None:
             duration = remaining if duration is None else min(duration, remaining)
         if remaining == 0:
-            return routes[:1], {"status": "no sample at requested start"}
+            return routes[:1], {"status": "no sample at requested start", "quality_mode": mode}
         exe = shutil.which(ffmpeg()) or ffmpeg()
     except (OSError, RuntimeError, ValueError, KeyError, StopIteration) as error:
-        return routes[:1], {"status": "calibration unavailable", "detail": str(error)}
+        return routes[:1], {"status": "calibration unavailable", "detail": str(error), "quality_mode": mode}
     return calibrated_routes(
-        exe, source, routes, stream, workload, threads, start, duration, lut=lut, faststart=faststart
+        exe, source, routes, stream, workload, threads, start, duration, faststart=faststart, quality_mode=mode
     )
 
 
@@ -503,87 +569,7 @@ def seek_frames(source, stage, wanted, width, cache, fingerprint, *, index_data=
     return route, files
 
 
-_GRADED_FRAME_MAX = 8 * 1024**2
-_GRADED_CACHE_BYTES = 96 * 1024**2
-_GRADED_CACHE_COUNT = 256
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-
-def _graded_cache_directory(path):
-    candidate = Path(os.path.abspath(path))
-    if candidate.resolve() != candidate:
-        return None
-    try:
-        info = candidate.lstat()
-    except FileNotFoundError:
-        return candidate
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        return None
-    return candidate
-
-
-def graded_frame_key(source_sha256, lut_sha256, width, *, quick=False, png_format=None):
-    binary = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
-    build = binary.stat()
-    key = [1, source_sha256, lut_sha256, width, str(binary), build.st_size, build.st_mtime_ns]
-    if quick:
-        key.append("resize-before-lut")
-    if png_format is not None:
-        key.append(["png", png_format])
-    return json.dumps(key)
-
-
-def _read_graded_frame(path, destination):
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            return False
-        with path.open("rb") as stream:
-            checksum = stream.read(4)
-            pixels = stream.read(_GRADED_FRAME_MAX + 1)
-        if (len(pixels) > _GRADED_FRAME_MAX or not pixels.startswith(_PNG_SIGNATURE)
-                or checksum != zlib.crc32(pixels).to_bytes(4, "big")):
-            return False
-        destination.write_bytes(pixels)
-        return True
-    except OSError:
-        return False
-
-
-def _store_graded_frames(cache, entries):
-    """Keep exact, rebuildable previews with a bounded footprint per project."""
-    try:
-        if _graded_cache_directory(cache) != cache:
-            return
-        cache.mkdir(parents=True, exist_ok=True)
-        if _graded_cache_directory(cache) != cache:
-            return
-        added = 0
-        for frame, path in entries:
-            length = frame.stat().st_size
-            if length > _GRADED_FRAME_MAX or added + length > _GRADED_CACHE_BYTES:
-                continue
-            pixels = frame.read_bytes()
-            atomic_write(path, zlib.crc32(pixels).to_bytes(4, "big") + pixels)
-            added += length
-        records = []
-        for path in cache.glob("g-*.pngc"):
-            if not re.fullmatch(GRADED_FRAME_PATTERN, path.name) or not path.is_file() or path.is_symlink():
-                continue
-            try:
-                info = path.stat()
-            except FileNotFoundError:
-                continue  # Another preview may have reclaimed the entry.
-            records.append((info.st_mtime_ns, info.st_size, path))
-        size = 0
-        for count, (_, length, path) in enumerate(sorted(records, reverse=True), 1):
-            size += length
-            if count > _GRADED_CACHE_COUNT or size > _GRADED_CACHE_BYTES:
-                if _graded_cache_directory(cache) != cache:
-                    break
-                path.unlink(missing_ok=True)
-    except (OSError, RuntimeError):
-        pass  # Frame images can still be published when the project cache is unavailable.
 
 
 def _tag_png_color(path, codes):
@@ -609,7 +595,7 @@ def _tag_png_color(path, codes):
 
 
 def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
-           source_sha256=None, lut_sha256=None, png_format=None, png_color=None, quick_color=False):
+           source_sha256=None, png_format=None, png_color=None):
     wanted = sorted(set(args.frame))
     if not wanted or wanted[0] < 0 or (args.width is not None and args.width < 1):
         raise ValueError("Frame indices must be nonnegative and width positive")
@@ -620,58 +606,30 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
     if any(p.exists() for p in targets):
         raise ValueError("Choose an empty destination for the requested frames")
     output_width = args.width
-    if quick_color:
-        from capture_color_lut import LUT_NAME
-
-        pixel = "gbrap16le" if png_format in {"rgba64be", "rgba"} else "gbrp16le"
-        image_filter = f"scale=w='min(iw,{args.width})':h=-1:out_range=full,format={pixel},lut3d=file={LUT_NAME}"
-        output_width = None  # The first scale both sets the preview size and converts to full range.
     frame_options = {"image_filter": image_filter, "filter_cwd": filter_cwd, "png_format": png_format}
-    keys = {}
-    graded_cache = None
-    if args.width is not None and cache is not None and source_sha256 and lut_sha256:
-        try:
-            graded_cache = _graded_cache_directory(cache)
-            if graded_cache is not None:
-                key = graded_frame_key(source_sha256, lut_sha256, args.width, quick=quick_color, png_format=png_format)
-                keys = {
-                    n: graded_cache / ("g-" + hashlib.sha256(f"{key}/{n}".encode()).hexdigest()[:24] + ".pngc")
-                    for n in wanted
-                }
-        except (OSError, RuntimeError):
-            pass  # Frame extraction does not require a writable preview cache.
     with tempfile.TemporaryDirectory(prefix=".f-", dir=getattr(args, "work_dir", parent)) as work:
         stage = Path(work)
-        resolved = {}
-        for n, path in keys.items():
-            reused = stage / f"cached-{n:08}.png"
-            if _read_graded_frame(path, reused):
-                resolved[n] = reused
-        missing = [n for n in wanted if n not in resolved]
-        route = "sequential" if missing else "graded-cache"
+        route = "sequential"
         files = None
-        if missing and cache is not None:
+        if cache is not None:
             try:
                 route, files = seek_frames(
-                    args.source.resolve(strict=True), stage, missing, output_width, cache,
+                    args.source.resolve(strict=True), stage, wanted, output_width, cache,
                     getattr(args, "fingerprint", "strict"),
                     index_data=getattr(args, "index_data", None),
                     source_sha256=source_sha256, source_identity=source_identity,
                     frame_options=frame_options,
                 )
             except (RuntimeError, ValueError):
-                # Unsupported FFmpeg build or ambiguous/discontinuous timestamps.
                 pass
-        elif missing:
-            # Even without a disk --index cache, try fast in-memory container packet_index()
-            # for exact PTS keyframe seeking (byte-identical to sequential decode on conforming CFR MP4s).
+        else:
             try:
                 resolved_src = args.source.resolve(strict=True)
                 quick = packet_index(resolved_src)
                 if quick is not None:
                     unit, pts = quick
                     route, files = seek_frames(
-                        resolved_src, stage, missing, output_width, None,
+                        resolved_src, stage, wanted, output_width, None,
                         getattr(args, "fingerprint", "strict"),
                         index_data=("packet-index", unit, pts),
                         source_sha256=source_sha256, source_identity=source_identity,
@@ -679,20 +637,17 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
                     )
             except (OSError, RuntimeError, ValueError, AttributeError):
                 files = None
-        if missing and files is None:
-            expr = "+".join(f"eq(n,{n})" for n in missing)
+        if files is None:
+            expr = "+".join(f"eq(n,{n})" for n in wanted)
             write_frames(args.source, stage / "%08d.png", f"select='{expr}'",
-                         output_width, len(missing), **frame_options)
+                         output_width, len(wanted), **frame_options)
             files = sorted(stage.glob("[0-9]*.png"))
         files = files or []
-        if len(files) != len(missing):
+        if len(files) != len(wanted):
             raise ValueError("At least one requested frame is past the end of the video")
-        generated = dict(zip(missing, files))
+        resolved = dict(zip(wanted, files))
         if source_identity is not None and source_stamp(args.source) != source_identity:
             raise ValueError("Original changed while extracting frames")
-        if keys and generated:
-            _store_graded_frames(graded_cache, ((frame, keys[n]) for n, frame in generated.items()))
-        resolved.update(generated)
         if png_color is not None:
             for picture in resolved.values():
                 _tag_png_color(picture, png_color)
@@ -721,7 +676,7 @@ def frames(args, *, image_filter=None, filter_cwd=None, source_identity=None,
         "frame_indices": wanted,
         "files": [str(path) for path in targets],
         "route": route,
-        "cached_frames": len(wanted) - len(missing),
+        "cached_frames": 0,
     }
 
 
@@ -777,10 +732,7 @@ def _resolve_time_frames(source, times, window, step, args, source_identity, sou
 
 
 def extract_frames(args, *, source_identity=None, source_sha256=None):
-    """Resolve the capture profile before writing the selected frames."""
-    from capture_color_lut import LUT_FILTER, prepare_lut
-    from media_index import cached_capture
-
+    """Extract selected video frames cleanly at requested width or native PNG precision."""
     source = args.source.resolve(strict=True)
     original = source_stamp(source) if source_identity is None else source_identity
     time_points = getattr(args, "times", None)
@@ -809,38 +761,33 @@ def extract_frames(args, *, source_identity=None, source_sha256=None):
             probe_vfr = v.get("is_vfr")
     except (OSError, RuntimeError, ValueError, KeyError):
         pass
-    capture = cached_capture(source, source_cache(source), source_sha256)
-    with tempfile.TemporaryDirectory(prefix="minimax-lut-") as temporary:
-        stage = Path(temporary)
-        _, lut, action = prepare_lut(
-            source, stage, args.dlog_lut, not args.no_auto_dlog, capture=capture
+    native = args.width is None
+    screenshot = getattr(args, "screenshot", False)
+    png_format, png_color = (
+        original_png_settings(
+            source,
+            output_8bit=screenshot and args.bit_depth == 8,
+            force_16bit=screenshot and args.bit_depth == 16,
         )
-        native = args.width is None
-        screenshot = getattr(args, "screenshot", False)
-        if source_sha256 is None and lut is not None and args.index is not None and not native:
-            source_sha256 = digest(source, args.index, args.fingerprint)
-        png_format, png_color = original_png_settings(source, graded=lut is not None, output_8bit=screenshot and args.bit_depth == 8, force_16bit=screenshot and args.bit_depth == 16) if native or screenshot else (None, None)
-        image_filter = LUT_FILTER if lut else None
-        if lut and png_format in {"rgba64be", "rgba"}:
-            image_filter = LUT_FILTER.replace("format=gbrp16le", "format=gbrap16le")
-        quick_color = lut is not None and screenshot and not native and not getattr(args, "accurate_preview", False)
-        result = frames(
-            args, image_filter=image_filter, filter_cwd=stage if lut else None,
-            source_identity=original, source_sha256=source_sha256,
-            lut_sha256=lut["sha256"] if lut else None, png_format=png_format, png_color=png_color,
-            quick_color=quick_color,
-        )
-    if lut is not None and not native:
-        result["preview_color_order"] = "resize-then-lut" if quick_color else "lut-then-resize"
+        if native or screenshot
+        else (None, None)
+    )
+    result = frames(
+        args,
+        source_identity=original,
+        source_sha256=source_sha256,
+        png_format=png_format,
+        png_color=png_color,
+    )
     if probe_fps is not None:
         result["fps"] = probe_fps
         result["is_vfr"] = bool(probe_vfr)
     if frame_seconds is not None:
         result["frame_seconds"] = frame_seconds
-    return {**result, "capture_color": capture, "color_action": action, "dlog_lut": lut}
+    return result
 
 
-def original_png_settings(source, *, graded, output_8bit=False, force_16bit=False):
+def original_png_settings(source, *, output_8bit=False, force_16bit=False):
     """Choose PNG precision and the known color signaling for RGB output."""
     import av
 
@@ -856,12 +803,10 @@ def original_png_settings(source, *, graded, output_8bit=False, force_16bit=Fals
                 raise ValueError("Source does not contain a decoded picture")
             pixel = first.format
         alpha = pixel.name == "pal8" or any(component.is_alpha for component in pixel.components)
-        high_depth = graded or any(component.bits > 8 for component in pixel.components)
+        high_depth = any(component.bits > 8 for component in pixel.components)
         primaries, transfer = codec.color_primaries, codec.color_trc
         full_range = not (pixel.is_rgb and codec.color_range == 1)
-    if graded:
-        color = bytes((1, 1, 0, 1))  # The selected LUT outputs full-range Rec.709 RGB.
-    elif primaries not in {None, 0, 2, 3} and transfer not in {None, 0, 2, 3}:
+    if primaries not in {None, 0, 2, 3} and transfer not in {None, 0, 2, 3}:
         color = bytes((primaries, transfer, 0, full_range))
     else:
         color = None
@@ -1107,26 +1052,25 @@ def output_path(path, sources, suffix=".mp4"):
     return target
 
 
-def segment_cache_paths(args, routes, dependencies, target, faststart, lut):
+def segment_cache_paths(args, routes, dependencies, target, faststart, quality_mode):
     # Source pixels, cue files, encoder settings and the local software build define a clean segment.
     # Styled text can depend on installed fonts, so it is deliberately outside this cache.
     cache_paths = {}
     if dependencies:
         stat = Path(shutil.which(ffmpeg()) or ffmpeg()).stat()
         payload = [
-            2,
+            3,
             dependencies,
             args.start,
             args.duration,
             args.fps,
+            quality_mode,
             ffmpeg(),
             stat.st_size,
             stat.st_mtime_ns,
         ]
         if not faststart:
             payload.append("mdat-first")
-        if lut is not None:
-            payload.append(["dlog-to-rec709-8bit", lut["sha256"]])
         for route in routes:
             encoding = [*payload, list(route.output_args)]
             if route.input_args or route.video_filter:
@@ -1139,15 +1083,13 @@ def segment_cache_paths(args, routes, dependencies, target, faststart, lut):
 
 
 def segment(args):
-    from capture_color_lut import (REC709_FRAME_FILTER, REC709_TAGS, SEGMENT_LUT_FILTER, resolve_lut, stage_lut)
-    from media_index import cached_capture, source_cache, source_stamp
-
     if not math.isfinite(args.start) or args.start < 0:
         raise ValueError("--start must be finite and nonnegative")
     if args.duration is not None and (
         not math.isfinite(args.duration) or args.duration <= 0
     ):
         raise ValueError("--duration must be finite and positive")
+    quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
     source = args.source.resolve(strict=True)
     if args.cues and not args.fps:
         raise ValueError(
@@ -1181,9 +1123,18 @@ def segment(args):
         cache_root.mkdir(parents=True, exist_ok=True)
         fingerprint = getattr(args, "fingerprint", "strict")
         dependencies = [(str(path), digest(path, cache_root, fingerprint)) for path in deps]
-    source_digest = dependencies[0][1] if dependencies else None
-    color_cache = source_cache(source) if source_digest is not None else None
-    capture = cached_capture(source, color_cache, source_digest)
+
+    src_meta = metadata(source)
+    src_video = next(
+        (s for s in src_meta["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")),
+        None,
+    )
+    if not src_video:
+        raise ValueError(f"No video stream in {source}")
+    src_bps = probe_source_bitrate_bps(src_meta, source, src_video)
+    color_tags = _color_args(src_video, default_hd_bt709=True)
+    src_is_10bit = _is_10bit_pix_fmt(src_video.get("pix_fmt"))
+
     attempts = []
     faststart = not getattr(args, "no_faststart", False)
     workload = (
@@ -1193,21 +1144,11 @@ def segment(args):
     )
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         stage = Path(stage)
-        auto_dlog = not getattr(args, "no_auto_dlog", False)
-        lut, action = resolve_lut(
-            capture, explicit=getattr(args, "dlog_lut", None), enabled=auto_dlog,
-            stage=stage if cache_root is None else None,
-        )
-        if auto_dlog and capture["profile"] == "d-log" and lut is None:
-            raise ValueError(
-                f"Confirmed D-Log source cannot be rendered without a verified Rec.709 LUT ({action}): {source}. "
-                "Provide the matching official LUT with --dlog-lut."
-            )
-        color = {"capture_color": capture, "color_action": action, "dlog_lut": lut}
         routes, calibration = encoder_routes(
-            args.encoder, source, workload, duration=args.duration, start=args.start, lut=lut, faststart=faststart
+            args.encoder, source, workload, duration=args.duration, start=args.start,
+            media=src_meta, faststart=faststart, quality_mode=quality_mode,
         )
-        cache_paths = segment_cache_paths(args, routes, dependencies, target, faststart, lut)
+        cache_paths = segment_cache_paths(args, routes, dependencies, target, faststart, quality_mode)
         result = stage / "render.mp4"
         for route, cached in cache_paths.items():
             try:
@@ -1218,37 +1159,44 @@ def segment(args):
                 continue
             verify_inputs()
             result.replace(target)
+            qrep = build_quality_report(
+                src_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+                calibration=calibration, color_tags=color_tags, source_pix_fmt=src_video.get("pix_fmt"),
+            )
             return {
                 "output": str(target),
                 "encoder": route.name,
                 "route": route.id,
+                "quality_mode": quality_mode,
                 "cache": "hit",
                 "attempts": [],
                 "calibration": calibration,
-                **color,
+                "quality_report": qrep,
             }
-        if cache_root is not None and lut is not None:
-            stage_lut(lut["path"], stage, expected=lut["sha256"])
         if args.ass:
             shutil.copyfile(args.ass, stage / "subtitle.ass")
-        grade = "," + SEGMENT_LUT_FILTER if lut is not None else ""
-        vf = (
-            "[0:v:0]setpts=PTS-STARTPTS"
-            + grade
-            + ("," + subtitle_filter("subtitle.ass") if args.ass else "")
-            + "[base]"
-        )
+        ff_exe = ffmpeg()
+        base_steps = []
+        if args.ass:
+            base_steps.append("[0:v:0]setpts=PTS-STARTPTS[pre_sub]")
+            base_steps.append(subtitle_overlay_graph("pre_sub", "base", "subtitle.ass", ffmpeg_exe=ff_exe, tag="seg"))
+        else:
+            base_steps.append("[0:v:0]setpts=PTS-STARTPTS[base]")
         before = ["-abort_on", "empty_output", "-ss", str(args.start)]
         if args.duration is not None:
             before.extend(["-t", str(args.duration)])
         before.extend(["-i", str(source), *ins, "-filter_complex_threads", "4"])
         for i, route in enumerate(routes):
-            graph = [vf, *steps]
+            graph = [*base_steps, *steps]
             output_label = label
-            frame_metadata = "," + REC709_FRAME_FILTER if lut is not None else ""
-            route_filters = frame_metadata + route.video_filter
+            dither_prefix = ""
+            if src_is_10bit and "yuv420p10le" not in route.output_args:
+                dither_prefix = ",scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed"
+            sp_filter = _setparams_filter(color_tags)
+            sp_prefix = f",{sp_filter}" if sp_filter else ""
+            route_filters = dither_prefix + sp_prefix + route.video_filter
             if route_filters:
-                graph.append(f"[{label}]{route_filters[1:]}[encoded]")
+                graph.append(f"[{label}]{route_filters.lstrip(',')}[encoded]")
                 output_label = "encoded"
             try:
                 transcode(
@@ -1262,13 +1210,9 @@ def segment(args):
                         "-an",
                         "-fps_mode",
                         "passthrough",
-                        *(
-                            ["-t", str(args.duration)]
-                            if args.duration is not None
-                            else []
-                        ),
+                        *(["-t", str(args.duration)] if args.duration is not None else []),
                         *route.output_args,
-                        *(REC709_TAGS if lut is not None else []),
+                        *color_tags,
                         *(["-movflags", "+faststart"] if faststart else []),
                         str(result),
                     ],
@@ -1291,8 +1235,6 @@ def segment(args):
         if cached:
             with tempfile.TemporaryDirectory(dir=args.cache) as staging_cache:
                 tmp = Path(staging_cache) / "picture.mp4"
-                # The source is our freshly encoded file. On Windows 3.12+ copy2
-                # uses the native CopyFile2 API and keeps the cache independently editable.
                 if os.name == "nt" and sys.version_info >= (3, 12):
                     shutil.copy2(result, tmp)
                 else:
@@ -1303,14 +1245,19 @@ def segment(args):
                     if not cached.is_file() or not cached.stat().st_size:
                         raise
         result.replace(target)
+    qrep = build_quality_report(
+        src_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+        calibration=calibration, color_tags=color_tags, source_pix_fmt=src_video.get("pix_fmt"),
+    )
     return {
         "output": str(target),
         "encoder": route.name,
         "route": route.id,
+        "quality_mode": quality_mode,
         "cache": "stored" if cached else "off",
         "attempts": attempts,
         "calibration": calibration,
-        **color,
+        "quality_report": qrep,
     }
 
 
@@ -1426,9 +1373,29 @@ _INVALID_COMMON_COLOR = {"", "unknown", "unspecified", "reserved", "n/a", "none"
 _INVALID_CICP_COLOR = _INVALID_COMMON_COLOR | {"2", "3"}
 
 
+_CICP_NAMES = {
+    "color_range": {"1": "tv", "2": "pc"},
+    "color_space": {"0": "gbr", "1": "bt709", "4": "fcc", "5": "bt470bg", "6": "smpte170m",
+                    "7": "smpte240m", "9": "bt2020nc", "10": "bt2020c"},
+    "color_transfer": {"1": "bt709", "4": "gamma22", "5": "gamma28", "6": "smpte170m", "7": "smpte240m",
+                       "8": "linear", "13": "iec61966-2-1", "14": "bt2020-10", "15": "bt2020-12",
+                       "16": "smpte2084", "18": "arib-std-b67"},
+    "color_primaries": {"1": "bt709", "4": "bt470m", "5": "bt470bg", "6": "smpte170m", "7": "smpte240m",
+                        "8": "film", "9": "bt2020", "11": "smpte431", "12": "smpte432"},
+    "chroma_location": {"1": "left", "2": "center", "3": "topleft", "4": "top", "5": "bottomleft", "6": "bottom"},
+}
+_BT709_NAMES = {"bt709", "1"}
+
+
 def _color_args(video, *, default_hd_bt709=False):
-    """Build safe FFmpeg color signaling flags, stripping reserved/unset codes like 0 or 2 that crash x264."""
+    """Build safe FFmpeg color signaling flags, stripping reserved/unset codes like 0 or 2 that crash x264.
+
+    Numeric PyAV codes are normalized to FFmpeg names. For HD SDR sources whose present CICP fields are
+    all BT.709 (or absent), ``default_hd_bt709`` fills each missing field with BT.709 individually so players
+    never guess BT.601 and shift colors.
+    """
     args = []
+    present = {}
     pix_fmt = str(video.get("pix_fmt") or "").lower()
     is_yuv = not pix_fmt or "yuv" in pix_fmt or "nv12" in pix_fmt or "p010" in pix_fmt
     has_cicp = False
@@ -1445,17 +1412,41 @@ def _color_args(video, *, default_hd_bt709=False):
         text = str(value).strip()
         if text.lower() in invalid:
             continue
+        text = _CICP_NAMES.get(key, {}).get(text, text)
         args.extend([flag, text])
+        present[key] = text.lower()
         if key in {"color_space", "color_transfer", "color_primaries"}:
             has_cicp = True
-    if default_hd_bt709 and not has_cicp:
+    if default_hd_bt709:
         width = int(video.get("width") or 0)
         height = int(video.get("height") or 0)
-        if max(width, height) >= 720:
-            if "-color_range" not in args:
+        cicp = [present[k] for k in ("color_space", "color_transfer", "color_primaries") if k in present]
+        if max(width, height) >= 720 and all(v in _BT709_NAMES for v in cicp):
+            if "color_range" not in present:
                 args.extend(["-color_range", "tv"])
-            args.extend(["-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709"])
+            for key, flag in (("color_space", "-colorspace"), ("color_transfer", "-color_trc"),
+                              ("color_primaries", "-color_primaries")):
+                if key not in present:
+                    args.extend([flag, "bt709"])
     return args
+
+
+def _setparams_filter(color_tags):
+    """Build an FFmpeg ``setparams=...`` filter mirroring validated color tags onto frame metadata."""
+    mapping = {
+        "-color_range": "range",
+        "-colorspace": "colorspace",
+        "-color_trc": "color_trc",
+        "-color_primaries": "color_primaries",
+    }
+    parts = []
+    i = 0
+    while i + 1 < len(color_tags):
+        key = mapping.get(color_tags[i])
+        if key:
+            parts.append(f"{key}={color_tags[i + 1]}")
+        i += 2
+    return f"setparams={':'.join(parts)}" if parts else ""
 
 
 def _has_invalid_color_tags(video):
@@ -1717,20 +1708,24 @@ def concat(args):
                     "bit_rate": clip["bit_rate"],
                 })
                 continue
-            # Re-encode ONLY this mismatched clip to match the anchor specification cleanly without size bloat.
+            # Re-encode ONLY this mismatched clip to match the anchor specification cleanly with faithful quality.
             reencoded_count += 1
             norm_path = stage / f"norm-{idx:03d}.mp4"
+            qmode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
             codec_opts = adapt_codec_options(
                 "libx264",
-                ["-preset", "fast", "-crf", "15"],
+                ENCODERS["libx264"],
                 "picture",
                 source_bitrate_bps=clip["bit_rate"] or anchor["bit_rate"],
                 width=expected_shape[0],
                 height=expected_shape[1],
+                quality_mode=qmode,
             )
             vf_parts = []
             if (clip["width"], clip["height"]) != expected_shape:
-                vf_parts.append(f"scale={expected_shape[0]}:{expected_shape[1]}:flags=lanczos")
+                vf_parts.append(f"scale={expected_shape[0]}:{expected_shape[1]}:flags=lanczos+accurate_rnd+full_chroma_int")
+            elif _is_10bit_pix_fmt(clip["pix_fmt"]) and not _is_10bit_pix_fmt(anchor["pix_fmt"]):
+                vf_parts.append("scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed")
             vf_parts.append(f"format={anchor['pix_fmt']}")
             cmd = ["-i", str(clip["source"])]
             if any_audio and not clip["has_audio"]:
@@ -1741,7 +1736,7 @@ def concat(args):
             else:
                 cmd += ["-fps_mode", "passthrough"]
             cmd += ["-c:v", "libx264", *codec_opts, "-pix_fmt", anchor["pix_fmt"]]
-            if anchor["profile"] in {"baseline", "main", "high"}:
+            if anchor["profile"] in {"baseline", "main", "high", "high10"}:
                 cmd += ["-profile:v", anchor["profile"]]
             if anchor["level"]:
                 cmd += ["-level:v", anchor["level"]]
@@ -1758,9 +1753,9 @@ def concat(args):
                     ):
                         cmd += ["-map", "0:a:0", "-c:a", "copy"]
                     else:
-                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", str(target_sr), "-ac", str(target_ch)]
+                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "320k", "-ar", str(target_sr), "-ac", str(target_ch)]
                 else:
-                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-shortest"]
+                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "320k", "-shortest"]
             else:
                 cmd += ["-an"]
             cmd += ["-movflags", "+faststart", str(norm_path)]
@@ -1799,10 +1794,18 @@ def concat(args):
             )
         joined.replace(target)
 
+    qmode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
     mode = "stream_copy" if reencoded_count == 0 else "minimal_reencode"
+    qrep = build_quality_report(
+        anchor["bit_rate"], target, quality_mode=qmode,
+        encoder="copy" if reencoded_count == 0 else "libx264",
+        route_id="stream_copy" if reencoded_count == 0 else "libx264",
+        stream_copied=(reencoded_count == 0), color_tags=anchor_color,
+    )
     return {
         "output": str(target),
         "mode": mode,
+        "quality_mode": qmode,
         "join_method": join_method,
         "anchor_index": anchor_index,
         "reencoded_clips": reencoded_count,
@@ -1813,6 +1816,7 @@ def concat(args):
         "size_bytes": target.stat().st_size,
         "input_total_bytes": sum(c["size_bytes"] for c in clips),
         "clips": per_clip_reports,
+        "quality_report": qrep,
     }
 
 
@@ -1956,6 +1960,7 @@ def assemble(args):
     total_frames = sum(clip["end_frame"] - clip["start_frame"] for clip in clips)
     expected_duration = Fraction(total_frames, 1) / fps
     faststart = not getattr(args, "no_faststart", False)
+    quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
     workload = "subtitle-export" if ass_path else "picture"
     routes, calibration = encoder_routes(
         args.encoder,
@@ -1965,14 +1970,23 @@ def assemble(args):
         video_index=primary_video["index"],
         media=primary_probe,
         faststart=faststart,
+        quality_mode=quality_mode,
     )
-    color = _color_args(primary_video)
+    color = _color_args(primary_video, default_hd_bt709=True)
+    primary_bps = probe_source_bitrate_bps(primary_probe, clips[0]["source"], primary_video)
+    any_10bit = any(
+        _is_10bit_pix_fmt(
+            [s for s in probes[c["source"]]["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")][c["video_stream"]].get("pix_fmt")
+        )
+        for c in clips
+    )
 
     def verify_inputs():
         for path, stamp in input_stamps.items():
             if source_stamp(path) != stamp:
                 raise ValueError(f"Assemble input changed during rendering: {path}")
 
+    ff_exe = ffmpeg()
     attempts = []
     with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
         stage = Path(stage_dir)
@@ -1980,6 +1994,9 @@ def assemble(args):
             shutil.copyfile(ass_path, stage / "subtitle.ass")
         result = stage / "assembled.mp4"
         for i, route in enumerate(routes):
+            preserve_10bit = "yuv420p10le" in route.output_args
+            target_fmt = "yuv420p10le" if preserve_10bit else "yuv420p"
+            dither = "scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed," if (any_10bit and not preserve_10bit) else ""
             global_in, per_in = _split_route_input_args(route.input_args)
             input_flags = [*global_in]
             graph = []
@@ -1989,22 +2006,20 @@ def assemble(args):
                 graph.append(
                     f"[{idx}:v:{clip['video_stream']}]"
                     f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
-                    f"setpts=PTS-STARTPTS,fps={fps_expr},format=yuv420p[{out_lbl}]"
+                    f"setpts=PTS-STARTPTS,fps={fps_expr},{dither}format={target_fmt}[{out_lbl}]"
                 )
             if len(clips) > 1:
                 inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
                 graph.append(f"{inputs_cat}concat=n={len(clips)}:v=1:a=0[joined]")
 
-            post_filters = []
+            cur_lbl = "joined"
             if ass_path is not None:
-                post_filters.append(subtitle_filter("subtitle.ass"))
+                graph.append(subtitle_overlay_graph(cur_lbl, "subtitled", "subtitle.ass", ffmpeg_exe=ff_exe, tag="asm"))
+                cur_lbl = "subtitled"
             if route.video_filter:
-                post_filters.append(route.video_filter.lstrip(","))
-            if post_filters:
-                graph.append(f"[joined]{','.join(post_filters)}[vout]")
-                v_map = "[vout]"
-            else:
-                v_map = "[joined]"
+                graph.append(f"[{cur_lbl}]{route.video_filter.lstrip(',')}[vout]")
+                cur_lbl = "vout"
+            v_map = f"[{cur_lbl}]"
 
             audio_flags = ["-an"]
             if audio_path is not None:
@@ -2016,7 +2031,7 @@ def assemble(args):
                     "-c:a",
                     "aac",
                     "-b:a",
-                    "256k",
+                    "320k",
                     "-ar",
                     "48000",
                     "-af",
@@ -2069,14 +2084,19 @@ def assemble(args):
                 f"Assembled frame count {observed_frames} did not match planned {total_frames}"
             )
         if audio_path is not None:
-            rendered_meta = metadata(result)
+            rendered_meta = metadata(result, use_cache=False)
             if not any(s["codec_type"] == "audio" for s in rendered_meta["streams"]):
                 raise ValueError("Assembled output is missing the requested audio stream")
         result.replace(target)
 
+    qrep = build_quality_report(
+        primary_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+        calibration=calibration, color_tags=color,
+    )
     return {
         "output": str(target),
         "pipeline": "native_yuv420p_filter_complex",
+        "quality_mode": quality_mode,
         "clips": len(clips),
         "total_frames": total_frames,
         "fps": fps_expr,
@@ -2089,6 +2109,7 @@ def assemble(args):
         "subtitles": str(ass_path) if ass_path is not None else None,
         "attempts": attempts,
         "calibration": calibration,
+        "quality_report": qrep,
     }
 
 
@@ -2127,7 +2148,7 @@ def remux(args):
                 "-c:a",
                 "aac",
                 "-b:a",
-                "256k",
+                "320k",
                 "-af",
                 f"apad,atrim=duration={duration}",
                 "-movflags",
@@ -2161,10 +2182,6 @@ def main():
         help="optional interval in seconds when using --window (omit to extract every frame in window)",
     )
     inspect.add_argument("--width", type=int, default=640)
-    inspect.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
-    inspect.add_argument(
-        "--no-auto-dlog", action="store_true", help="turn off automatic source D-Log conversion",
-    )
     inspect.add_argument(
         "--index",
         type=Path,
@@ -2179,11 +2196,7 @@ def main():
                         help="seconds from the first displayed picture")
     screenshots.add_argument("--bit-depth", type=int, choices=(8, 16), default=8)
     screenshots.add_argument("--preview-width", type=int, default=1920, choices=range(64, 3841), metavar="64..3840", help="maximum width of candidate previews")
-    screenshots.add_argument("--accurate-preview", action="store_true",
-                             help="apply LUT before downsizing time-based candidates")
     screenshots.add_argument("--index", type=Path, help="reuse a local timestamp index")
-    screenshots.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
-    screenshots.add_argument("--no-auto-dlog", action="store_true", help="keep the recorded color")
     screenshots.add_argument("--fingerprint", choices=("strict", "trusted-local"), default="trusted-local")
     thumbnails = subs.add_parser(
         "overview", help="sample a bounded number of times for a timeline preview"
@@ -2199,10 +2212,6 @@ def main():
     render.add_argument("output", type=Path)
     render.add_argument("--start", type=float, default=0)
     render.add_argument("--duration", type=float)
-    render.add_argument("--dlog-lut", type=Path, help="explicit local D-Log to Rec.709 .cube")
-    render.add_argument(
-        "--no-auto-dlog", action="store_true", help="turn off automatic source D-Log conversion",
-    )
     render.add_argument("--ass", type=Path)
     render.add_argument("--cues", type=Path)
     render.add_argument("--fps", help="overlay frame rate, such as 24000/1001")
@@ -2215,6 +2224,12 @@ def main():
         "--encoder",
         choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
         default="auto",
+    )
+    render.add_argument(
+        "--quality-mode",
+        choices=list(QUALITY_MODES),
+        default=DEFAULT_QUALITY_MODE,
+        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
     )
     render.add_argument(
         "--no-faststart",
@@ -2267,6 +2282,12 @@ def main():
         default="auto",
     )
     join.add_argument(
+        "--quality-mode",
+        choices=list(QUALITY_MODES),
+        default=DEFAULT_QUALITY_MODE,
+        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
+    )
+    join.add_argument(
         "--no-faststart",
         action="store_true",
         help="skip relocating MP4 metadata for an intermediate local assembly",
@@ -2282,6 +2303,12 @@ def main():
         "--encoder",
         choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
         default="auto",
+    )
+    smart_cat.add_argument(
+        "--quality-mode",
+        choices=list(QUALITY_MODES),
+        default=DEFAULT_QUALITY_MODE,
+        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
     )
     args = parser.parse_args()
     try:

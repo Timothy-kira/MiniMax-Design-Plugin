@@ -15,7 +15,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 
 用 `preflight_only: true` 核对实际 GPU、内存与磁盘空间。生成任务在同一台 VM 上完成这些检查后再加载模型。模型精度、剪枝和编码器量化从卡里读取。
 
-已存进 Design 画布的参考素材可在 `plan_video` 的 `design_references` 中按槽位指定项目与确切版本，例如 `{"image_1":{"project_id":"p_…","version_id":"ver_…"}}`。插件直接读取 Design 保管的本机文件并冻结其 SHA-256。其他槽位仍可用 `references` 填本地原路径，每个槽位只填一种来源。沿用已采用的画布版本，省去另行导出一份参考文件。
+已存进 Studio Vault 的参考素材可在 `plan_video` 中通过 `vault_references` 按槽位直接传资产 ID 或精确版本 ID（例如 `{"image_1": "ast-…", "audio_1": "ver-…"}`），或直接传 `from_prompt_binding="<提示词>.md"` 自动从已绑定的 `.assets.json` 载入有序多模态素材。其他槽位仍可用 `references` 填本地原路径，每个槽位只填一种来源。
 
 同一个作品因单次时长限制拆成多段，且模型卡、LoRA、参考素材和画幅相同时，用一个 `plan_video` 的 `segments` 提交。按播放顺序填写各段的 `id`、`prompt`、`seconds` 和可选 `seed`。所有段共享一台 Colab VM 和一个 ComfyUI 进程，模型缓存可跨段复用。每段生成后立即下载并校验，在 `segment_outputs` 查看路径。全批交付完成后释放 VM，已校验的分段继续可用。失败时进入审核流程。
 
@@ -23,7 +23,7 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 - 在原生 H3 参考生视频卡（`h3-r2v` / `h3-r2v-1080`）上用 `segments` 提交 2–16 段时，整批默认启用 `continuation="previous_tail"`（原生 22 帧音画重叠接续，适合同一场景的 30 秒双 15 秒 / 60 秒四 15 秒连续成片）。
 - **不需要镜头互相关联时（例如一次在同台 A100 上生成 5 个互不相关的独立镜头）**：在 `plan_video` 顶层传 **`continuation="independent"`**，所有镜头互不参考前一段、不额外生成 22 帧重叠预算。
 - **需要混排接续与硬切时**：直接在 `segments` 的单个镜头条目里覆盖 **`"continuation": "independent"`** 或 **`"previous_tail"`**（例如镜头 1–2 连拍，镜头 3 独立新场景，镜头 4–5 独立镜头）。
-- **每个镜头使用不同参考素材**：支持在 `segments` 的单个条目内直接传 **`references`** 或 **`design_references`**（与顶层槽位校验规则一致，相同内容按 `sha256` 自动去重上传；未填则继承顶层 `references`）。
+- **每个镜头使用不同参考素材**：支持在 `segments` 的单个条目内直接传 **`references`**（与顶层槽位校验规则一致，相同内容按 `sha256` 自动去重上传；未填则继承顶层 `references` / `vault_references`）。
 
 **采样中途热中断、热换镜与热机复用（不丢已抢到的显卡、不重下底模、不重载显存）：**
 - **采样中途直接热换镜（一步到位）**：作业处于 `sampling` / `generating` / `uploading` / `preparing_runtime` 时，直接用新提示词、新分段列表、新参考图或新 LoRA 调用 `plan_video` 生成新计划，再调用 **`resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud=true)`**（要求同账号、同模型卡、同底模权重与当前已分配的 GPU/变体）。插件会立即向远端 ComfyUI 发送 `/interrupt` + 清空队列，**保留当前 Colab VM、ComfyUI 进程与已加载进显存的底模权重**，自动增量同步变动后的参考图/新 LoRA、归档上一轮已下载成品到 `round-N/` 与 `round-outputs-history.json`，并马上在同一台热机上开跑新一轮（必要时自动延长超时截止线）。
@@ -95,7 +95,7 @@ ComfyUI 启动时，基础 pip 支持 `--python` 则直接创建不带 pip 的�
 
 `plan_video(cli_transport="configured")` 使用账号保存的传输。`auto` 沿用已配置的 WSL 或明确的网络路由。本机受管 CLI 作为显式选项时，先用 `doctor(live=true, cli_transport="native")` 核对版本与账号，通过后才用 `native` 规划新作业。Windows 下，该只读检查确认身份和 CLI 可达性，GPU 分配和生成需要另行验证。配置了明确网络路由的账号继续使用该路由。计划回执显示首选路径，启动后保存实际绑定并记录 `cli_route_bound`，恢复核查和释放走绑定路径并实时复核账号。原生模式优先使用 uv 工具目录中版本匹配的官方 CLI，入口缺失或版本不同则由 uv 启动绑定版本。
 
-首次 Design 查询会自动唤醒客户端并验证项目连接，`ensure_design` 用于诊断连接。获得项目和任务 ID 后用 `continue_design_task` 登记，支持等待原任务。掉线时用 `recover_design_task` 按明确任务 ID 或会话与工具调用凭据恢复；结果不唯一时由用户选定任务。用 `design_asset_members` 批量读取构图成员；用 `list_task_handoffs` 找回已有登记。生成提示词按官方 `sd25-pe` 或用户已给定的原文。需要读取现有 ComfyUI 节点时用 `read_design_workflow`，经授权可用 `deliver_video_to_design` 导入已核验的单段或成片。
+历史本地作业交接记录可用 `list_task_handoffs` 查询；成品归档、版本血缘与成片定稿统一通过原生 Studio Vault（`studio_asset` / `studio_deliverable`）管理，无需依赖外部 MiniMax Design 桌面客户端。生成提示词按官方 `sd25-pe` 或用户已给定的原文。
 
 下载传输失败时插件自动重试一次。作业遇错且租约仍待处理时进入 `review_pending`，事件日志记录 `diagnostic_required`。先用 `review_runtime(action="inspect", probe_exec=True)`（或 `probe_session`）核对实际实例与内核 `exec` 可达性，再查出错阶段、插件调用链和可复用资产。若 `status` 显示 `IDLE` 但 `exec` 探测超时（exit 124 / `exec_reachable: false`），按该作业的命名会话核对是否能继续使用，释放时检查该会话的回执。`wsl.exe` 产生的 UTF-16LE 空字节警告会由 `clean_cli_text` 剥离，避免干扰日志与错误判读。可修复且 `exec_reachable: true` 时用 `keep` 记录继续使用的依据。确认无需保留时用 `release` 记录原因并清理。修复已复现的插件缺陷后验证并更新相关 skill。
 

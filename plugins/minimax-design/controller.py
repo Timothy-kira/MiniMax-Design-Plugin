@@ -185,8 +185,6 @@ def configure_runtime(**changes):
         raise ValueError("Drive caching needs a relative folder name and is exclusive with cache_dir")
     if config.get("offline") and (drive or not config.get("cache_dir")):
         raise ValueError("Offline setup needs an already-mounted cache_dir with an executable environment")
-    if config.get("design_executable") and not Path(config["design_executable"]).is_absolute():
-        raise ValueError("Design launcher path must be absolute")
     if "asset_workers" in config and (type(config["asset_workers"]) is not int or not 1 <= config["asset_workers"] <= 6):
         raise ValueError("asset_workers must be an integer from 1 through 6")
     if "download_streams" in changes:
@@ -929,8 +927,47 @@ def doctor(name="", live=False, cli_transport="auto"):
     return result
 
 
+def _resolve_vault_plan_references(arguments):
+    """Expand ``from_prompt_binding`` and ``vault_references`` into concrete local file paths."""
+    refs = dict(arguments.get("references") or {})
+    binding_path = arguments.get("from_prompt_binding")
+    if binding_path:
+        import prompt_bindings
+
+        bound = prompt_bindings.get_prompt_assets(binding_path)
+        if not bound.get("usable", True):
+            raise ValueError(bound.get("warning") or f"Prompt binding is inactive: {binding_path}")
+        for item in bound.get("assets") or []:
+            kind = item.get("kind")
+            slot = item.get("slot")
+            fpath = item.get("path")
+            if kind in ("image", "video", "audio") and isinstance(slot, int) and isinstance(fpath, str) and fpath:
+                key = f"{kind}_{slot}"
+                refs.setdefault(key, fpath)
+    vault_refs = arguments.get("vault_references")
+    if vault_refs is not None:
+        if not isinstance(vault_refs, dict):
+            raise ValueError("vault_references must map reference slots (e.g. image_1) to Studio Vault asset/version IDs")
+        import asset_vault
+
+        for slot_key, ref_id in vault_refs.items():
+            if not isinstance(ref_id, str) or not ref_id.strip():
+                raise ValueError(f"vault_references[{slot_key!r}] must be a nonempty Studio Vault asset or version ID")
+            is_ver = ref_id.startswith("ver-")
+            resolved = asset_vault.resolve_asset_file_path(
+                asset_id=None if is_ver else ref_id,
+                version_id=ref_id if is_ver else None,
+            )
+            if not resolved or not Path(resolved).is_file():
+                raise ValueError(f"Studio Vault asset {ref_id!r} for slot {slot_key!r} has no readable local file")
+            refs[slot_key] = resolved
+    if refs:
+        arguments["references"] = refs
+
+
 def plan_video(**arguments):
     raw_plan_args = {k: v for k, v in arguments.items() if k not in {"hf_token"}}
+    _resolve_vault_plan_references(arguments)
     cli_transport = validate_cli_transport(arguments.get("cli_transport", "auto"))
     runtime_shape = arguments.get("runtime_shape", "auto")
     if runtime_shape not in RUNTIME_SHAPES:
@@ -943,48 +980,7 @@ def plan_video(**arguments):
     queue_hook_mode = arguments.get("queue_hook", config.get("queue_hook", "events"))
     if queue_hook_mode not in QUEUE_HOOK_MODES:
         raise ValueError("queue_hook must be events, notify, or off")
-    design_references = arguments.pop("design_references", {})
-    if not isinstance(design_references, dict) or any(
-            not isinstance(slot, str) or not slot or not isinstance(ref, dict)
-            or set(ref) != {"project_id", "version_id"}
-            or any(not isinstance(value, str) or not value.strip() for value in ref.values())
-            for slot, ref in design_references.items()):
-        raise ValueError("Design references require a project_id and version_id for each reference slot")
-    if design_references:
-        from design_bridge import version_file
-
-        local_references = arguments.get("references", {})
-        if not isinstance(local_references, dict) or local_references.keys() & design_references.keys():
-            raise ValueError("Use either a local path or a Design version for each reference slot")
-        arguments["references"] = {**local_references, **{
-            slot: version_file(ref["project_id"], ref["version_id"]) for slot, ref in design_references.items()
-        }}
-    if isinstance(arguments.get("segments"), list):
-        resolved_segments = []
-        for seg in arguments["segments"]:
-            if isinstance(seg, dict) and seg.get("design_references"):
-                from design_bridge import version_file
-                seg_copy = dict(seg)
-                seg_drefs = seg_copy.pop("design_references")
-                if not isinstance(seg_drefs, dict) or any(
-                        not isinstance(slot, str) or not slot or not isinstance(ref, dict)
-                        or set(ref) != {"project_id", "version_id"}
-                        or any(not isinstance(value, str) or not value.strip() for value in ref.values())
-                        for slot, ref in seg_drefs.items()):
-                    raise ValueError("Segment design_references require a project_id and version_id for each slot")
-                seg_lrefs = seg_copy.get("references", {})
-                if not isinstance(seg_lrefs, dict) or seg_lrefs.keys() & seg_drefs.keys():
-                    raise ValueError("Use either a local path or a Design version for each segment reference slot")
-                seg_copy["references"] = {**seg_lrefs, **{
-                    slot: version_file(ref["project_id"], ref["version_id"]) for slot, ref in seg_drefs.items()
-                }}
-                resolved_segments.append(seg_copy)
-            else:
-                resolved_segments.append(seg)
-        arguments["segments"] = resolved_segments
     plan = make_plan(ROOT, arguments, config)
-    if design_references:
-        plan["design_references"] = design_references
     preflight_only = arguments.get("preflight_only", False)
     if type(preflight_only) is not bool:
         raise ValueError("preflight_only must be a boolean")

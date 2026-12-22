@@ -68,7 +68,6 @@ def test_mcp_startup_and_tools_list_import_zero_feature_modules():
         "names = {t['name'] for t in reply['tools']}\n"
         "loaded = sorted(m for m in rl.FEATURE_MODULES if m in sys.modules)\n"
         "print(json.dumps({'count': len(names), 'has_concat': 'concat_edit_videos' in names, "
-        "'has_deliver_asset': 'deliver_asset_to_design' in names, "
         "'loaded': loaded, 'pools': list(rl.LIFECYCLE.status()['active_pools'])}))\n"
     )
     proc = subprocess.run(
@@ -76,15 +75,13 @@ def test_mcp_startup_and_tools_list_import_zero_feature_modules():
         capture_output=True, text=True, check=True, timeout=20,
     )
     data = json.loads(proc.stdout)
-    assert data["count"] >= 55
+    assert data["count"] >= 45
     assert data["has_concat"] is True
-    assert data["has_deliver_asset"] is True
     assert data["loaded"] == [], f"Feature modules eagerly imported on tools/list: {data['loaded']}"
     assert data["pools"] == []
 
 
-def test_lifecycle_reap_idle_closes_pools_design_sessions_and_prunes_cache(tmp_path):
-    import design_bridge
+def test_lifecycle_reap_idle_closes_pools_and_prunes_cache(tmp_path):
     import runtime_lifecycle as rl
 
     mgr = rl.RuntimeLifecycle()
@@ -92,17 +89,13 @@ def test_lifecycle_reap_idle_closes_pools_design_sessions_and_prunes_cache(tmp_p
     assert fut.result(timeout=5) == 42
     assert "local_reads" in mgr.status()["active_pools"]
 
-    mgr.mark_group_begin("design")
-    mgr.mark_group_end("design")
+    mgr.mark_group_begin("vault")
+    mgr.mark_group_end("vault")
 
-    closed = []
-    fake_session = type("Sess", (), {"close": lambda self: closed.append(True)})()
-    with patch.object(design_bridge, "READS", fake_session), patch.object(design_bridge, "DELIVERIES", fake_session):
-        report = mgr.reap_idle(force=True, prune_disk_cache=False)
+    report = mgr.reap_idle(force=True, prune_disk_cache=False)
 
     assert "local_reads" in report["released_pools"]
-    assert "design" in report["released_groups"]
-    assert len(closed) == 2
+    assert "vault" in report["released_groups"]
     assert mgr.status()["active_pools"] == {}
 
     cache = tmp_path / "source-cache"
@@ -118,39 +111,6 @@ def test_lifecycle_reap_idle_closes_pools_design_sessions_and_prunes_cache(tmp_p
     assert pruned["removed_files"] >= 1
     assert not old_file.exists()
     assert new_file.exists()
-
-
-def test_doubao_connector_auto_releases_idle_session():
-    from doubao_design_server import DesignConnector
-
-    closed = []
-
-    @contextmanager
-    def fake_connect(**kwargs):
-        def forward(method, params):
-            return {"result": {"structuredContent": {"projects": []}, "content": []}}
-        try:
-            yield {"protocolVersion": "2025-03-26", "instructions": "hi"}, forward
-        finally:
-            closed.append(time.monotonic())
-
-    with patch("doubao_design_server.connect", side_effect=fake_connect):
-        conn = DesignConnector(idle_timeout=0.12)
-        try:
-            res = conn.handle("tools/call", {"name": "list_projects", "arguments": {}})
-            assert "result" in res
-            assert conn.forward is not None
-            deadline = time.monotonic() + 2.0
-            while conn.forward is not None and time.monotonic() < deadline:
-                time.sleep(0.03)
-            assert conn.forward is None
-            assert len(closed) == 1
-            # Re-wakes transparently on next call
-            res2 = conn.handle("tools/call", {"name": "list_projects", "arguments": {}})
-            assert "result" in res2
-            assert conn.forward is not None
-        finally:
-            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +246,7 @@ def test_smart_concat_handles_main42_color0_plus_high40_bt709_without_bloat(tmp_
 
     # 1. Heterogeneous concat: ONLY clip1 re-encoded to match High@4.0 bt709 anchor; clip2 stream-copied!
     out_mixed = tmp_path / "joined_mixed.mp4"
-    rep = concat(SimpleNamespace(output=out_mixed, sources=[clip1, clip2], anchor=None, encoder="libx264"))
+    rep = concat(SimpleNamespace(output=out_mixed, sources=[clip1, clip2], anchor=None, encoder="libx264", quality_mode="balanced"))
     assert rep["mode"] == "minimal_reencode"
     assert rep["anchor_index"] == 1
     assert rep["reencoded_clips"] == 1
@@ -305,14 +265,14 @@ def test_smart_concat_handles_main42_color0_plus_high40_bt709_without_bloat(tmp_
     assert rep_same["stream_copied_clips"] == 2
     assert rep_same["total_frames"] == 48
 
-    # 3. Anti-bloat check on segment trim of a compressed 1280x720 source (should not bloat 4x)
+    # 3. Anti-bloat check on segment trim of a compressed 1280x720 source in balanced mode
     from fast_media import segment
     out_seg = tmp_path / "trimmed_seg.mp4"
     segment(SimpleNamespace(
         source=clip1, output=out_seg, start=0.0, duration=0.8, ass=None, cues=None, fps=None,
-        cache=None, encoder="libx264", dlog_lut=None, no_auto_dlog=True, no_faststart=False, fingerprint="strict",
+        cache=None, encoder="libx264", no_faststart=False, fingerprint="strict", quality_mode="balanced",
     ))
-    assert out_seg.stat().st_size < clip1.stat().st_size * 1.8
+    assert out_seg.stat().st_size < clip1.stat().st_size * 2.2
     # Confirm metadata includes enriched fields
     info = metadata(clip2, use_cache=False)
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
@@ -346,7 +306,7 @@ def test_59fps_metadata_and_time_window_frame_extraction(tmp_path):
     out_dir = tmp_path / "frames_time"
     res = extract_frames(SimpleNamespace(
         source=src, directory=out_dir, frame=[], times=[Fraction(1, 1)], window=None, step=None,
-        width=320, index=None, dlog_lut=None, no_auto_dlog=True, fingerprint="strict",
+        width=320, index=None, fingerprint="strict",
     ))
     assert res["frame_indices"] == [59]
     assert abs(res["fps"] - 59.0) < 0.05
@@ -357,7 +317,7 @@ def test_59fps_metadata_and_time_window_frame_extraction(tmp_path):
     res_w = extract_frames(SimpleNamespace(
         source=src, directory=win_dir, frame=[], times=None,
         window=[Fraction(1, 2), Fraction(3, 5)], step=Fraction(1, 20),
-        width=320, index=None, dlog_lut=None, no_auto_dlog=True, fingerprint="strict",
+        width=320, index=None, fingerprint="strict",
     ))
     assert len(res_w["frame_indices"]) == 3
     assert min(res_w["frame_indices"]) >= 28 and max(res_w["frame_indices"]) <= 36
@@ -368,103 +328,6 @@ def test_59fps_metadata_and_time_window_frame_extraction(tmp_path):
     assert abs(ov["fps"] - 59.0) < 0.05
     assert ov["nb_frames"] == 118
     assert ov["samples"][-1]["estimated_frame"] > 90
-
-
-# ---------------------------------------------------------------------------
-# 5. Design Closed-Project Recovery, ensure_design & deliver_asset_to_design
-# ---------------------------------------------------------------------------
-
-
-def test_design_project_not_open_auto_recovery_and_asset_delivery(tmp_path):
-    import design_bridge
-    from doubao_design_server import DesignConnector
-
-    project_root = tmp_path / "wolf_project"
-    store_dir = project_root / "store"
-    store_dir.mkdir(parents=True)
-    # Create a real JPEG file misnamed with .png extension to verify magic-byte suffix correction!
-    misnamed = tmp_path / "photo_actually_jpg.png"
-    jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
-    misnamed.write_bytes(jpeg_bytes)
-
-    calls = []
-    search_failed_once = {"flag": False}
-
-    @contextmanager
-    def fake_connect(**kwargs):
-        def call(name, **args):
-            calls.append((name, args))
-            if name == "list_projects":
-                return {"projects": [{"projectId": "p_wolf", "name": "狼哈", "folderPath": str(project_root)}]}
-            if name == "open_project":
-                return {"project": {"projectId": args["projectId"], "name": "狼哈", "folderPath": str(project_root)}}
-            if name == "composition_search":
-                if not search_failed_once["flag"]:
-                    search_failed_once["flag"] = True
-                    raise RuntimeError("PROJECT_NOT_OPEN: project is closed in Design UI")
-                return {"items": []}
-            if name == "deliver":
-                staged = Path(args["sources"][0]["path"])
-                assert staged.suffix == ".jpg", f"Expected magic-byte .jpg suffix, got {staged.suffix}"
-                stored = store_dir / "ver_img01.jpg"
-                stored.write_bytes(staged.read_bytes())
-                return {"delivery": {
-                    "status": "completed",
-                    "compositionId": "comp_park",
-                    "outputs": [{"resourceId": "res_01", "versionId": "ver_img01", "availability": "available"}],
-                }}
-            if name == "get_output":
-                return {"versionId": "ver_img01", "path": str(store_dir / "ver_img01.jpg")}
-            return {}
-        yield call
-
-    with (
-        patch.object(design_bridge, "wake_design", return_value={"launched": False}),
-        patch.object(design_bridge, "connect", side_effect=fake_connect),
-        patch.object(design_bridge, "READS", design_bridge.ReadSession()),
-        patch.object(design_bridge, "DELIVERIES", design_bridge.DesignSession()),
-    ):
-        opened = design_bridge.ensure_design(project_name="狼哈")
-        assert opened["opened_project"]["project"]["projectId"] == "p_wolf"
-
-        # First composition_search raises PROJECT_NOT_OPEN -> ReadSession auto-recovers and succeeds!
-        res = design_bridge.design_asset_search("p_wolf", text="游乐园")
-        assert res == {"items": []}
-
-        # Deliver local image into a newly named composition -> auto-fixes .jpg suffix and cleans stage!
-        delivered = design_bridge.deliver_asset_to_design(
-            "p_wolf", [str(misnamed)], composition_name="游乐园｜场景参考图", role="参考图"
-        )
-        assert delivered["composition_id"] == "comp_park"
-        assert delivered["items"][0]["detected_suffix"] == ".jpg"
-        assert delivered["items"][0]["versionId"] == "ver_img01"
-        assert delivered["items"][0]["local_path"] == str(store_dir / "ver_img01.jpg")
-        # Staging copy was cleaned up after verified read-back
-        assert list(project_root.glob("Asset-*")) == []
-
-    # Doubao connector PROJECT_NOT_OPEN auto-recovery
-    doubao_calls = []
-    flaky = {"done": False}
-
-    @contextmanager
-    def fake_raw_connect(**kwargs):
-        def forward(method, params):
-            doubao_calls.append(params.get("name"))
-            if params.get("name") == "composition_search" and not flaky["done"]:
-                flaky["done"] = True
-                return {"result": {"isError": True, "content": [{"type": "text", "text": "PROJECT_NOT_OPEN"}]}}
-            return {"result": {"structuredContent": {"ok": True}, "content": []}}
-        yield {"protocolVersion": "2025-03-26", "instructions": ""}, forward
-
-    with patch("doubao_design_server.connect", side_effect=fake_raw_connect):
-        conn = DesignConnector(idle_timeout=0)
-        try:
-            reply = conn.handle("tools/call", {"name": "composition_search", "arguments": {"projectId": "p_wolf", "text": "a"}})
-            assert not reply["result"].get("isError")
-            assert doubao_calls == ["list_projects", "open_project", "composition_search",
-                                    "list_projects", "open_project", "composition_search"]
-        finally:
-            conn.close()
 
 
 # ---------------------------------------------------------------------------

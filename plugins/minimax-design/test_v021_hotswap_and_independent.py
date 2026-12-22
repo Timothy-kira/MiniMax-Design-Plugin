@@ -218,7 +218,7 @@ class TestV021HotSwapAndIndependent(unittest.TestCase):
         seg_props = props["segments"]["items"]["properties"]
         self.assertIn("continuation", seg_props)
         self.assertIn("references", seg_props)
-        self.assertIn("design_references", seg_props)
+        self.assertIn("references", seg_props)
 
         _, cancel_schema = tool_registry.TOOLS["cancel_video"]
         self.assertIn("keep_runtime", cancel_schema["inputSchema"]["properties"])
