@@ -13,11 +13,12 @@ from media_index import digest
 
 FPS = 24
 FRAME_TICK = Fraction(1, FPS)
-PICTURE_CODEC = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "15")
+PICTURE_CODEC = ("-c:v", "libx264", "-preset", "fast", "-crf", "14")
+COLOR_TAGS = ("-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709")
 
 
-def picture_codec_args(sources):
-    """Select source-bitrate-aware libx264 flags so compressed clips do not bloat 3-4x."""
+def picture_codec_args(sources, *, width=None, height=None):
+    """Select source-bitrate-aware studio libx264 flags preserving crisp visual quality."""
     bitrates = []
     for item in sources:
         try:
@@ -28,8 +29,9 @@ def picture_codec_args(sources):
         except (OSError, RuntimeError, ValueError):
             continue
     max_bps = max(bitrates) if bitrates else None
-    opts = adapt_codec_options("libx264", list(PICTURE_CODEC[2:]), "picture", source_bitrate_bps=max_bps)
-    return ("-c:v", "libx264", *opts)
+    opts = adapt_codec_options("libx264", list(PICTURE_CODEC[2:]), "picture",
+                               source_bitrate_bps=max_bps, width=width, height=height)
+    return ("-c:v", "libx264", *opts, *COLOR_TAGS)
 
 
 def _ffprobe():
@@ -197,12 +199,13 @@ def trim_segment(segment, output):
     audio = ["-an"]
     if overlap is not None:
         audio = ["-map", "0:a:0", "-af", audio_filter(source_probe, 0, wanted)
-                 + f",aresample={source_probe['sample_rate']}:first_pts=0", "-c:a", "aac"]
+                 + f",aresample={source_probe['sample_rate']}:first_pts=0", "-c:a", "aac", "-b:a", "256k"]
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror",
         "-copyts", "-i", str(source), "-map", "0:v:0", "-vf",
         f"trim=end_frame={wanted},setpts=PTS-STARTPTS", "-fps_mode", "passthrough",
-        *picture_codec_args([source]), *audio, "-movflags", "+faststart", str(target),
+        *picture_codec_args([source], width=source_probe["width"], height=source_probe["height"]),
+        *audio, "-movflags", "+faststart", str(target),
     ])
     rendered = probe_video(target)
     if (rendered["frames"], rendered["width"], rendered["height"], rendered["video_start"]) != (

@@ -17,7 +17,7 @@ from time import perf_counter
 
 from capture_color_lut import REC709_FRAME_FILTER, REC709_TAGS, SEGMENT_LUT_FILTER, stage_lut
 
-SCHEMA = 2
+SCHEMA = 3
 SAMPLE_TIMEOUT = 15
 PROFILE_TIMEOUT = 48
 PROXY_SCALE = "scale=w='max(2,trunc(min(iw,960)/2)*2)':h=-2"
@@ -35,9 +35,9 @@ SUBTITLE_EXPORT_OPTIONS = {
     "libx264": ["-preset", "fast", "-crf", "14"],
     "h264_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "15", "-b:v", "0"],
     "h264_qsv": ["-global_quality", "15"],
-    "h264_amf": ["-quality", "balanced", "-rc", "cqp", "-qp_i", "14", "-qp_p", "16"],
-    "h264_videotoolbox": ["-q:v", "75", "-allow_sw", "0"],
-    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "15"],
+    "h264_amf": ["-quality", "quality", "-rc", "cqp", "-qp_i", "14", "-qp_p", "15"],
+    "h264_videotoolbox": ["-q:v", "85", "-allow_sw", "0"],
+    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "14"],
 }
 
 
@@ -251,7 +251,7 @@ def _hardware(threads):
 
 def _quantize_kbps(kbps):
     """Snap VBV rate caps to clean tiers for stable caching and predictable sizing."""
-    tiers = (800, 1200, 1800, 2500, 3500, 5000, 7000, 9500, 13000, 18000)
+    tiers = (1200, 1600, 2000, 2400, 3000, 4000, 5500, 7500, 10000, 14000, 19000, 26000, 35000)
     for tier in tiers:
         if kbps <= tier:
             return tier
@@ -310,38 +310,44 @@ def probe_source_bitrate_bps(media, source=None, video_stream=None):
 
 
 def adapt_codec_options(name, base_options, workload, *, source_bitrate_bps=None, width=None, height=None):
-    """Keep high quality without bloating already-compressed web/AI video sources.
+    """Preserve studio visual fidelity without runaway file-size bloat on compressed web/AI sources.
 
     Camera originals (>= 16 Mbps), tiny test frames (< 100k px), or unknown-bitrate sources
-    keep the base studio options. Already-compressed real videos (< 16 Mbps) use quality-targeted
-    VBV rate control so encoders preserve crisp detail/subtitles without allocating 3-4x bits
-    to re-encode old noise.
+    keep the base studio options. Already-compressed videos (< 16 Mbps) stay at high visual
+    quality (CRF 14-15 / CQP 14-16 / VideoToolbox q=82-85) with generous VBV headroom so fine
+    skin/hair detail and subtitles never degrade or macroblock (avoiding broken AMF qvbr).
     """
     if workload == "proxy" or source_bitrate_bps is None or source_bitrate_bps >= 16_000_000:
         return list(base_options)
-    if width and height and (int(width) * int(height)) < 100_000:
+    pixels = (int(width) * int(height)) if (width and height) else None
+    if pixels is not None and pixels < 100_000:
         return list(base_options)
     is_sub = workload in SUBTITLE_WORKLOADS
-    headroom = 1.45 if is_sub else 1.25
-    floor_kbps = 1200 if is_sub else 800
+    headroom = 1.95 if is_sub else 1.55
+    if pixels is not None and pixels >= 1_800_000:
+        floor_kbps = 3500 if is_sub else 2500
+    elif pixels is not None and pixels >= 800_000:
+        floor_kbps = 2200 if is_sub else 1600
+    else:
+        floor_kbps = 1600 if is_sub else 1200
     raw_kbps = max(floor_kbps, round(source_bitrate_bps * headroom / 1000.0))
-    max_k = _quantize_kbps(min(18000, raw_kbps))
-    buf_k = max_k * 2
-    target_k = max(400, round(max_k * 0.85))
+    max_k = _quantize_kbps(min(35000, raw_kbps))
+    buf_k = round(max_k * 1.5) if is_sub else max_k
     if name == "libx264":
-        return ["-preset", "fast", "-crf", "17" if is_sub else "18", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+        return ["-preset", "fast", "-crf", "14" if is_sub else "16", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
     if name == "h264_amf":
-        return ["-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", "18" if is_sub else "19",
-                "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+        # Avoid AMF -rc qvbr which collapses to low-bitrate macroblocks; CQP preserves crisp quality.
+        return ["-quality", "quality", "-rc", "cqp",
+                "-qp_i", "14" if is_sub else "15", "-qp_p", "15" if is_sub else "16"]
     if name == "h264_nvenc":
-        return ["-preset", "p5" if is_sub else "p4", "-tune", "hq", "-rc", "vbr",
-                "-cq", "18" if is_sub else "19", "-b:v", "0", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+        return ["-preset", "p5", "-tune", "hq", "-rc", "vbr",
+                "-cq", "15" if is_sub else "16", "-b:v", "0", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
     if name == "h264_qsv":
-        return ["-global_quality", "18" if is_sub else "19", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+        return ["-global_quality", "15" if is_sub else "16", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
     if name == "h264_videotoolbox":
-        return ["-q:v", "70" if is_sub else "65", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k", "-allow_sw", "0"]
+        return ["-q:v", "85" if is_sub else "82", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k", "-allow_sw", "0"]
     if name == "h264_vaapi":
-        return ["-rc_mode", "VBR", "-b:v", f"{target_k}k", "-maxrate", f"{max_k}k", "-bufsize", f"{buf_k}k"]
+        return ["-rc_mode", "CQP", "-qp", "15" if is_sub else "16"]
     return list(base_options)
 
 

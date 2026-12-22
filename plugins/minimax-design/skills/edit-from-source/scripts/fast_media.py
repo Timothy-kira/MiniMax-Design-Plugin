@@ -31,23 +31,23 @@ from media_index import (GRADED_FRAME_PATTERN, atomic_write, cached_metadata, di
                          read_index, source_cache, source_stamp, terminal_time, write_index)
 
 ENCODERS = {
-    "libx264": ["-preset", "veryfast", "-crf", "15"],
+    "libx264": ["-preset", "fast", "-crf", "15"],
     "h264_nvenc": [
         "-preset",
-        "p4",
+        "p5",
         "-tune",
         "hq",
         "-rc",
         "vbr",
         "-cq",
-        "18",
+        "15",
         "-b:v",
         "0",
     ],
-    "h264_qsv": ["-global_quality", "18"],
-    "h264_amf": ["-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20"],
-    "h264_videotoolbox": ["-q:v", "65", "-allow_sw", "0"],
-    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "18"],
+    "h264_qsv": ["-global_quality", "15"],
+    "h264_amf": ["-quality", "quality", "-rc", "cqp", "-qp_i", "15", "-qp_p", "16"],
+    "h264_videotoolbox": ["-q:v", "82", "-allow_sw", "0"],
+    "h264_vaapi": ["-rc_mode", "CQP", "-qp", "15"],
 }
 
 
@@ -1722,9 +1722,11 @@ def concat(args):
             norm_path = stage / f"norm-{idx:03d}.mp4"
             codec_opts = adapt_codec_options(
                 "libx264",
-                ["-preset", "fast", "-crf", "17"],
+                ["-preset", "fast", "-crf", "15"],
                 "picture",
                 source_bitrate_bps=clip["bit_rate"] or anchor["bit_rate"],
+                width=expected_shape[0],
+                height=expected_shape[1],
             )
             vf_parts = []
             if (clip["width"], clip["height"]) != expected_shape:
@@ -1756,9 +1758,9 @@ def concat(args):
                     ):
                         cmd += ["-map", "0:a:0", "-c:a", "copy"]
                     else:
-                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", str(target_sr), "-ac", str(target_ch)]
+                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", str(target_sr), "-ac", str(target_ch)]
                 else:
-                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-shortest"]
             else:
                 cmd += ["-an"]
             cmd += ["-movflags", "+faststart", str(norm_path)]

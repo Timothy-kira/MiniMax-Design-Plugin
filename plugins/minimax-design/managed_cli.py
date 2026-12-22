@@ -31,7 +31,9 @@ def install_exec_compat(timeout_seconds, *, poll_stage=None):
     from importlib.metadata import version
 
     try:
-        if (version("google-colab-cli"), version("jupyter-kernel-client")) != ("0.8.0", "0.9.0"):
+        if (version("google-colab-cli"), version("jupyter-kernel-client")) not in {
+            ("0.8.0", "0.9.0"), ("0.8.1", "0.9.0"),
+        }:
             return False
     except PackageNotFoundError:
         return False
@@ -212,7 +214,9 @@ def latest():
 def prefix(version, poll_timeout=None):
     if not VERSION.fullmatch(version):
         raise ValueError("Invalid official CLI version")
-    launcher = "uvw" if os.name == "nt" and shutil.which("uvw") else "uv"
+    # Never use Windows GUI-subsystem 'uvw' here: inside CREATE_NO_WINDOW nested child processes,
+    # uvw detaches standard handles and returns empty stdout/stderr (breaking colab whoami/version).
+    launcher = "uv"
     command = ["colab"] if poll_timeout is None else [
         "python", "-I", "-B", "-u", "-X", "utf8", str(Path(__file__).resolve()),
         "--pinned-poll", str(poll_timeout), version,
@@ -263,8 +267,9 @@ def run_installed(version, args, poll_timeout=None, *, pinned=False):
         # If its entry metadata is broken, surface the setup failure without replay.
         if pinned:
             raise RuntimeError("Could not load the pinned official Colab CLI entry point")
-        return subprocess.call(prefix(version, poll_timeout) + args,
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        # Parent NativeCLI already spawned this process with CREATE_NO_WINDOW and captured pipes.
+        # Passing CREATE_NO_WINDOW again here drops inherited stdout/stderr pipes in nested uv on Windows.
+        return subprocess.call(prefix(version, poll_timeout) + args)
     sys.argv[:] = ["colab", *args]
     _silence_colab_update_check()
     if poll_timeout is not None and install_exec_compat(poll_timeout, poll_stage=stage):

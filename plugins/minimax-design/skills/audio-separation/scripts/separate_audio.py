@@ -1740,6 +1740,270 @@ def _remux_audio_into_video(
         }
 
 
+def _stem_cache_key(source_sha256: str, audio_stream: int, model_key: str, sr: int, reg_start: int | None, reg_end: int | None) -> str:
+    import hashlib
+    span = "full" if (reg_start is None and reg_end is None) else f"{reg_start}:{reg_end}"
+    raw = f"v1|{source_sha256}|{audio_stream}|{model_key}|{sr}|{span}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _find_stems_in_dir(directory: Path) -> tuple[Path, Path] | None:
+    if not directory.is_dir():
+        return None
+    voc = directory / "vocals.wav"
+    acc = directory / "accompaniment.wav"
+    if voc.is_file() and acc.is_file():
+        return voc, acc
+    vocs = sorted(directory.glob("*_vocals.wav"))
+    accs = sorted(directory.glob("*_accompaniment.wav"))
+    if vocs and accs:
+        return vocs[0], accs[0]
+    return None
+
+
+def _stem_cache_lookup(
+    cache_root: Path | None,
+    reuse_dir: Path | None,
+    *,
+    source_sha256: str,
+    audio_stream: int,
+    model_key: str,
+    sr: int,
+    reg_start: int,
+    reg_end: int,
+    total_frames: int,
+) -> dict | None:
+    import soundfile as sf
+
+    reg_len = reg_end - reg_start
+    if reuse_dir is not None:
+        pair = _find_stems_in_dir(reuse_dir)
+        if pair is not None:
+            voc_p, acc_p = pair
+            try:
+                vi = sf.info(str(voc_p))
+                ai = sf.info(str(acc_p))
+                if vi.samplerate == sr and ai.samplerate == sr and min(vi.frames, ai.frames) >= reg_len:
+                    frames = min(vi.frames, ai.frames)
+                    if frames >= reg_end:
+                        return {"vocals": voc_p, "accompaniment": acc_p, "offset": reg_start,
+                                "source": "reuse_stems_dir", "dir": reuse_dir}
+                    if abs(frames - reg_len) <= max(64, int(0.01 * sr)):
+                        return {"vocals": voc_p, "accompaniment": acc_p, "offset": 0,
+                                "source": "reuse_stems_dir", "dir": reuse_dir}
+            except Exception:
+                pass
+
+    if cache_root is None or not source_sha256 or not cache_root.is_dir():
+        return None
+
+    def _check_entry(entry_dir: Path, source_label: str) -> dict | None:
+        meta_p = entry_dir / "meta.json"
+        voc_p = entry_dir / "vocals.wav"
+        acc_p = entry_dir / "accompaniment.wav"
+        if not (meta_p.is_file() and voc_p.is_file() and acc_p.is_file()):
+            return None
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            if (meta.get("source_sha256") != source_sha256
+                    or int(meta.get("audio_stream", -1)) != audio_stream
+                    or meta.get("model_key") != model_key
+                    or int(meta.get("sample_rate", 0)) != sr):
+                return None
+            c_start = int(meta.get("reg_start", 0))
+            c_end = int(meta.get("reg_end", 0))
+            if c_start <= reg_start and c_end >= reg_end:
+                vi = sf.info(str(voc_p))
+                ai = sf.info(str(acc_p))
+                off = reg_start - c_start
+                if vi.samplerate == sr and ai.samplerate == sr and min(vi.frames, ai.frames) >= off + reg_len:
+                    meta["accessed_at"] = time.time()
+                    try:
+                        _atomic_write_json(meta_p, meta)
+                    except OSError:
+                        pass
+                    return {
+                        "vocals": voc_p,
+                        "accompaniment": acc_p,
+                        "offset": off,
+                        "source": source_label,
+                        "dir": entry_dir,
+                        "meta": meta,
+                    }
+        except Exception:
+            return None
+        return None
+
+    exact_key = _stem_cache_key(source_sha256, audio_stream, model_key, sr, reg_start, reg_end)
+    hit = _check_entry(cache_root / exact_key, "exact_region_cache")
+    if hit is not None:
+        return hit
+
+    full_key = _stem_cache_key(source_sha256, audio_stream, model_key, sr, None, None)
+    hit = _check_entry(cache_root / full_key, "full_file_cache")
+    if hit is not None:
+        return hit
+
+    # Also check any cached sub-range that completely covers [reg_start, reg_end]
+    try:
+        for child in sorted(cache_root.iterdir()):
+            if child.is_dir() and child.name not in (exact_key, full_key):
+                hit = _check_entry(child, "covering_region_cache")
+                if hit is not None:
+                    return hit
+    except OSError:
+        pass
+    return None
+
+
+def _prune_stem_cache(cache_root: Path, max_entries: int = 16, max_bytes: int = 4 * 1024 * 1024 * 1024) -> None:
+    import shutil
+    if not cache_root.is_dir():
+        return
+    entries = []
+    for child in cache_root.iterdir():
+        if not child.is_dir():
+            continue
+        meta_p = child / "meta.json"
+        accessed = 0.0
+        if meta_p.is_file():
+            try:
+                accessed = float(json.loads(meta_p.read_text(encoding="utf-8")).get("accessed_at") or 0.0)
+            except Exception:
+                accessed = child.stat().st_mtime
+        else:
+            accessed = child.stat().st_mtime
+        sz = sum(f.stat().st_size for f in child.rglob("*") if f.is_file())
+        entries.append((accessed, sz, child))
+    entries.sort(key=lambda item: item[0])
+    total_sz = sum(item[1] for item in entries)
+    while entries and (len(entries) > max_entries or total_sz > max_bytes):
+        _, sz, victim = entries.pop(0)
+        shutil.rmtree(victim, ignore_errors=True)
+        total_sz -= sz
+
+
+def _stem_cache_save(cache_root: Path, key: str, voc_src: Path, acc_src: Path, meta: dict) -> Path | None:
+    try:
+        entry_dir = cache_root / key
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_publish(voc_src, entry_dir / "vocals.wav")
+        _atomic_publish(acc_src, entry_dir / "accompaniment.wav")
+        now = time.time()
+        _atomic_write_json(entry_dir / "meta.json", {**meta, "created_at": now, "accessed_at": now})
+        _prune_stem_cache(cache_root)
+        return entry_dir
+    except OSError:
+        return None
+
+
+def _process_cached_stems_to_wavs(
+    voc_cache: Path,
+    acc_cache: Path,
+    cache_offset: int,
+    reg_len: int,
+    orig_pcm: Path,
+    reg_start: int,
+    sr: int,
+    *,
+    vocals_wav: Path | None,
+    acc_wav: Path | None,
+    sfx_wav: Path | None,
+    bgm_wav: Path | None,
+    cleaned_wav: Path | None,
+    subtype: str,
+    out_channels: int,
+    apply_mask: bool,
+    sfx_gain: float,
+    harmonic_weight: float,
+    time_median_frames: int,
+    freq_median_bins: int,
+    gaussian_sigma: float,
+    threads: int,
+    tracker: _ProgressTracker,
+    metrics: _StreamingMetrics | None,
+) -> dict:
+    """Fast O(1)-RAM stem slicing & STFT BGM-removal mask directly from cached vocals/accompaniment WAVs (zero ML inference)."""
+    import numpy as np
+    import soundfile as sf
+
+    run_mask = bool(apply_mask or sfx_wav is not None or bgm_wav is not None)
+    mask_pad = int(round(MASK_PAD_FRAMES * STFT_HOP * sr / UVR_SR))
+    mask_workers = max(1, min(8, threads))
+    blk = max(sr * 4, mask_pad * 2)
+
+    vf = sf.SoundFile(str(vocals_wav), mode="w", samplerate=sr, channels=out_channels, subtype=subtype) if vocals_wav else None
+    af = sf.SoundFile(str(acc_wav), mode="w", samplerate=sr, channels=out_channels, subtype=subtype) if acc_wav else None
+    sxf = sf.SoundFile(str(sfx_wav), mode="w", samplerate=sr, channels=out_channels, subtype=subtype) if sfx_wav else None
+    bgf = sf.SoundFile(str(bgm_wav), mode="w", samplerate=sr, channels=out_channels, subtype=subtype) if bgm_wav else None
+    cf = sf.SoundFile(str(cleaned_wav), mode="w", samplerate=sr, channels=out_channels, subtype=subtype) if cleaned_wav else None
+    vocals_meter = _StreamingGatedMeter(sr)
+
+    try:
+        with sf.SoundFile(str(voc_cache), mode="r") as cvf, sf.SoundFile(str(acc_cache), mode="r") as caf, sf.SoundFile(str(orig_pcm), mode="r") as of:
+            total_blks = max(1, math.ceil(reg_len / blk))
+            tracker.emit("reusing_cached_stems", 0, total_blks)
+            pos = 0
+            idx = 0
+            while pos < reg_len:
+                _check_cancel(tracker.cancel_flag)
+                cnt = min(blk, reg_len - pos)
+                c0 = max(0, pos - mask_pad) if run_mask else pos
+                c1 = min(reg_len, pos + cnt + mask_pad) if run_mask else (pos + cnt)
+                left_pad = pos - c0
+
+                cvf.seek(cache_offset + c0)
+                v_ctx = _to_stereo(cvf.read(c1 - c0, dtype="float32", always_2d=True))
+                caf.seek(cache_offset + c0)
+                a_ctx = _to_stereo(caf.read(c1 - c0, dtype="float32", always_2d=True))
+                v_blk = v_ctx[left_pad : left_pad + cnt]
+                a_blk = a_ctx[left_pad : left_pad + cnt]
+
+                of.seek(reg_start + pos)
+                m_blk = _to_stereo(of.read(cnt, dtype="float32", always_2d=True))
+
+                vocals_meter.update(v_blk)
+                if vf is not None:
+                    vf.write(np.clip(_match_channels(v_blk, out_channels), -1.0, 1.0))
+                if af is not None:
+                    af.write(np.clip(_match_channels(a_blk, out_channels), -1.0, 1.0))
+
+                if run_mask:
+                    cleaned, sfx_seg, bgm_seg = _apply_bgm_removal_mask(
+                        v_ctx, a_ctx, sr, left_pad, cnt,
+                        sfx_gain=sfx_gain, harmonic_weight=harmonic_weight,
+                        time_median_frames=time_median_frames, freq_median_bins=freq_median_bins,
+                        gaussian_sigma=gaussian_sigma, workers=mask_workers,
+                    )
+                    if cf is not None:
+                        cf.write(np.clip(_match_channels(cleaned, out_channels), -1.0, 1.0))
+                    if sxf is not None:
+                        sxf.write(np.clip(_match_channels(sfx_seg, out_channels), -1.0, 1.0))
+                    if bgf is not None:
+                        bgf.write(np.clip(_match_channels(bgm_seg, out_channels), -1.0, 1.0))
+                    if metrics is not None:
+                        metrics.update(m_blk, cleaned if apply_mask else v_blk, v_blk)
+                elif metrics is not None:
+                    metrics.update(m_blk, v_blk, v_blk)
+
+                pos += cnt
+                idx += 1
+                tracker.emit("reusing_cached_stems", idx, total_blks)
+    finally:
+        for h in (vf, af, sxf, bgf, cf):
+            if h is not None:
+                h.close()
+
+    return {
+        "engine": "stem_cache",
+        "effective_provider": "cache",
+        "provider_notes": ["reused_cached_stems_zero_inference"],
+        "chunks": 0,
+        "resampled": False,
+        "vocals_loudness": vocals_meter.summarize(),
+    }
+
+
 def _atomic_publish(src_tmp: Path, dst_final: Path) -> None:
     dst_final.parent.mkdir(parents=True, exist_ok=True)
     # Use a staging file in destination directory for guaranteed atomic os.replace across filesystems
@@ -1825,41 +2089,86 @@ def cmd_process(args: argparse.Namespace) -> dict:
                 "outputs": {},
             }
 
+            use_stem_cache = bool(spec.get("use_stem_cache", True))
+            stem_cache_root = Path(spec["stem_cache_dir"]).resolve() if (use_stem_cache and spec.get("stem_cache_dir")) else None
+            reuse_dir = Path(spec["reuse_stems_dir"]).resolve() if spec.get("reuse_stems_dir") else None
+            source_sha256 = str(spec.get("source_sha256") or "")
+            model_cache_key = str(spec.get("model_sha256") or Path(spec.get("model_path") or "").name)
+            audio_stream_idx = int(spec.get("audio_stream", 0))
+
             if mode == "separate":
                 voc_final = Path(spec["vocals_output"]).resolve()
                 acc_final = Path(spec["accompaniment_output"]).resolve() if spec.get("accompaniment_output") else None
                 sfx_final = Path(spec["sfx_output"]).resolve() if spec.get("sfx_output") else None
                 bgm_final = Path(spec["bgm_output"]).resolve() if spec.get("bgm_output") else None
                 voc_tmp = tmp_dir / "vocals_out.wav"
-                acc_tmp = (tmp_dir / "acc_out.wav") if acc_final else None
+                acc_tmp = (tmp_dir / "acc_out.wav") if (acc_final or stem_cache_root is not None) else None
                 sfx_tmp = (tmp_dir / "sfx_out.wav") if sfx_final else None
                 bgm_tmp = (tmp_dir / "bgm_out.wav") if bgm_final else None
-                metrics = _StreamingMetrics(UVR_SR)
-                run_info = _stream_uvr_region_to_wavs(
-                    pcm["path"], sr, src_ch, reg_start, reg_end,
-                    model_path=spec["model_path"],
-                    engine=spec.get("engine", "auto"),
-                    provider=spec.get("provider", "auto"),
-                    threads=threads,
-                    chunk_seconds=spec.get("chunk_seconds"),
-                    overlap_seconds=spec.get("overlap_seconds"),
-                    vocals_wav=voc_tmp,
-                    acc_wav=acc_tmp,
-                    sfx_wav=sfx_tmp,
-                    bgm_wav=bgm_tmp,
-                    cleaned_wav=None,
-                    subtype=subtype,
-                    out_channels=out_ch,
-                    apply_mask=False,
-                    sfx_gain=float(spec.get("sfx_gain", 1.2)),
-                    harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
-                    time_median_frames=int(spec.get("time_median_frames", 97)),
-                    freq_median_bins=int(spec.get("freq_median_bins", 41)),
-                    gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
-                    tracker=tracker,
-                    metrics=metrics,
-                    tmp_dir=tmp_dir,
+                metrics = _StreamingMetrics(sr)
+                cache_hit = _stem_cache_lookup(
+                    stem_cache_root, reuse_dir,
+                    source_sha256=source_sha256, audio_stream=audio_stream_idx,
+                    model_key=model_cache_key, sr=sr,
+                    reg_start=reg_start, reg_end=reg_end, total_frames=total_frames,
                 )
+                if cache_hit is not None:
+                    run_info = _process_cached_stems_to_wavs(
+                        cache_hit["vocals"], cache_hit["accompaniment"], cache_hit["offset"],
+                        reg_end - reg_start, pcm["path"], reg_start, sr,
+                        vocals_wav=voc_tmp, acc_wav=acc_tmp, sfx_wav=sfx_tmp, bgm_wav=bgm_tmp, cleaned_wav=None,
+                        subtype=subtype, out_channels=out_ch, apply_mask=False,
+                        sfx_gain=float(spec.get("sfx_gain", 1.2)),
+                        harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
+                        time_median_frames=int(spec.get("time_median_frames", 97)),
+                        freq_median_bins=int(spec.get("freq_median_bins", 41)),
+                        gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
+                        threads=threads, tracker=tracker, metrics=metrics,
+                    )
+                    result["stem_cache_hit"] = True
+                    result["stem_cache_source"] = cache_hit["source"]
+                    result["stem_cache_dir"] = str(cache_hit["dir"])
+                else:
+                    metrics = _StreamingMetrics(UVR_SR)
+                    run_info = _stream_uvr_region_to_wavs(
+                        pcm["path"], sr, src_ch, reg_start, reg_end,
+                        model_path=spec["model_path"],
+                        engine=spec.get("engine", "auto"),
+                        provider=spec.get("provider", "auto"),
+                        threads=threads,
+                        chunk_seconds=spec.get("chunk_seconds"),
+                        overlap_seconds=spec.get("overlap_seconds"),
+                        vocals_wav=voc_tmp,
+                        acc_wav=acc_tmp,
+                        sfx_wav=sfx_tmp,
+                        bgm_wav=bgm_tmp,
+                        cleaned_wav=None,
+                        subtype=subtype,
+                        out_channels=out_ch,
+                        apply_mask=False,
+                        sfx_gain=float(spec.get("sfx_gain", 1.2)),
+                        harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
+                        time_median_frames=int(spec.get("time_median_frames", 97)),
+                        freq_median_bins=int(spec.get("freq_median_bins", 41)),
+                        gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
+                        tracker=tracker,
+                        metrics=metrics,
+                        tmp_dir=tmp_dir,
+                    )
+                    result["stem_cache_hit"] = False
+                    if stem_cache_root is not None and source_sha256 and voc_tmp.is_file() and acc_tmp and acc_tmp.is_file():
+                        ckey = _stem_cache_key(
+                            source_sha256, audio_stream_idx, model_cache_key, sr,
+                            None if full_range else reg_start, None if full_range else reg_end,
+                        )
+                        saved_dir = _stem_cache_save(
+                            stem_cache_root, ckey, voc_tmp, acc_tmp,
+                            {"source_sha256": source_sha256, "audio_stream": audio_stream_idx,
+                             "model_key": model_cache_key, "sample_rate": sr, "channels": out_ch,
+                             "reg_start": reg_start, "reg_end": reg_end, "full_range": full_range},
+                        )
+                        if saved_dir is not None:
+                            result["stem_cache_dir"] = str(saved_dir)
                 _atomic_publish(voc_tmp, voc_final)
                 outputs_map = {"vocals": str(voc_final)}
                 if acc_tmp and acc_final:
@@ -1891,37 +2200,78 @@ def cmd_process(args: argparse.Namespace) -> dict:
                 cleaned_full_tmp = tmp_dir / "cleaned_full.wav"
                 measured_vocals_active_db: float | None = None
                 if not skip_uvr:
-                    metrics = _StreamingMetrics(UVR_SR)
                     reg_clean_tmp = tmp_dir / "region_cleaned.wav"
-                    voc_tmp = (tmp_dir / "vocals_out.wav") if spec.get("vocals_output") else None
-                    acc_tmp = (tmp_dir / "acc_out.wav") if spec.get("accompaniment_output") else None
+                    need_cache_save = stem_cache_root is not None and bool(source_sha256)
+                    voc_tmp = (tmp_dir / "vocals_out.wav") if (spec.get("vocals_output") or need_cache_save) else None
+                    acc_tmp = (tmp_dir / "acc_out.wav") if (spec.get("accompaniment_output") or need_cache_save) else None
                     sfx_tmp = (tmp_dir / "sfx_out.wav") if spec.get("sfx_output") else None
                     bgm_tmp = (tmp_dir / "bgm_out.wav") if spec.get("bgm_output") else None
-                    run_info = _stream_uvr_region_to_wavs(
-                        pcm["path"], sr, src_ch, reg_start, reg_end,
-                        model_path=spec["model_path"],
-                        engine=spec.get("engine", "auto"),
-                        provider=spec.get("provider", "auto"),
-                        threads=threads,
-                        chunk_seconds=spec.get("chunk_seconds"),
-                        overlap_seconds=spec.get("overlap_seconds"),
-                        vocals_wav=voc_tmp,
-                        acc_wav=acc_tmp,
-                        sfx_wav=sfx_tmp,
-                        bgm_wav=bgm_tmp,
-                        cleaned_wav=reg_clean_tmp,
-                        subtype=subtype,
-                        out_channels=out_ch,
-                        apply_mask=True,
-                        sfx_gain=float(spec.get("sfx_gain", 1.2)),
-                        harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
-                        time_median_frames=int(spec.get("time_median_frames", 97)),
-                        freq_median_bins=int(spec.get("freq_median_bins", 41)),
-                        gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
-                        tracker=tracker,
-                        metrics=metrics,
-                        tmp_dir=tmp_dir,
+                    cache_hit = _stem_cache_lookup(
+                        stem_cache_root, reuse_dir,
+                        source_sha256=source_sha256, audio_stream=audio_stream_idx,
+                        model_key=model_cache_key, sr=sr,
+                        reg_start=reg_start, reg_end=reg_end, total_frames=total_frames,
                     )
+                    if cache_hit is not None:
+                        metrics = _StreamingMetrics(sr)
+                        run_info = _process_cached_stems_to_wavs(
+                            cache_hit["vocals"], cache_hit["accompaniment"], cache_hit["offset"],
+                            reg_end - reg_start, pcm["path"], reg_start, sr,
+                            vocals_wav=voc_tmp if spec.get("vocals_output") else None,
+                            acc_wav=acc_tmp if spec.get("accompaniment_output") else None,
+                            sfx_wav=sfx_tmp, bgm_wav=bgm_tmp, cleaned_wav=reg_clean_tmp,
+                            subtype=subtype, out_channels=out_ch, apply_mask=True,
+                            sfx_gain=float(spec.get("sfx_gain", 1.2)),
+                            harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
+                            time_median_frames=int(spec.get("time_median_frames", 97)),
+                            freq_median_bins=int(spec.get("freq_median_bins", 41)),
+                            gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
+                            threads=threads, tracker=tracker, metrics=metrics,
+                        )
+                        result["stem_cache_hit"] = True
+                        result["stem_cache_source"] = cache_hit["source"]
+                        result["stem_cache_dir"] = str(cache_hit["dir"])
+                    else:
+                        metrics = _StreamingMetrics(UVR_SR)
+                        run_info = _stream_uvr_region_to_wavs(
+                            pcm["path"], sr, src_ch, reg_start, reg_end,
+                            model_path=spec["model_path"],
+                            engine=spec.get("engine", "auto"),
+                            provider=spec.get("provider", "auto"),
+                            threads=threads,
+                            chunk_seconds=spec.get("chunk_seconds"),
+                            overlap_seconds=spec.get("overlap_seconds"),
+                            vocals_wav=voc_tmp,
+                            acc_wav=acc_tmp,
+                            sfx_wav=sfx_tmp,
+                            bgm_wav=bgm_tmp,
+                            cleaned_wav=reg_clean_tmp,
+                            subtype=subtype,
+                            out_channels=out_ch,
+                            apply_mask=True,
+                            sfx_gain=float(spec.get("sfx_gain", 1.2)),
+                            harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
+                            time_median_frames=int(spec.get("time_median_frames", 97)),
+                            freq_median_bins=int(spec.get("freq_median_bins", 41)),
+                            gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
+                            tracker=tracker,
+                            metrics=metrics,
+                            tmp_dir=tmp_dir,
+                        )
+                        result["stem_cache_hit"] = False
+                        if need_cache_save and voc_tmp and voc_tmp.is_file() and acc_tmp and acc_tmp.is_file():
+                            ckey = _stem_cache_key(
+                                source_sha256, audio_stream_idx, model_cache_key, sr,
+                                None if full_range else reg_start, None if full_range else reg_end,
+                            )
+                            saved_dir = _stem_cache_save(
+                                stem_cache_root, ckey, voc_tmp, acc_tmp,
+                                {"source_sha256": source_sha256, "audio_stream": audio_stream_idx,
+                                 "model_key": model_cache_key, "sample_rate": sr, "channels": out_ch,
+                                 "reg_start": reg_start, "reg_end": reg_end, "full_range": full_range},
+                            )
+                            if saved_dir is not None:
+                                result["stem_cache_dir"] = str(saved_dir)
                     result.update({
                         "engine": run_info["engine"],
                         "effective_provider": run_info["effective_provider"],

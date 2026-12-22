@@ -29,7 +29,11 @@ description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 Com
 - **采样中途直接热换镜（一步到位）**：作业处于 `sampling` / `generating` / `uploading` / `preparing_runtime` 时，直接用新提示词、新分段列表、新参考图或新 LoRA 调用 `plan_video` 生成新计划，再调用 **`resume_video(job_id, plan_job_id, plan_sha256, authorize_cloud=true)`**（要求同账号、同模型卡、同底模权重与当前已分配的 GPU/变体）。插件会立即向远端 ComfyUI 发送 `/interrupt` + 清空队列，**保留当前 Colab VM、ComfyUI 进程与已加载进显存的底模权重**，自动增量同步变动后的参考图/新 LoRA、归档上一轮已下载成品到 `round-N/` 与 `round-outputs-history.json`，并马上在同一台热机上开跑新一轮（必要时自动延长超时截止线）。
 - **只停生成、先保住显卡（暂停待命）**：调用 **`cancel_video(job_id, keep_runtime=true, idle_timeout_seconds=1800)`**（默认 30 分钟空闲上限，范围 60–7200 秒）。只中断当前 ComfyUI 采样并进入 **`warm_idle`** 状态（不会销毁 VM）；改完提示词后随时用 `resume_video` 续跑。
 - **跑完后继续保机复用**：在 `plan_video` 或 `resume_video` 中传 **`keep_runtime=true`**，本轮出片并校验下载后自动停留在 `warm_idle`，可继续用 `resume_video` 推下一批镜头。
-- **防漏计费自动释放**：无论因保机取消还是跑完保机进入 `warm_idle`，只要超过 `idle_timeout_seconds` 仍未收到新计划，或随时调用 **`cancel_video(job_id)`**（`keep_runtime=false`），插件都会立刻销毁 VM 并释放槽位（已完成轮次的 `artifact.json` 与 `round-N/` 成品完整保留）。
+- **防漏计费自动释放**：无论因保机取消还是跑完保机进入 `warm_idle`，只要超过 `idle_timeout_seconds` 仍未收到新计划，或随时调用 **`cancel_video(job_id)`**（`keep_runtime=false`，默认同时自动停止绑定该作业的 Relax `stage_watch` 监听防止旧取消事件打扰会话），插件都会立刻销毁 VM 并释放槽位（已完成轮次的 `artifact.json` 与 `round-N/` 成品完整保留）。出错进入 `review_pending` 时默认按 `review_timeout_seconds=1800`（30 分钟，可设 `0`–`14400`）超时自动释放防止过夜烧 CU，也可直接用 `resume_video(..., allow_modified_plan=true)` 在原 VM 上改计划抢救。
+- **一步改参热换镜、实时队列控制与跨卡复用**：
+  - **`patch_video(job_id, ...)`**：一键基于历史计划克隆并局部改写（提示词、LoRA、`segment_patches`、480p→1080p 升格、`comfy_options`）；传入 `authorize_cloud=true` 且原 VM 仍在线时直接热换镜推给同一台机器（支持 `h3-r2v ↔ h3-r2v-1080` 零卸载跨卡复用，跨底模切换则自动 `/free unload_models=true`）。
+  - **`control_video_queue(job_id, action=...)`**：运行中直接跳过当前段（`skip_segment`）、删未跑段（`delete_segments`）或增量追加新镜头（`append_segments`），不重跑已完成段。
+  - **高级 ComfyUI 能力与模块化模型卡**：`plan_video` 支持 `comfy_options`（`preview_method="latent2rgb"|"taesd"` 实时采样预览落盘 `preview-latest.jpg`、`vram_mode`、`reserve_vram_gib`、`async_offload`、`fast`、`attention`、`weight_dtype`、`vae_decode_tiled`）、`sweep` 参数扫描、`takes` 最多 12、`continue_from` 分支续拍、`guide_video` 外接视频续拍、`attach_session` 挂接已有 Colab 会话及 `fallback_accounts` + `check_cu_before_start` 多账号容灾；通过 **`register_component` / `list_components` / `compose_card`** 可将权重（含 `.gguf`/`.pt`/`.ckpt`）、SHA 锁定自定义节点包、工作流图与自定义 ComfyUI fork 自由拼装成模型卡（如 MAGI-2）。
 
 原生 H3 默认每个片段生成三个候选，同一作业复用一台 VM。需要减少候选时，在 `plan_video` 设置 `takes: 1` 或 `takes: 2`。候选使用不同 seed。连续分段按候选分别生成完整顺序，上一段的尾帧仅用于同一候选的下一段。状态里的 `segments` 以 `id` 对应下载结果，并用 `segment_id` 和 `take` 标明原分段和候选编号。
 

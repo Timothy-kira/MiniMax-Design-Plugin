@@ -2,6 +2,24 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## ComfyUI 深度能力、模块化可组合模型卡、音频分轨持久化缓存、视频画质与零 CLT 开箱安装（0.3.0）
+
+- **ComfyUI 完整原生能力深度释放（缓存复用、实时预览、全节点参数与高速下载）**：
+  - **稳定语义节点 ID 与跨轮 DAG 缓存保留**：`native_graph` 改用稳定语义 ID（`unet` / `clip` / `video_vae` / `audio_vae` / `lora_<hash>` / `ref_img_<i>` / `sampler` 等），热机复用默认保留 ComfyUI 节点执行缓存（不再误清未变动的参考图与文本编码，仅跨底模切换时按需 `/free unload_models=true`）；同时本地自动落盘每轮完整 ComfyUI API 图 `workflow-round-N.json`，方便随时复现或拖入本地 ComfyUI。
+  - **采样实时预览、RFC 6455 完整 WebSocket 与系统遥测**：支持 `comfy_options.preview_method`（`latent2rgb` / `taesd` / `auto` / `none`），完整支持分片帧与 `ping/pong` 心跳、二进制预览帧实时落盘至 `preview-latest.jpg`（保留最近 8 帧快照），并持续向 `video_status` 汇报当前执行节点（`executing_node`）、缓存命中数与 `/system_stats` 显存/内存占用。
+  - **显存与加速参数全开放 + 逐段独立全参数覆盖**：`comfy_options` 开放 `vram_mode`、`reserve_vram_gib`、`async_offload`、`cache_lru`、`fast`、`attention`、`weight_dtype`、`clip_device`、`vae_decode_tiled` 等启动与节点参数；支持最多 12 个 `takes`、`sweep` 参数网格扫描（2–16 组独立变体一次跑完）、13 种采样器与 8 种调度器、以及单段独立的 `audio_mode` / `loras` / `steps` / `sampler` / `scheduler` / `resolution` / `denoise` / `continue_from`（A/B 分支续拍）/ `guide_video`（外接视频续拍）/ `priority="front"`。
+  - **12 路并发流式下载与流水线哈希**：远端权重拉取优先使用 `aria2c`，回退 12 路并行 Range 分片下载并边下边按顺序后台计算 SHA-256（跨主机跳转自动剥离 `HF_TOKEN` 防泄露，Token 仅走子进程环境变量绝不落盘）；`register_lora` 支持自动推断本地 LoRA 兼容变体及直接 HTTPS 链接注册。
+- **模块化可自由组装的模型卡体系（支持 MAGI-2、自定义 ComfyUI 分叉与 GGUF 权重）**：
+  - 新增 `register_component` / `list_components` / `unregister_component` / `compose_card` 与 `unregister_card` / `unregister_lora`：将模型卡拆分为可自由复用的 **权重（`weight`，支持 `.safetensors`/`.gguf`/`.pt`/`.ckpt`/`.bin`）**、**自定义节点包（`custom_node`，40 位 SHA 锁定白名单）**、**工作流图（`workflow`）** 与 **引擎（`engine`，支持自定义 ComfyUI fork `comfy_repository` 与启动参数）** 四类组件，一键拼装并运行第三方视频模型。
+- **Colab 交互极致提效与稳定性全链路修复**：
+  - **一步改参热换镜与实时队列控制**：新增 **`patch_video`**（一步克隆并局部改提示词/LoRA/分段参数或 480p→1080p 升格，原 VM 存活时自动热换镜复用）与 **`control_video_queue`**（运行中实时跳过当前段 `skip_segment`、删未跑段 `delete_segments` 或追加新段 `append_segments`）；支持跨卡/跨变体热换镜（`h3-r2v ↔ h3-r2v-1080` 零卸载复用）、`resume_video(allow_modified_plan=true)` 从 `review_pending` 改计划原地抢救、`review_timeout_seconds`（默认 1800s）失败兜底自动释放防过夜烧 CU、`attach_session` 挂接已有 Colab 会话及 `fallback_accounts` + `check_cu_before_start` 多账号容灾。
+  - **彻底修复 3 项高频线上故障**：① 修复 Windows 下 `colab_accounts(action="verify")` 因 `uvw` 与嵌套 `CREATE_NO_WINDOW` 丢失管道输出导致 `whoami` 误报失败（实测直通）；② `cancel_video` 默认自动停掉绑定该作业的 Relax `stage_watch` 监听（`stop_watches=true`），不再因旧取消事件打断会话；③ `finish()` 增加本地资源池释放重试，`_auto_reconcile_stale_claims` 对已释放/终态租约立即零延迟校平，杜绝 VM 已释放但本地仍报 2/2 满槽阻塞新任务。
+- **音频分离持久化分轨缓存（零重复推理）与视频导出画质修复**：
+  - **快/高质量双档分轨持久化缓存**：`process_audio_bgm` 新增 `use_stem_cache=true`（默认开启，LRU 上限防膨）与 `reuse_stems_dir`；无论快速（UVR-MDX-NET）还是高质量三轨（Bandit-v2 + BS-RoFormer），同一源文件跑过全片或覆盖区间分轨后，后续任何子区间去音乐（如只去 `10s–25s`）、改增益或换 BGM 任务均直接按精确采样切片复用缓存分轨，**0 次重复 ML 推理、亚秒级完成**。
+  - **彻底修复视频导出暗中降质**：升级硬件校准架构至 `SCHEMA = 3`，移除 AMD `h264_amf` 导致严重马赛克的 `-rc qvbr` 改用高质量 CQP（`qp_i 14/15, qp_p 15/16`），提升 `libx264`（CRF 14/16）、Apple `h264_videotoolbox`（`q:v 82/85`）、NVENC/QSV/VAAPI 画质档位与码率裕度，并统一 H3 裁剪/拼接导出为 256 kbps AAC 与显式 `yuv420p` + `bt709` 色彩标签。
+- **macOS 零 Xcode CLT / 无头环境与 Windows 真正开箱即用安装器**：
+  - `install.sh` 强制 `--python-preference only-managed` 并新增 `uv` GitHub Release 二进制压缩包回退；`install_hosts.py` 新增 `_git_usable()` 守卫，在未装 Xcode Command Line Tools 的 macOS 上永不触碰 `/usr/bin/git` 或 `/usr/bin/python3` 存根弹窗；macOS `.mcp.json` 自动写入绝对 `uv` 路径与 `--python-preference only-managed`；`--all-hosts` 遇到未装 `codex` CLI 时优雅跳过并正常安装 Antigravity / MiniMax Code；新增 Windows 一键引导脚本 **`install.ps1`**。
+
 ## Colab 采样中途热中断、热换镜、热机复用与独立多镜头控制（0.2.1）
 
 - **Colab 采样中途热中断、热换镜与热机复用（不再因改镜头丢掉已抢到的显卡）**：

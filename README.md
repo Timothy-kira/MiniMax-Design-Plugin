@@ -5,15 +5,23 @@
 本地素材支持按设备和日期扫描、去重导入，并绑定原片逐帧选剪点。混剪时，插件对已验证的 Pocket 4 原片自动判断 D-Log，并在拼接前逐段还原到 Rec.709。
 
 
-## 更新日志（0.2.1）
+## 更新日志（0.3.0）
 
-- **Colab 采样中途热中断、热换镜与热机复用（不再因改镜头丢掉已抢到的显卡）**：
-  - **`cancel_video(job_id, keep_runtime=true, idle_timeout_seconds=1800)`**：仅向远端 ComfyUI 发送 `/interrupt` 与清空队列，中断当前采样并进入 `warm_idle` 待命状态，**保留已分配的 Colab VM、ComfyUI 进程与已加载进显存的底模权重**；超过空闲上限（默认 30 分钟，可设 60–7200 秒）或随时调用 `cancel_video(job_id)` 自动销毁 VM 防止漏计费。
-  - **`resume_video` 支持采样中途一步热换镜与多轮复用**：在 `sampling` / `generating` / `uploading` / `preparing_runtime` / `warm_idle` / `awaiting_generation` 均可直接提交新冻结计划（同账号、同模型卡、同底模权重下可任意更换提示词、分段列表、接续方式、参考图/视频/音频与 LoRA），自动触发远端热中断、增量同步变动素材、清理旧参考图并把上一轮已下载成品归档至 `round-N/` 与 `round-outputs-history.json`，在同一台热机上无缝开跑新一轮；`plan_video` 与 `resume_video` 同时新增 `keep_runtime=true` 跑完保机选项与超时自动补足。
-  - **远端 `runtime_remote.py` 热复用与防重入修复**：新增 `comfy-server.json`（校验 PID、`/proc/<pid>/stat` 启动时间戳与 `/object_info`）与 `control.json` 轮询中断；修复同一 VM 跑第二轮时 `output.mkdir()` / `user.mkdir()` 报 `FileExistsError` 的缺陷，复用热 ComfyUI 前自动清理旧交付文件、调用 `/free`（仅清节点缓存、`unload_models=false` 保留显存底模）并同步刷新 `COMFY_GUARD` 截止线。
-- **独立多镜头批处理、逐镜头接续覆盖与逐镜头独立参考图（最多 16 段）**：
-  - `plan_video` 的 `segments` 上限从 8 段提升至 **16 段**；支持顶层 `continuation="independent"` 一次在同台 VM 上生成多个互不关联的独立镜头，也支持在**单个 segment 内**独立覆盖 `"continuation"`（`"independent"` / `"previous_tail"`，实现同一批内“先连拍、再硬切独立镜头”混排）。
-  - 单个 segment 支持独立传入 `references` / `design_references`，相同文件按 `(sha256, 扩展名)` 自动去重上传，未填则继承顶层 `references`。
+- **ComfyUI 完整原生能力深度释放（缓存复用、实时预览、全节点参数与高速下载）**：
+  - **稳定语义节点 ID 与跨轮 DAG 缓存保留**：`native_graph` 改用稳定语义 ID（`unet` / `clip` / `video_vae` / `audio_vae` / `lora_<hash>` / `ref_img_<i>` / `sampler` 等），热机复用默认保留 ComfyUI 节点执行缓存（不再误清未变动的参考图与文本编码，仅跨底模切换时按需 `/free unload_models=true`）；同时本地自动落盘每轮完整 ComfyUI API 图 `workflow-round-N.json`，方便随时复现或拖入本地 ComfyUI。
+  - **采样实时预览、RFC 6455 完整 WebSocket 与系统遥测**：支持 `comfy_options.preview_method`（`latent2rgb` / `taesd` / `auto` / `none`），完整支持分片帧与 `ping/pong` 心跳、二进制预览帧实时落盘至 `preview-latest.jpg`（保留最近 8 帧快照），并持续向 `video_status` 汇报当前执行节点（`executing_node`）、缓存命中数与 `/system_stats` 显存/内存占用。
+  - **显存与加速参数全开放 + 逐段独立全参数覆盖**：`comfy_options` 开放 `vram_mode`、`reserve_vram_gib`、`async_offload`、`cache_lru`、`fast`、`attention`、`weight_dtype`、`clip_device`、`vae_decode_tiled` 等启动与节点参数；支持最多 12 个 `takes`、`sweep` 参数网格扫描（2–16 组独立变体一次跑完）、13 种采样器与 8 种调度器、以及单段独立的 `audio_mode` / `loras` / `steps` / `sampler` / `scheduler` / `resolution` / `denoise` / `continue_from`（A/B 分支续拍）/ `guide_video`（外接视频续拍）/ `priority="front"`。
+  - **12 路并发流式下载与流水线哈希**：远端权重拉取优先使用 `aria2c`，回退 12 路并行 Range 分片下载并边下边按顺序后台计算 SHA-256（跨主机跳转自动剥离 `HF_TOKEN` 防泄露，Token 仅走子进程环境变量绝不落盘）；`register_lora` 支持自动推断本地 LoRA 兼容变体及直接 HTTPS 链接注册。
+- **模块化可自由组装的模型卡体系（支持 MAGI-2、自定义 ComfyUI 分叉与 GGUF 权重）**：
+  - 新增 `register_component` / `list_components` / `unregister_component` / `compose_card` 与 `unregister_card` / `unregister_lora`：将模型卡拆分为可自由复用的 **权重（`weight`，支持 `.safetensors`/`.gguf`/`.pt`/`.ckpt`/`.bin`）**、**自定义节点包（`custom_node`，40 位 SHA 锁定白名单）**、**工作流图（`workflow`）** 与 **引擎（`engine`，支持自定义 ComfyUI fork `comfy_repository` 与启动参数）** 四类组件，一键拼装并运行第三方视频模型。
+- **Colab 交互极致提效与稳定性全链路修复**：
+  - **一步改参热换镜与实时队列控制**：新增 **`patch_video`**（一步克隆并局部改提示词/LoRA/分段参数或 480p→1080p 升格，原 VM 存活时自动热换镜复用）与 **`control_video_queue`**（运行中实时跳过当前段 `skip_segment`、删未跑段 `delete_segments` 或追加新段 `append_segments`）；支持跨卡/跨变体热换镜（`h3-r2v ↔ h3-r2v-1080` 零卸载复用）、`resume_video(allow_modified_plan=true)` 从 `review_pending` 改计划原地抢救、`review_timeout_seconds`（默认 1800s）失败兜底自动释放防过夜烧 CU、`attach_session` 挂接已有 Colab 会话及 `fallback_accounts` + `check_cu_before_start` 多账号容灾。
+  - **彻底修复 3 项高频线上故障**：① 修复 Windows 下 `colab_accounts(action="verify")` 因 `uvw` 与嵌套 `CREATE_NO_WINDOW` 丢失管道输出导致 `whoami` 误报失败（实测直通）；② `cancel_video` 默认自动停掉绑定该作业的 Relax `stage_watch` 监听（`stop_watches=true`），不再因旧取消事件打断会话；③ `finish()` 增加本地资源池释放重试，`_auto_reconcile_stale_claims` 对已释放/终态租约立即零延迟校平，杜绝 VM 已释放但本地仍报 2/2 满槽阻塞新任务。
+- **音频分离持久化分轨缓存（零重复推理）与视频导出画质修复**：
+  - **快/高质量双档分轨持久化缓存**：`process_audio_bgm` 新增 `use_stem_cache=true`（默认开启，LRU 上限防膨）与 `reuse_stems_dir`；无论快速（UVR-MDX-NET）还是高质量三轨（Bandit-v2 + BS-RoFormer），同一源文件跑过全片或覆盖区间分轨后，后续任何子区间去音乐（如只去 `10s–25s`）、改增益或换 BGM 任务均直接按精确采样切片复用缓存分轨，**0 次重复 ML 推理、亚秒级完成**。
+  - **彻底修复视频导出暗中降质**：升级硬件校准架构至 `SCHEMA = 3`，移除 AMD `h264_amf` 导致严重马赛克的 `-rc qvbr` 改用高质量 CQP（`qp_i 14/15, qp_p 15/16`），提升 `libx264`（CRF 14/16）、Apple `h264_videotoolbox`（`q:v 82/85`）、NVENC/QSV/VAAPI 画质档位与码率裕度，并统一 H3 裁剪/拼接导出为 256 kbps AAC 与显式 `yuv420p` + `bt709` 色彩标签。
+- **macOS 零 Xcode CLT / 无头环境与 Windows 真正开箱即用安装器**：
+  - `install.sh` 强制 `--python-preference only-managed` 并新增 `uv` GitHub Release 二进制压缩包回退；`install_hosts.py` 新增 `_git_usable()` 守卫，在未装 Xcode Command Line Tools 的 macOS 上永不触碰 `/usr/bin/git` 或 `/usr/bin/python3` 存根弹窗；macOS `.mcp.json` 自动写入绝对 `uv` 路径与 `--python-preference only-managed`；`--all-hosts` 遇到未装 `codex` CLI 时优雅跳过并正常安装 Antigravity / MiniMax Code；新增 Windows 一键引导脚本 **`install.ps1`**。
 
 > 查看完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
@@ -40,7 +48,7 @@
 需要 **Antigravity / Codex / MiniMax Code**（任一）、Python 3.11+ 和 uv。剧本、分镜、画布和本地剪辑可以直接使用。Relax Agent 是 Colab 生成与会话通知的配套插件。
 
 - **Antigravity**：将 `plugins/minimax-design` 安装或同步到 `~/.gemini/config/plugins/minimax-design`（使用 `plugin.json` 与 `mcp_config.json`）。Windows 下可将 `mcp_config.json` 中本地服务的 `command` 设为无控制台 `uvw.exe`；后台监听与工作进程支持自动通过 WMI 脱离受限作业对象。插件可复用 Antigravity 安装的 Relax Agent。[Antigravity 本地插件](https://antigravity.google/docs/ide/plugins/)
-- **Codex**：Windows 在仓库根目录执行 `python install.py`；macOS（含无图形界面 / 未安装 Xcode Command Line Tools 的环境）或 Linux 直接执行 `sh install.sh`（自动安装独立 `uv` 并使用独立 Python 3.12，无需系统 `python3` 或 Xcode CLT），也可用 `python3 install.py`。安装器在 Windows 选择无控制台 `uvw.exe`，其他平台选择 `uv`。
+- **Codex / 全宿主开箱即用安装**：macOS（含无图形界面 / 未安装 Xcode Command Line Tools / 无系统 `python3` / 无 `git` / 无 `uv`）或 Linux 直接执行 `sh install.sh`（或 `sh install.sh --all-hosts`）；Windows 直接执行 `.\install.ps1`（或 `.\install.ps1 --all-hosts`），也可在已有 Python 环境中执行 `python install.py`。引导脚本自动安装静态 `uv` 并拉取受管独立 Python 3.12（`--python-preference only-managed`），在无 `codex` CLI 时 `--all-hosts` 会优雅跳过 Codex 注册并正常安装 Antigravity 与 MiniMax Code。
 - **MiniMax Code**：将 `plugins/minimax-design` 安装或同步到 `~/.minimax/plugins/minimax-design`（使用 `.minimax-plugin/plugin.json`、`servers.mcp.json` 与内置 `skills/`）。
 
 一台机器上使用多个宿主时，在解压后的发布包根目录执行 `python install.py --all-hosts`。三种标准宿主共用一份版本化发布包，更新器只写各安装目录发生变化的文件，保留本机的启动配置，并复用现有 Codex 市场来源。重跑同一版时可直接跳过安装；用 `--dry-run` 查看计划。首次更新现有独立并行宿主时，用 `--parallel-launcher` 指向该宿主自己的 `.cmd` 启动器，后续更新会沿用已登记的路径并重新核对包指纹。升级已有旧版时，如果本机还没有对应的发布基线，可以用 `--previous` 指定解压后的上一版包根目录。

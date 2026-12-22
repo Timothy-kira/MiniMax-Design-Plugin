@@ -14,7 +14,10 @@ PLUGIN_ID = f"minimax-design@{MARKETPLACE}"
 
 def codex_launcher():
     command = "uvw" if os.name == "nt" else "uv"
-    if shutil.which(command) is not None:
+    found = shutil.which(command)
+    if found is not None:
+        if sys.platform == "darwin":
+            return str(Path(found).resolve())
         return command
     if os.name != "nt":
         for candidate in (
@@ -27,21 +30,37 @@ def codex_launcher():
                 return str(candidate)
         raise SystemExit(
             "uv was not found on PATH or in ~/.local/bin. On macOS (no Xcode Command Line Tools needed) "
-            "or Linux, run 'bash install.sh' or install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh"
+            "or Linux, run 'sh install.sh' or install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh"
         )
-    raise SystemExit(f"Install uv with the '{command}' launcher available on PATH.")
+    raise SystemExit(f"Install uv with the '{command}' launcher available on PATH, or run '.\\install.ps1'.")
 
 
-def marketplace_source():
+def ensure_platform_mcp_args(entry):
+    """On macOS, force uv to use standalone managed Python so Apple's /usr/bin/python3 CLT stub is never triggered."""
+    if sys.platform != "darwin":
+        return False
+    args = entry.get("args")
+    if not isinstance(args, list) or not args or args[0] != "run":
+        return False
+    if "--python-preference" in args:
+        return False
+    insert_at = (args.index("--no-project") + 1) if "--no-project" in args else 1
+    entry["args"] = [*args[:insert_at], "--python-preference", "only-managed", *args[insert_at:]]
+    return True
+
+
+def marketplace_source(*, optional=False):
     try:
         output = subprocess.run(["codex", "plugin", "marketplace", "list"], capture_output=True,
                                 encoding="utf-8", check=True).stdout
     except FileNotFoundError as error:
+        if optional:
+            return None, False
         raise SystemExit(
-            "The 'codex' CLI was not found on PATH. Install Codex CLI first, or pass --doubao-work / --doubao-plugin-zip."
+            "The 'codex' CLI was not found on PATH. Install Codex CLI first, or pass --all-hosts / --doubao-work / --doubao-plugin-zip."
         ) from error
     entry = next((line for line in output.splitlines() if line.startswith(MARKETPLACE + " ")), "")
-    return Path(entry.split(maxsplit=1)[1].strip()).resolve() if entry else None
+    return (Path(entry.split(maxsplit=1)[1].strip()).resolve() if entry else None), True
 
 
 def activate_codex(root, registered, *, quiet=False):
@@ -108,7 +127,10 @@ def main():
         return
     include_standard_hosts = args.all_hosts or args.doubao_work is None
     command = codex_launcher() if include_standard_hosts else ("uvw" if os.name == "nt" else "uv")
-    registered = marketplace_source() if include_standard_hosts else None
+    if include_standard_hosts:
+        registered, codex_available = marketplace_source(optional=bool(args.all_hosts))
+    else:
+        registered, codex_available = None, False
     if args.all_hosts or args.doubao_work is not None:
         if args.parallel_launcher and not args.all_hosts:
             parser.error("--parallel-launcher requires --all-hosts")
@@ -117,7 +139,8 @@ def main():
         deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True),
                setup_dependency=dependency_setup(root, args),
                doubao_skills=Path(args.doubao_work) if args.doubao_work else None,
-               doubao_only=not args.all_hosts)
+               doubao_only=not args.all_hosts,
+               codex_available=codex_available)
         return
     if args.previous or args.parallel_launcher:
         parser.error("--previous requires --all-hosts or --doubao-work; --parallel-launcher requires --all-hosts")
@@ -131,8 +154,11 @@ def main():
         print(f"Codex would install {PLUGIN_ID} from {root} using {command}.")
         print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))
         return
+    changed = ensure_platform_mcp_args(server)
     if server["command"] != command:
         server["command"] = command
+        changed = True
+    if changed:
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     activate_codex(root, registered)
     print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))

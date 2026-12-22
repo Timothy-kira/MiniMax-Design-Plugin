@@ -81,19 +81,64 @@ def unzip(archive_bytes, prefix=""):
         return files
 
 
+_GIT_USABLE_CACHE = None
+
+
+def _git_usable():
+    """Return True only when a real git binary is usable without triggering macOS Xcode CLT GUI prompts."""
+    global _GIT_USABLE_CACHE
+    if _GIT_USABLE_CACHE is not None:
+        return _GIT_USABLE_CACHE
+    git_bin = shutil.which("git")
+    if not git_bin:
+        _GIT_USABLE_CACHE = False
+        return False
+    if sys.platform == "darwin":
+        try:
+            resolved = str(Path(git_bin).resolve())
+        except OSError:
+            resolved = git_bin
+        clt_stubs = {"/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git"}
+        if git_bin in clt_stubs or resolved in clt_stubs:
+            try:
+                chk = subprocess.run(["xcode-select", "-p"], capture_output=True, timeout=3)
+                if chk.returncode != 0:
+                    _GIT_USABLE_CACHE = False
+                    return False
+            except (OSError, subprocess.SubprocessError):
+                _GIT_USABLE_CACHE = False
+                return False
+    _GIT_USABLE_CACHE = True
+    return True
+
+
+def _ensure_darwin_managed_python(entry):
+    if sys.platform != "darwin":
+        return False
+    args = entry.get("args")
+    if not isinstance(args, list) or not args or args[0] != "run" or "--python-preference" in args:
+        return False
+    insert_at = (args.index("--no-project") + 1) if "--no-project" in args else 1
+    entry["args"] = [*args[:insert_at], "--python-preference", "only-managed", *args[insert_at:]]
+    return True
+
+
 def source_baseline(root, release):
-    if not (root / ".git").exists() or shutil.which("git") is None:
+    if not (root / ".git").exists() or not _git_usable():
         return None
     selected = PLUGIN.as_posix() + "/plugin.json"
     pattern = '"version" *: *"' + re.escape(release) + '"'
     command = ["git", "-C", str(root)]
-    revisions = subprocess.check_output(
-        command + ["log", "-G", pattern, "--format=%H", "--", selected], text=True).splitlines()
-    for revision in revisions:
-        info = subprocess.run(command + ["show", revision + ":" + selected], capture_output=True)
-        if info.returncode == 0 and json.loads(info.stdout)["version"] == release:
-            bundle = subprocess.check_output(command + ["archive", "--format=zip", revision, PLUGIN.as_posix()])
-            return unzip(bundle, PLUGIN.as_posix() + "/")
+    try:
+        revisions = subprocess.check_output(
+            command + ["log", "-G", pattern, "--format=%H", "--", selected], text=True, stderr=subprocess.DEVNULL).splitlines()
+        for revision in revisions:
+            info = subprocess.run(command + ["show", revision + ":" + selected], capture_output=True)
+            if info.returncode == 0 and json.loads(info.stdout)["version"] == release:
+                bundle = subprocess.check_output(command + ["archive", "--format=zip", revision, PLUGIN.as_posix()])
+                return unzip(bundle, PLUGIN.as_posix() + "/")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
     return None
 
 
@@ -144,7 +189,7 @@ def merge_host_file(name, base, release, local):
                     previous_manifest["skills"] = release_skills
         merged = merge_json(previous_manifest, release_manifest, local_manifest)
         result = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode()
-    elif name.endswith((".md", ".py")) and shutil.which("git"):
+    elif name.endswith((".md", ".py")) and _git_usable():
         with tempfile.TemporaryDirectory(prefix="minimax-design-merge-") as folder:
             paths = [Path(folder) / label for label in ("installed", "previous", "release")]
             for path, data in zip(paths, (actual, old, new)):
@@ -191,13 +236,17 @@ def changes_for(target, current, release, previous, launcher=None):
         manifest = staged.after if staged else current.get(relative)
         configuration = json.loads(manifest)
         entry = configuration["mcpServers"]["minimax-design-compute"]
-        if Path(str(entry.get("command", ""))).name in {"uv", "uvw"} and entry["command"] != launcher:
-            entry["command"] = launcher
-            after = (json.dumps(configuration, indent=2) + "\n").encode()
-            if staged:
-                staged.after = after
-            else:
-                planned.append(Change(target / relative, current[relative], after))
+        if Path(str(entry.get("command", ""))).name in {"uv", "uvw"}:
+            changed = _ensure_darwin_managed_python(entry)
+            if entry["command"] != launcher:
+                entry["command"] = launcher
+                changed = True
+            if changed:
+                after = (json.dumps(configuration, indent=2) + "\n").encode()
+                if staged:
+                    staged.after = after
+                else:
+                    planned.append(Change(target / relative, current[relative], after))
     return planned
 
 
@@ -362,7 +411,7 @@ def doubao_connectors(plugin):
 
 
 def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency=None,
-           doubao_skills=None, doubao_only=False):
+           doubao_skills=None, doubao_only=False, codex_available=True):
     started = perf_counter()
     storage = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "MiniMaxDesign/installer"
     source = root / PLUGIN
@@ -372,9 +421,26 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     manifest_name = ".mcp.json"
     config = json.loads(release[manifest_name])
     server = config["mcpServers"]["minimax-design-compute"]
-    if launcher and Path(str(server.get("command", ""))).name in {"uv", "uvw"} and server["command"] != launcher:
-        server["command"] = launcher
-        release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
+    if launcher and Path(str(server.get("command", ""))).name in {"uv", "uvw"}:
+        mcp_changed = _ensure_darwin_managed_python(server)
+        if server["command"] != launcher:
+            server["command"] = launcher
+            mcp_changed = True
+        if mcp_changed:
+            release[manifest_name] = (json.dumps(config, indent=2) + "\n").encode()
+    if sys.platform == "darwin" and "mcp_config.json" in release:
+        try:
+            ag_cfg = json.loads(release["mcp_config.json"])
+            ag_srv = ag_cfg.get("mcpServers", {}).get("compute")
+            if isinstance(ag_srv, dict) and Path(str(ag_srv.get("command", ""))).name == "uv":
+                ag_changed = _ensure_darwin_managed_python(ag_srv)
+                if launcher and ag_srv["command"] != launcher:
+                    ag_srv["command"] = launcher
+                    ag_changed = True
+                if ag_changed:
+                    release["mcp_config.json"] = (json.dumps(ag_cfg, indent=2) + "\n").encode()
+        except (ValueError, KeyError, TypeError):
+            pass
     requested = version(release)
     canonical = storage / "releases" / (requested + ".zip")
     available = {version(files): files for files in (read_package(path / PLUGIN) for path in args.previous)}
@@ -461,9 +527,10 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
                 )
     parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
                     if parallel is not None and (planned["MiniMax Parallel"] or args.parallel_launcher) else None)
-    codex_needed = not doubao_only and not codex_cache_matches(registered, codex_expected, requested)
+    codex_needed = bool(codex_available) and not doubao_only and not codex_cache_matches(registered, codex_expected, requested)
     receipt = {"version": requested, "changed_files": {name: len(paths) for name, paths in planned.items()},
-               "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3)}
+               "codex_registration": codex_needed, "planning_seconds": round(perf_counter() - started, 3),
+               **({"codex_skipped": "codex_cli_not_found"} if (not doubao_only and not codex_available) else {})}
     if doubao_enabled:
         doubao_receipt = {
             "mode": "plugin_zip_and_legacy_skills" if doubao_skills is not None else "plugin_zip",

@@ -47,11 +47,24 @@ GPU_MODELS = {
 }
 
 
+ALLOWED_MODEL_SUFFIXES = frozenset({".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".bin"})
+CUSTOM_NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+MAX_INLINE_PREVIEW_B64 = 48 * 1024
+
+
 class RuntimeFailure(Exception):
     def __init__(self, kind, message, *, details=None):
         super().__init__(message)
         self.kind = kind
         self.details = details or {}
+
+
+class SegmentSkipped(Exception):
+    """Raised when the local controller requests skipping ONLY the active segment."""
+
+    def __init__(self, request_id):
+        super().__init__(f"Segment skipped (request_id={request_id})")
+        self.request_id = request_id
 
 
 class GenerationInterrupted(Exception):
@@ -402,21 +415,126 @@ def verify_public_resolution(url):
         raise RuntimeFailure("asset_source", "模型下载地址未解析到公网。")
 
 
+def validate_gguf(path):
+    """Verify GGUF container magic header for quantized model files."""
+    with path.open("rb") as stream:
+        magic = stream.read(4)
+    if magic != b"GGUF":
+        raise RuntimeFailure("asset_integrity", "GGUF 权重文件头无效。")
+
+
+def validate_model_file(path):
+    suffix = path.suffix.lower()
+    if suffix == ".safetensors":
+        validate_safetensors(path)
+    elif suffix == ".gguf":
+        validate_gguf(path)
+    elif suffix in ALLOWED_MODEL_SUFFIXES:
+        if not path.is_file() or path.stat().st_size < 16:
+            raise RuntimeFailure("asset_integrity", "模型权重文件为空或损坏。")
+
+
+def _auth_headers_for_url(url, auth_token=None):
+    token = auth_token if auth_token is not None else os.environ.get("HF_TOKEN")
+    if not token:
+        return {}
+    host = (urlparse(url).hostname or "").lower()
+    if host == "huggingface.co" or host.endswith(".huggingface.co"):
+        return {"Authorization": f"Bearer {token.strip()}"}
+    return {}
+
+
 class ModelRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, newurl):
         verify_public_resolution(newurl)
-        return super().redirect_request(request, fp, code, message, headers, newurl)
+        new_req = super().redirect_request(request, fp, code, message, headers, newurl)
+        if new_req is not None:
+            old_host = (urlparse(request.full_url).hostname or "").lower()
+            new_host = (urlparse(newurl).hostname or "").lower()
+            if old_host != new_host:
+                new_req.remove_header("Authorization")
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
 
 
 PARALLEL_DOWNLOAD_MIN_BYTES = 512 * 1024 * 1024
-PARALLEL_DOWNLOAD_STREAMS = 4
+PARALLEL_DOWNLOAD_STREAMS = 12
 
 
-def _download_model_parallel(url, partial, expected_size, deadline, progress, *, verify_hash=False):
-    """Download a large file via bounded parallel HTTP Range streams when supported by the server."""
+def _download_model_aria2c(url, partial, expected_size, deadline, progress, *, expected_hash=None, auth_token=None, streams=16):
+    """Fast C++ multi-connection download via aria2c when installed on the Colab VM."""
+    aria2 = shutil.which("aria2c")
+    if not aria2 or not expected_size or expected_size < PARALLEL_DOWNLOAD_MIN_BYTES:
+        return False, None
     verify_public_resolution(url)
+    if shutil.disk_usage(partial.parent).free < expected_size:
+        raise RuntimeFailure("storage", "模型缓存磁盘空间不足。")
+    conns = max(1, min(16, int(streams or 16)))
+    cmd = [
+        aria2, "--allow-overwrite=true", "--auto-file-renaming=false", "--continue=true",
+        "--file-allocation=none", "--console-log-level=error", "--summary-interval=0",
+        "--max-tries=3", "--retry-wait=2", "--timeout=25", "--connect-timeout=15",
+        f"--max-connection-per-server={conns}", f"--split={conns}", "--min-split-size=16M",
+        "--user-agent=minimax-design-colab/1.0",
+        "--dir", str(partial.parent), "--out", partial.name,
+    ]
+    resolved_url = url
+    auth_hdrs = _auth_headers_for_url(url, auth_token)
+    if auth_hdrs:
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(
+                Request(url, headers={"User-Agent": "minimax-design-colab/1.0", **auth_hdrs}, method="HEAD"),
+                timeout=remaining(deadline, 12),
+            ):
+                pass
+        except HTTPError as redir:
+            loc = redir.headers.get("Location") if redir.code in (301, 302, 303, 307, 308) else None
+            if loc:
+                verify_public_resolution(loc)
+                resolved_url = loc
+                if (urlparse(loc).hostname or "").lower() != (urlparse(url).hostname or "").lower():
+                    auth_hdrs = {}
+        except Exception:
+            pass
+    for hk, hv in auth_hdrs.items():
+        cmd.extend(["--header", f"{hk}: {hv}"])
+    if expected_hash and SHA256.fullmatch(expected_hash):
+        cmd.extend(["--checksum", f"sha-256={expected_hash}"])
+    cmd.append(resolved_url)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    last_bytes, last_update = 0, time.monotonic()
+    try:
+        while proc.poll() is None:
+            remaining(deadline)
+            now = time.monotonic()
+            if partial.is_file():
+                cur = min(expected_size, partial.stat().st_size)
+                if cur - last_bytes >= 512 * 1024**2 or now - last_update >= 20:
+                    progress(cur, expected_size)
+                    last_bytes, last_update = cur, now
+            time.sleep(min(1.0, remaining(deadline, 1.0)))
+        if proc.returncode == 0 and partial.is_file() and partial.stat().st_size == expected_size:
+            progress(expected_size, expected_size)
+            return True, (expected_hash if expected_hash and SHA256.fullmatch(expected_hash) else None)
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            reap(proc, 3)
+        raise
+    finally:
+        if proc.stderr:
+            proc.stderr.close()
+    return False, None
+
+
+def _download_model_parallel(url, partial, expected_size, deadline, progress, *, verify_hash=False,
+                             auth_token=None, streams=None):
+    """Download a large file via bounded parallel HTTP Range streams with pipelined in-order SHA-256 hashing."""
+    verify_public_resolution(url)
+    base_headers = {"User-Agent": "minimax-design-colab/1.0", "Accept-Encoding": "identity",
+                    **_auth_headers_for_url(url, auth_token)}
     opener = build_opener(ProxyHandler({}), ModelRedirect())
-    probe_req = Request(url, headers={"User-Agent": "minimax-design-colab/1.0", "Range": "bytes=0-0", "Accept-Encoding": "identity"})
+    probe_req = Request(url, headers={**base_headers, "Range": "bytes=0-0"})
     with opener.open(probe_req, timeout=remaining(deadline, 12)) as probe:
         if probe.status != 206:
             return False, None
@@ -426,26 +544,58 @@ def _download_model_parallel(url, partial, expected_size, deadline, progress, *,
         probe.read(1)
     if shutil.disk_usage(partial.parent).free < expected_size:
         raise RuntimeFailure("storage", "模型缓存磁盘空间不足。")
-    streams = PARALLEL_DOWNLOAD_STREAMS
-    chunk_span = math.ceil(expected_size / streams)
-    ranges = [(i * chunk_span, min(expected_size - 1, (i + 1) * chunk_span - 1)) for i in range(streams) if i * chunk_span < expected_size]
+    num_streams = max(1, min(16, int(streams or PARALLEL_DOWNLOAD_STREAMS)))
+    chunk_span = math.ceil(expected_size / num_streams)
+    ranges = [(i * chunk_span, min(expected_size - 1, (i + 1) * chunk_span - 1)) for i in range(num_streams) if i * chunk_span < expected_size]
     with partial.open("wb") as prealloc:
         prealloc.truncate(expected_size)
-    progress_lock = __import__("threading").Lock()
+    threading_mod = __import__("threading")
+    progress_lock = threading_mod.Lock()
     state = {"done": 0, "last_bytes": 0, "last_update": time.monotonic()}
     fd = os.open(str(partial), os.O_RDWR | getattr(os, "O_BINARY", 0))
     use_pwrite = hasattr(os, "pwrite")
-    write_lock = __import__("threading").Lock()
+    write_lock = threading_mod.Lock()
 
-    def fetch_range(start, end):
+    # Pipeline SHA-256 over completed ranges in index order while later ranges are still hot in OS page cache.
+    done_cond = threading_mod.Condition()
+    completed_indices = set()
+    hash_result = {"digest": None, "error": None, "abort": False}
+
+    def hash_pipeline():
+        try:
+            h = hashlib.sha256()
+            # buffering=0 avoids user-space read-ahead caching preallocated zeros from unfinished adjacent chunks!
+            with partial.open("rb", buffering=0) as reader:
+                for idx, (r_start, r_end) in enumerate(ranges):
+                    with done_cond:
+                        while idx not in completed_indices and not hash_result["abort"]:
+                            done_cond.wait(timeout=0.5)
+                        if hash_result["abort"]:
+                            return
+                    reader.seek(r_start)
+                    left = r_end - r_start + 1
+                    while left > 0 and not hash_result["abort"]:
+                        remaining(deadline)
+                        block = reader.read(min(BUFFER_SIZE, left))
+                        if not block:
+                            raise RuntimeFailure("asset_integrity", "并发校验读取模型分片提前结束。")
+                        h.update(block)
+                        left -= len(block)
+            if not hash_result["abort"]:
+                hash_result["digest"] = h.hexdigest()
+        except BaseException as exc:
+            hash_result["error"] = exc
+
+    hasher_thread = None
+    if verify_hash:
+        hasher_thread = Thread(target=hash_pipeline, daemon=True)
+        hasher_thread.start()
+
+    def fetch_range(idx, start, end):
         pos = start
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                req = Request(url, headers={
-                    "User-Agent": "minimax-design-colab/1.0",
-                    "Accept-Encoding": "identity",
-                    "Range": f"bytes={pos}-{end}",
-                })
+                req = Request(url, headers={**base_headers, "Range": f"bytes={pos}-{end}"})
                 range_opener = build_opener(ProxyHandler({}), ModelRedirect())
                 with range_opener.open(req, timeout=remaining(deadline, 20)) as resp:
                     if resp.status != 206:
@@ -473,37 +623,69 @@ def _download_model_parallel(url, partial, expected_size, deadline, progress, *,
                                 progress(state["done"], expected_size)
                                 state["last_bytes"], state["last_update"] = state["done"], now
                 if pos == end + 1:
+                    with done_cond:
+                        completed_indices.add(idx)
+                        done_cond.notify_all()
                     return
-                if attempt:
+                if attempt == 2:
                     raise RuntimeFailure("asset_source", "并发分片提前中断。")
             except RuntimeFailure as err:
-                if attempt or err.kind in ("timeout", "setup_cancelled", "storage", "asset_integrity"):
+                if attempt == 2 or err.kind in ("timeout", "setup_cancelled", "storage", "asset_integrity"):
                     raise
-                time.sleep(remaining(deadline, 1.0))
+                time.sleep(remaining(deadline, 1.0 + attempt))
             except (HTTPException, OSError):
-                if attempt:
+                if attempt == 2:
                     raise
-                time.sleep(remaining(deadline, 1.0))
+                time.sleep(remaining(deadline, 1.0 + attempt))
 
     try:
         with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-            futures = [pool.submit(fetch_range, start, end) for start, end in ranges]
+            futures = [pool.submit(fetch_range, idx, start, end) for idx, (start, end) in enumerate(ranges)]
             for fut in futures:
                 fut.result()
+    except BaseException:
+        with done_cond:
+            hash_result["abort"] = True
+            done_cond.notify_all()
+        if hasher_thread is not None:
+            hasher_thread.join(timeout=5)
+        raise
     finally:
         os.close(fd)
     if partial.stat().st_size != expected_size:
         raise RuntimeFailure("asset_integrity", "并发下载后的模型文件大小不一致。")
-    return True, (digest(partial, deadline) if verify_hash else None)
+    if hasher_thread is not None:
+        hasher_thread.join()
+        if hash_result["error"] is not None:
+            raise hash_result["error"]
+        return True, hash_result["digest"]
+    return True, None
 
 
-def download_model(url, partial, expected_size, deadline, progress, *, verify_hash=False):
+def download_model(url, partial, expected_size, deadline, progress, *, verify_hash=False,
+                   expected_hash=None, auth_token=None, streams=None):
     """Resume only when the server confirms the same byte range and total size."""
+    offset = partial.stat().st_size if partial.exists() else 0
+    if expected_size and expected_size >= PARALLEL_DOWNLOAD_MIN_BYTES and (offset == 0 or shutil.which("aria2c")):
+        try:
+            used_aria, aria_hash = _download_model_aria2c(
+                url, partial, expected_size, deadline, progress,
+                expected_hash=expected_hash if verify_hash else None,
+                auth_token=auth_token, streams=streams or PARALLEL_DOWNLOAD_STREAMS,
+            )
+            if used_aria:
+                return aria_hash
+        except RuntimeFailure as error:
+            if error.kind in ("storage", "timeout", "setup_cancelled"):
+                raise
+        except (HTTPException, OSError):
+            pass
     offset = partial.stat().st_size if partial.exists() else 0
     if offset == 0 and expected_size and expected_size >= PARALLEL_DOWNLOAD_MIN_BYTES:
         try:
             used_parallel, parallel_hash = _download_model_parallel(
-                url, partial, expected_size, deadline, progress, verify_hash=verify_hash
+                url, partial, expected_size, deadline, progress, verify_hash=verify_hash,
+                auth_token=auth_token, streams=streams,
             )
             if used_parallel:
                 return parallel_hash
@@ -517,7 +699,8 @@ def download_model(url, partial, expected_size, deadline, progress, *, verify_ha
     hasher = None
     if verify_hash:
         hasher = file_hasher(partial, deadline) if offset else hashlib.sha256()
-    headers = {"User-Agent": "minimax-design-colab/1.0", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "minimax-design-colab/1.0", "Accept-Encoding": "identity",
+               **_auth_headers_for_url(url, auth_token)}
     if offset:
         headers["Range"] = f"bytes={offset}-"
     verify_public_resolution(url)
@@ -634,8 +817,8 @@ def check_cache(config, cache, local, deadline):
 
 def prepare_asset(asset, config, cache, run_root, deadline):
     relative = safe_relative(asset["path"])
-    if relative.suffix.lower() != ".safetensors" or len(relative.parts) < 2:
-        raise RuntimeFailure("configuration", "模型与 LoRA 须使用 ComfyUI 子目录下的 safetensors 权重。")
+    if relative.suffix.lower() not in ALLOWED_MODEL_SUFFIXES or len(relative.parts) < 2:
+        raise RuntimeFailure("configuration", "模型与 LoRA 须使用 ComfyUI 子目录下受支持的权重格式（safetensors/gguf/pt/ckpt）。")
     expected_hash, size = asset.get("sha256"), asset.get("size_bytes")
     if expected_hash is not None and not SHA256.fullmatch(expected_hash):
         raise RuntimeFailure("configuration", "模型 SHA256 必须是 64 位小写十六进制。")
@@ -678,7 +861,7 @@ def prepare_asset(asset, config, cache, run_root, deadline):
                 upload = rooted(run_root / "input", safe_name(upload_name))
                 if not upload.is_file() or size and upload.stat().st_size != size:
                     raise RuntimeFailure("asset_integrity", f"上传权重缺失或大小不符 {relative.as_posix()}。")
-                validate_safetensors(upload)
+                validate_model_file(upload)
                 same_volume = upload.stat().st_dev == partial.parent.stat().st_dev
                 actual_hash = digest(upload, deadline) if same_volume else copy_model(upload, partial, deadline)
                 if actual_hash != expected_hash:
@@ -701,6 +884,9 @@ def prepare_asset(asset, config, cache, run_root, deadline):
                                 lambda done, total: emit(config, "asset_progress", asset=relative.as_posix(),
                                                          transferred_bytes=done, total_bytes=total),
                                 verify_hash=bool(expected_hash),
+                                expected_hash=expected_hash,
+                                auth_token=config.get("hf_token") or os.environ.get("HF_TOKEN"),
+                                streams=config.get("download_streams"),
                             )
                             break
                         except (HTTPException, OSError, RuntimeFailure) as error:
@@ -712,7 +898,7 @@ def prepare_asset(asset, config, cache, run_root, deadline):
                                 raise RuntimeFailure("asset_source", f"无法获取模型 {relative.as_posix()}，请检查许可授权、源可达性和缓存。") from error
                             time.sleep(remaining(deadline, 1.0))
                 try:
-                    validate_safetensors(partial)
+                    validate_model_file(partial)
                     if expected_hash and (downloaded_sha or digest(partial, deadline)) != expected_hash:
                         raise RuntimeFailure("asset_integrity", f"模型 SHA256 不符 {relative.as_posix()}。")
                 except RuntimeFailure as error:
@@ -758,22 +944,41 @@ def create_comfy_venv(directory, deadline, log):
     return executable, installer
 
 
+def _comfy_repository_url(config):
+    repo = config.get("comfy_repository") or COMFY_REPOSITORY
+    parsed = urlparse(str(repo))
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise RuntimeFailure("configuration", "ComfyUI 仓库地址必须是无凭据的 HTTPS URL。")
+    return str(repo)
+
+
+def _comfy_checkout_dir(cache, config):
+    revision = config["comfy_revision"]
+    repo = _comfy_repository_url(config)
+    if repo == COMFY_REPOSITORY:
+        return cache / "comfy" / revision
+    tag = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:12]
+    return cache / "comfy" / f"{tag}-{revision}"
+
+
 def prepare_comfy(config, cache, run_root, deadline):
     revision = config["comfy_revision"]
     if not GIT_SHA.fullmatch(revision):
         raise RuntimeFailure("configuration", "ComfyUI 必须固定到完整的 Git 提交 SHA。")
+    repo_url = _comfy_repository_url(config)
     checkout_root = cache / "comfy"
-    checkout = checkout_root / revision
+    checkout = _comfy_checkout_dir(cache, config)
     checkout_root.mkdir(parents=True, exist_ok=True)
-    with file_lock(checkout_root / (revision + ".lock"), deadline), (run_root / "bootstrap.log").open("a", encoding="utf-8") as log:
+    with file_lock(checkout_root / (checkout.name + ".lock"), deadline), (run_root / "bootstrap.log").open("a", encoding="utf-8") as log:
         if not (checkout / "main.py").is_file():
             if config.get("offline"):
                 raise RuntimeFailure("cache_miss", "离线缓存缺少固定版本的 ComfyUI 源码。")
-            staging = checkout_root / (revision + "-" + config["job_id"])
+            verify_public_resolution(repo_url)
+            staging = checkout_root / (checkout.name + "-" + config["job_id"])
             staging.mkdir(exist_ok=False)
             try:
                 command(["git", "init", "--quiet", staging], deadline, log=log)
-                command(["git", "fetch", "--quiet", "--depth=1", COMFY_REPOSITORY, revision], deadline, cwd=staging, log=log)
+                command(["git", "fetch", "--quiet", "--depth=1", repo_url, revision], deadline, cwd=staging, log=log)
                 command(["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"], deadline, cwd=staging, log=log)
                 staging.replace(checkout)
             finally:
@@ -788,6 +993,7 @@ def prepare_comfy(config, cache, run_root, deadline):
         identity = {
             "python": sys.version, "base_prefix": sys.base_prefix, "packages": versions,
             "requirements": digest(checkout / "requirements.txt", deadline),
+            "comfy_repository": repo_url,
             "comfy_revision": revision, "bootstrap_schema": 2,
         }
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
@@ -838,6 +1044,75 @@ def prepare_comfy(config, cache, run_root, deadline):
                 log=log, stage="导入 ComfyUI Python 依赖")
         write_json(receipt, identity)
         return checkout, executable, False
+
+
+def prepare_custom_nodes(config, cache, run_root, executable, deadline):
+    """Clone and link SHA-pinned allowlisted custom nodes into run_root/custom_nodes."""
+    nodes = config.get("custom_nodes") or []
+    if not nodes:
+        return []
+    cn_cache = cache / "custom_nodes"
+    cn_cache.mkdir(parents=True, exist_ok=True)
+    cn_stage = run_root / "custom_nodes"
+    cn_stage.mkdir(parents=True, exist_ok=True)
+    installed = []
+    with (run_root / "bootstrap.log").open("a", encoding="utf-8") as log:
+        for entry in nodes:
+            if not isinstance(entry, dict):
+                raise RuntimeFailure("configuration", "自定义节点条目必须是对象。")
+            name = str(entry.get("name") or "")
+            repo = str(entry.get("repo") or "")
+            revision = str(entry.get("revision") or "")
+            if not CUSTOM_NODE_NAME.fullmatch(name) or not GIT_SHA.fullmatch(revision):
+                raise RuntimeFailure("configuration", f"自定义节点 {name!r} 缺少合法名称或 40 位 Git SHA。")
+            parsed = urlparse(repo)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise RuntimeFailure("configuration", f"自定义节点 {name!r} 仓库地址须为无凭据 HTTPS。")
+            verify_public_resolution(repo)
+            checkout = cn_cache / f"{name}-{revision[:16]}"
+            with file_lock(cn_cache / f"{name}-{revision[:16]}.lock", deadline):
+                if not checkout.is_dir() or not (checkout / ".git").exists():
+                    staging = cn_cache / f"{name}-{config['job_id']}"
+                    if staging.exists():
+                        shutil.rmtree(staging)
+                    staging.mkdir(parents=True, exist_ok=True)
+                    try:
+                        command(["git", "init", "--quiet", staging], deadline, log=log)
+                        command(["git", "fetch", "--quiet", "--depth=1", repo, revision], deadline, cwd=staging, log=log)
+                        command(["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"], deadline, cwd=staging, log=log)
+                        staging.replace(checkout)
+                    finally:
+                        if staging.exists():
+                            shutil.rmtree(staging)
+                head = command(["git", "rev-parse", "HEAD"], deadline, cwd=checkout)
+                if head != revision:
+                    raise RuntimeFailure("environment", f"自定义节点 {name} 缓存版本与固定 SHA 不一致。")
+                req_file = checkout / "requirements.txt"
+                marker = checkout / ".deps-ready.json"
+                if entry.get("install_requirements", True) and req_file.is_file():
+                    req_sha = digest(req_file, deadline)
+                    if read_json(marker) != {"python": str(executable), "req_sha": req_sha}:
+                        uv_bin = shutil.which("uv")
+                        if uv_bin:
+                            try:
+                                command([uv_bin, "pip", "install", "--python", executable, "-r", req_file],
+                                        deadline, log=log, stage=f"安装自定义节点依赖 {name}")
+                            except RuntimeFailure:
+                                command([executable, "-m", "pip", "install", "--disable-pip-version-check",
+                                         "--no-input", "-r", req_file], deadline, log=log, stage=f"安装自定义节点依赖 {name}")
+                        else:
+                            command([executable, "-m", "pip", "install", "--disable-pip-version-check",
+                                     "--no-input", "-r", req_file], deadline, log=log, stage=f"安装自定义节点依赖 {name}")
+                        write_json(marker, {"python": str(executable), "req_sha": req_sha})
+            dest = cn_stage / name
+            if dest.is_symlink():
+                if dest.resolve() != checkout.resolve():
+                    dest.unlink()
+                    dest.symlink_to(checkout)
+            elif not dest.exists():
+                dest.symlink_to(checkout)
+            installed.append(f"{name}@{revision[:12]}")
+    return installed
 
 
 def local_port():
@@ -961,7 +1236,16 @@ import numpy as np
 
 operation, source, target = sys.argv[1:4]
 if operation == "tail":
-    start, end = map(int, sys.argv[4:6])
+    want_frames = None
+    if sys.argv[5] == "end":
+        want_frames = int(sys.argv[4])
+        with av.open(source) as probe_in:
+            ps = probe_in.streams.video[0]
+            total = sum(1 for _ in probe_in.decode(ps))
+        end = total
+        start = max(0, end - want_frames)
+    else:
+        start, end = map(int, sys.argv[4:6])
     want_audio = len(sys.argv) > 6 and sys.argv[6] == "with_audio"
     with av.open(source) as input_video, av.open(target, "w") as output_video:
         source_stream = input_video.streams.video[0]
@@ -1079,10 +1363,21 @@ except (FileNotFoundError, ProcessLookupError):
 """
 
 
+def _workflow_item(segment):
+    """Build a normalized 5-tuple (segment_id, output_node, graph, previous_tail, meta)."""
+    segment_id = segment.get("id") if isinstance(segment, dict) else None
+    if segment_id is not None and (not isinstance(segment_id, str) or not SEGMENT_ID.fullmatch(segment_id)):
+        raise RuntimeFailure("configuration", "分段 ID 无效。")
+    selected = str(segment.get("output_node"))
+    meta = {k: segment[k] for k in ("audio_mode", "priority") if k in segment}
+    return (segment_id, selected, graph_for_output(segment.get("graph"), selected),
+            segment.get("previous_tail"), meta)
+
+
 def render_workflows(config):
     if "segments" not in config:
         selected = str(config["output_node"])
-        return [(None, selected, graph_for_output(config["graph"], selected), None)]
+        return [(None, selected, graph_for_output(config["graph"], selected), None, {})]
     segments = config["segments"]
     if not isinstance(segments, list) or not segments:
         raise RuntimeFailure("configuration", "分段工作流须是非空列表。")
@@ -1093,14 +1388,54 @@ def render_workflows(config):
         if not isinstance(segment_id, str) or not SEGMENT_ID.fullmatch(segment_id) or segment_id.lower() in seen:
             raise RuntimeFailure("configuration", "分段 ID 无效或重复。")
         seen.add(segment_id.lower())
-        selected = str(segment.get("output_node"))
-        workflows.append((segment_id, selected, graph_for_output(segment.get("graph"), selected),
-                          segment.get("previous_tail")))
+        workflows.append(_workflow_item(segment))
     return workflows
 
 
-def _watch_ws_progress(port, client_id, stop_event, state):
-    """Best-effort RFC 6455 WebSocket listener for ComfyUI step progress."""
+def _send_ws_frame(sock, opcode, payload=b""):
+    """Send a client-masked RFC 6455 WebSocket frame (e.g. pong in reply to ping)."""
+    mask = os.urandom(4)
+    length = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + mask + masked)
+
+
+def _decode_comfy_preview(payload):
+    """Parse ComfyUI binary WS preview payload (event 1 = PREVIEW_IMAGE, event 4 = PREVIEW_IMAGE_WITH_METADATA)."""
+    if len(payload) < 8:
+        return None, None
+    event_type = struct.unpack("!I", payload[0:4])[0]
+    if event_type == 1:
+        img_type = struct.unpack("!I", payload[4:8])[0]
+        ext = "jpg" if img_type == 1 else "png" if img_type == 2 else None
+        if ext:
+            return ext, payload[8:]
+        return None, None
+    if event_type == 4:
+        meta_len = struct.unpack("!I", payload[4:8])[0]
+        img_start = 8 + meta_len
+        if img_start < len(payload):
+            raw = payload[img_start:]
+            ext = "png" if raw.startswith(b"\x89PNG") else "jpg" if raw.startswith(b"\xff\xd8") else None
+            if ext:
+                return ext, raw
+    return None, None
+
+
+def _watch_ws_progress(port, client_id, stop_event, state, *, graph=None, preview_dir=None):
+    """RFC 6455 WebSocket listener for ComfyUI progress, executing nodes, cache hits, previews & ping/pong."""
+    node_types = {str(k): v.get("class_type", "") for k, v in (graph or {}).items() if isinstance(v, dict)}
+    frag_opcode = None
+    frag_buf = bytearray()
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -1130,6 +1465,7 @@ def _watch_ws_progress(port, client_id, stop_event, state):
                     if not chunk:
                         return
                     rest += chunk
+                fin = (rest[0] & 0x80) != 0
                 opcode = rest[0] & 0x0F
                 masked = (rest[1] & 0x80) != 0
                 length = rest[1] & 0x7F
@@ -1145,16 +1481,72 @@ def _watch_ws_progress(port, client_id, stop_event, state):
                     length = struct.unpack("!Q", rest[offset:offset + 8])[0]
                     offset += 8
                 mask_len = 4 if masked else 0
+                if length > 16 * 1024 * 1024:
+                    return
                 while len(rest) < offset + mask_len + length:
-                    rest += sock.recv(4096)
-                payload = rest[offset + mask_len:offset + mask_len + length]
+                    try:
+                        chunk = sock.recv(min(65536, offset + mask_len + length - len(rest)))
+                    except TimeoutError:
+                        if stop_event.is_set():
+                            return
+                        continue
+                    if not chunk:
+                        return
+                    rest += chunk
+                raw_payload = rest[offset + mask_len:offset + mask_len + length]
+                if masked:
+                    mkey = rest[offset:offset + 4]
+                    payload = bytes(b ^ mkey[i & 3] for i, b in enumerate(raw_payload))
+                else:
+                    payload = raw_payload
                 rest = rest[offset + mask_len + length:]
                 if opcode == 0x8:
                     return
+                if opcode == 0x9:  # ping -> masked pong
+                    try:
+                        _send_ws_frame(sock, 0xA, payload[:125])
+                    except OSError:
+                        return
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode == 0x0:
+                    if frag_opcode is None:
+                        continue
+                    frag_buf.extend(payload)
+                    if not fin:
+                        continue
+                    opcode = frag_opcode
+                    payload = bytes(frag_buf)
+                    frag_opcode = None
+                    frag_buf.clear()
+                elif not fin:
+                    frag_opcode = opcode
+                    frag_buf = bytearray(payload)
+                    continue
+                if opcode == 0x2 and preview_dir is not None:
+                    ext, img_bytes = _decode_comfy_preview(payload)
+                    if ext and img_bytes and len(img_bytes) <= 256 * 1024:
+                        now_mono = time.monotonic()
+                        if now_mono - float(state.get("preview_at") or 0.0) >= 2.0:
+                            try:
+                                out_file = Path(preview_dir) / f"latest-preview.{ext}"
+                                tmp_file = out_file.with_suffix(".tmp")
+                                tmp_file.write_bytes(img_bytes)
+                                tmp_file.replace(out_file)
+                                state["preview_path"] = str(out_file)
+                                state["preview_ext"] = ext
+                                state["preview_at"] = now_mono
+                                state["preview_seq"] = int(state.get("preview_seq") or 0) + 1
+                                state["preview_step"] = state.get("step")
+                            except OSError:
+                                pass
+                    continue
                 if opcode == 0x1:
                     msg = json.loads(payload.decode("utf-8", errors="replace"))
-                    if msg.get("type") == "progress":
-                        data = msg.get("data") or {}
+                    mtype = msg.get("type")
+                    data = msg.get("data") or {}
+                    if mtype == "progress":
                         val, mx = data.get("value"), data.get("max")
                         if isinstance(val, int) and isinstance(mx, int) and mx > 0:
                             now_mono = time.monotonic()
@@ -1165,6 +1557,43 @@ def _watch_ws_progress(port, client_id, stop_event, state):
                                 state["step_mono"] = now_mono
                                 history = state.setdefault("step_timestamps", {})
                                 history.setdefault(val, now_mono)
+                    elif mtype == "progress_state":
+                        nodes_map = data.get("nodes") or {}
+                        for nid, ninfo in nodes_map.items():
+                            if isinstance(ninfo, dict) and ninfo.get("state") == "running":
+                                state["executing_node"] = str(nid)
+                                state["executing_node_type"] = node_types.get(str(nid), "")
+                                val, mx = ninfo.get("value"), ninfo.get("max")
+                                if isinstance(val, (int, float)) and isinstance(mx, (int, float)) and mx > 0:
+                                    iv, im = int(val), int(mx)
+                                    prev_step = state.get("step")
+                                    state["step"] = iv
+                                    state["max_steps"] = im
+                                    if iv != prev_step and iv >= 1:
+                                        now_mono = time.monotonic()
+                                        state["step_mono"] = now_mono
+                                        state.setdefault("step_timestamps", {}).setdefault(iv, now_mono)
+                                break
+                    elif mtype == "executing":
+                        nid = data.get("node")
+                        if nid is None:
+                            state["executing_done"] = True
+                        else:
+                            nid_s = str(nid)
+                            if state.get("executing_node") != nid_s:
+                                state["executing_node"] = nid_s
+                                state["executing_node_type"] = node_types.get(nid_s, "")
+                                state["node_changed_at"] = time.monotonic()
+                    elif mtype == "execution_cached":
+                        cached = data.get("nodes")
+                        if isinstance(cached, list):
+                            state["cached_node_count"] = len(cached)
+                    elif mtype == "execution_interrupted":
+                        state["ws_interrupted"] = True
+                    elif mtype == "status":
+                        rem = ((data.get("status") or {}).get("exec_info") or {}).get("queue_remaining")
+                        if isinstance(rem, int):
+                            state["queue_remaining"] = rem
     except (OSError, ValueError, RuntimeError):
         return
 
@@ -1197,20 +1626,133 @@ def _comfy_interrupt_and_clear(port):
             pass
 
 
-def _consume_control_interrupt(control_path, port=None, expected_nonce=None):
-    """Check /content/<job_id>/control.json for an interrupt or hot-replace signal."""
+def _fetch_system_stats(port):
+    """Best-effort compact telemetry from ComfyUI GET /system_stats."""
+    try:
+        raw = request_json(port, "GET", "/system_stats", time.monotonic() + 3.0)
+        if not isinstance(raw, dict):
+            return None
+        sys_info = raw.get("system") or {}
+        devs = raw.get("devices") or []
+        out = {}
+        if sys_info.get("comfyui_version"):
+            out["comfyui_version"] = str(sys_info["comfyui_version"])
+        if sys_info.get("pytorch_version"):
+            out["pytorch_version"] = str(sys_info["pytorch_version"])
+        if isinstance(sys_info.get("ram_total"), (int, float)) and sys_info["ram_total"] > 0:
+            rt = float(sys_info["ram_total"]) / 1024**3
+            rf = float(sys_info.get("ram_free") or 0.0) / 1024**3
+            out["ram_total_gib"] = round(rt, 2)
+            out["ram_free_gib"] = round(rf, 2)
+        if devs and isinstance(devs[0], dict):
+            d0 = devs[0]
+            vt = float(d0.get("vram_total") or 0.0) / 1024**3
+            vf = float(d0.get("vram_free") or 0.0) / 1024**3
+            if vt > 0:
+                out["vram_total_gib"] = round(vt, 2)
+                out["vram_free_gib"] = round(vf, 2)
+                out["vram_used_gib"] = round(max(0.0, vt - vf), 2)
+        return out or None
+    except Exception:
+        return None
+
+
+def _build_comfy_args(executable, checkout, run_root, port, config):
+    """Build ComfyUI CLI arguments honoring validated comfy_options and allowlisted custom_nodes."""
+    opts = config.get("comfy_options") if isinstance(config.get("comfy_options"), dict) else {}
+    args = [
+        executable, checkout / "main.py",
+        "--base-directory", run_root,
+        "--listen", "127.0.0.1",
+        "--port", str(port),
+        "--offline", "--disable-metadata", "--disable-assets",
+    ]
+    if not (config.get("custom_nodes") or []):
+        args.append("--disable-all-custom-nodes")
+    preview = str(opts.get("preview_method") or "latent2rgb").lower()
+    if preview in ("latent2rgb", "taesd", "auto"):
+        args.extend(["--preview-method", preview])
+    vram_mode = str(opts.get("vram_mode") or "auto").lower()
+    vram_flag = {
+        "gpu_only": "--gpu-only", "highvram": "--highvram", "normalvram": "--normalvram",
+        "lowvram": "--lowvram", "novram": "--novram", "cpu": "--cpu",
+    }.get(vram_mode)
+    if vram_flag:
+        args.append(vram_flag)
+    reserve = opts.get("reserve_vram_gib")
+    if isinstance(reserve, (int, float)) and 0 < float(reserve) <= 64:
+        args.extend(["--reserve-vram", f"{float(reserve):.2f}"])
+    if opts.get("async_offload"):
+        args.append("--async-offload")
+    cache_lru = opts.get("cache_lru")
+    if type(cache_lru) is int and 1 <= cache_lru <= 256:
+        args.extend(["--cache-lru", str(cache_lru)])
+    fast = opts.get("fast")
+    if fast is True:
+        args.append("--fast")
+    elif isinstance(fast, list) and fast:
+        allowed_fast = {"fp16_accumulation", "fp8_matrix_mult", "cublas_ops", "autotune", "pinned_memory", "dynamic_vram"}
+        tokens = [str(t) for t in fast if str(t) in allowed_fast]
+        if tokens:
+            args.extend(["--fast", *tokens])
+    attn = str(opts.get("attention") or "auto").lower()
+    attn_flag = {
+        "pytorch": "--use-pytorch-cross-attention",
+        "flash": "--use-flash-attention",
+        "sage": "--use-sage-attention",
+        "quad": "--use-quad-cross-attention",
+        "split": "--use-split-cross-attention",
+    }.get(attn)
+    if attn_flag:
+        args.append(attn_flag)
+    if opts.get("force_fp8_unet"):
+        args.append("--fp8_e4m3fn-unet")
+    if opts.get("force_fp8_text_enc"):
+        args.append("--fp8_e4m3fn-text-enc")
+    return args
+
+
+def _comfy_launch_signature(config, custom_node_tags):
+    opts = config.get("comfy_options") if isinstance(config.get("comfy_options"), dict) else {}
+    return hashlib.sha256(json.dumps({
+        "repo": _comfy_repository_url(config),
+        "rev": config.get("comfy_revision"),
+        "opts": {k: opts.get(k) for k in sorted(opts)},
+        "nodes": sorted(custom_node_tags),
+    }, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+
+
+def _consume_control_interrupt(control_path, port=None, expected_nonce=None, *, queue_state=None):
+    """Check /content/<job_id>/control.json for interrupt, replace, skip_segment, or live queue ops."""
     if not control_path or not control_path.is_file():
         return None
     data = read_json(control_path)
     if not isinstance(data, dict):
         return None
     action = data.get("action")
-    if action not in ("interrupt", "replace"):
+    if action not in ("interrupt", "replace", "skip_segment", "append_segments", "delete_segments"):
         return None
     target_nonce = data.get("target_nonce")
     if target_nonce and expected_nonce and target_nonce != expected_nonce:
         return None
     req_id = str(data.get("request_id") or "")
+    if action in ("append_segments", "delete_segments"):
+        if queue_state is None:
+            return None
+        if action == "append_segments":
+            segs = data.get("segments")
+            if isinstance(segs, list) and segs:
+                queue_state.setdefault("append", []).extend(segs)
+        else:
+            ids = data.get("segment_ids")
+            if isinstance(ids, list) and ids:
+                queue_state.setdefault("delete", set()).update(str(x) for x in ids)
+        queue_state.setdefault("applied_ids", []).append(req_id)
+        try:
+            control_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
     keep_comfy = bool(data.get("keep_comfy", True))
     if port is not None:
         _comfy_interrupt_and_clear(port)
@@ -1221,8 +1763,13 @@ def _consume_control_interrupt(control_path, port=None, expected_nonce=None):
     return {"request_id": req_id, "action": action, "keep_comfy": keep_comfy}
 
 
-def _try_reuse_warm_comfy(run_root, deadline, setup_deadline):
-    """Attach to an already-running warm ComfyUI process if PID, start ticks and /object_info match."""
+def _try_reuse_warm_comfy(run_root, deadline, setup_deadline, *, expected_sig=None,
+                          unload_models=False, free_memory=False):
+    """Attach to a running warm ComfyUI process if PID, start ticks, launch signature and /object_info match.
+
+    Preserves ComfyUI's DAG node execution cache by default (does NOT call /free free_memory=True) unless
+    unload_models or free_memory is explicitly requested (e.g. cross-card/cross-variant weight swap).
+    """
     server_file = run_root / "comfy-server.json"
     if not server_file.is_file():
         return None
@@ -1241,6 +1788,23 @@ def _try_reuse_warm_comfy(run_root, deadline, setup_deadline):
     if expected_ticks is not None and cur_ticks is not None and cur_ticks != expected_ticks:
         server_file.unlink(missing_ok=True)
         return None
+    if expected_sig and meta.get("launch_sig") and meta.get("launch_sig") != expected_sig:
+        # Launch flags or custom_nodes changed: stop old ComfyUI cleanly so the new one binds cleanly.
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(1.0)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        server_file.unlink(missing_ok=True)
+        return None
     # Refresh COMFY_GUARD deadline file immediately so reused server stays alive for the new round.
     if isinstance(deadline, LiveDeadline) and deadline.override_path:
         try:
@@ -1253,30 +1817,44 @@ def _try_reuse_warm_comfy(run_root, deadline, setup_deadline):
         info = request_json(port, "GET", "/object_info", min(within(setup_deadline, 10), time.monotonic() + 10))
     except Exception:
         return None
-    # Clear cached execution outputs & stale queue while keeping loaded base model weights warm in VRAM.
     try:
         short = time.monotonic() + 5.0
         request_json(port, "POST", "/queue", short, {"clear": True})
-        request_json(port, "POST", "/free", short, {"unload_models": False, "free_memory": True})
+        if unload_models or free_memory:
+            request_json(port, "POST", "/free", short, {
+                "unload_models": bool(unload_models), "free_memory": bool(free_memory or unload_models),
+            })
     except Exception:
         pass
-    return {"pid": pid, "port": port, "info": info, "start_ticks": cur_ticks}
+    return {"pid": pid, "port": port, "info": info, "start_ticks": cur_ticks, "unloaded_models": bool(unload_models)}
 
 
 def render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline,
-                  control_path=None, comfy_pid=None):
+                  control_path=None, comfy_pid=None, *, front=False, preview_dir=None, queue_state=None):
     client_id = uuid.uuid4().hex
     progress_state = {}
     stop_ws = Event()
-    ws_thread = Thread(target=_watch_ws_progress, args=(port, client_id, stop_ws, progress_state), daemon=True)
+    ws_thread = Thread(
+        target=_watch_ws_progress,
+        args=(port, client_id, stop_ws, progress_state),
+        kwargs={"graph": graph, "preview_dir": preview_dir},
+        daemon=True,
+    )
     ws_thread.start()
     try:
-        ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+        ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"),
+                                          queue_state=queue_state)
         if ctrl:
+            if ctrl["action"] == "skip_segment":
+                emit(config, "segment_skipped", request_id=ctrl["request_id"], **segment_fields)
+                raise SegmentSkipped(ctrl["request_id"])
             emit(config, "generation_interrupted", **ctrl, **segment_fields)
             raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
         try:
-            submitted = request_json(port, "POST", "/prompt", deadline, {"prompt": graph, "client_id": client_id})
+            body = {"prompt": graph, "client_id": client_id}
+            if front:
+                body["front"] = True
+            submitted = request_json(port, "POST", "/prompt", deadline, body)
         except HTTPError as error:
             try:
                 details = json.loads(error.read(65536))
@@ -1291,10 +1869,18 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
         emit(config, "sampling", prompt_id=prompt_id, **segment_fields)
         started_at = time.monotonic()
         last_heartbeat = started_at
+        last_stats_at = 0.0
+        cached_stats = None
         last_emitted_step = None
+        last_emitted_node = None
+        last_preview_seq = 0
         while True:
-            ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+            ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"),
+                                              queue_state=queue_state)
             if ctrl:
+                if ctrl["action"] == "skip_segment":
+                    emit(config, "segment_skipped", prompt_id=prompt_id, request_id=ctrl["request_id"], **segment_fields)
+                    raise SegmentSkipped(ctrl["request_id"])
                 emit(config, "generation_interrupted", prompt_id=prompt_id, **ctrl, **segment_fields)
                 raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
             if process is not None and process.poll() is not None:
@@ -1309,16 +1895,45 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
             except RuntimeFailure:
                 ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
                 if ctrl:
+                    if ctrl["action"] == "skip_segment":
+                        emit(config, "segment_skipped", prompt_id=prompt_id, request_id=ctrl["request_id"], **segment_fields)
+                        raise SegmentSkipped(ctrl["request_id"])
                     emit(config, "generation_interrupted", prompt_id=prompt_id, **ctrl, **segment_fields)
                     raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
                 raise
             except (URLError, TimeoutError, ConnectionError):
                 pass
             now = time.monotonic()
+            # Emit compact inline preview when a new WS binary preview frame arrives.
+            p_seq = int(progress_state.get("preview_seq") or 0)
+            if p_seq > last_preview_seq and progress_state.get("preview_path"):
+                last_preview_seq = p_seq
+                try:
+                    p_file = Path(progress_state["preview_path"])
+                    p_ext = str(progress_state.get("preview_ext") or "jpg")
+                    raw = p_file.read_bytes()
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    p_extra = {"ext": p_ext, "step": progress_state.get("preview_step")}
+                    if len(b64) <= MAX_INLINE_PREVIEW_B64:
+                        p_extra["preview_b64"] = b64
+                    else:
+                        p_extra["preview_file"] = p_file.name
+                    emit(config, "preview_ready", **p_extra, **segment_fields)
+                except OSError:
+                    pass
             cur_step = progress_state.get("step")
+            cur_node = progress_state.get("executing_node")
             step_changed = isinstance(cur_step, int) and cur_step != last_emitted_step and (now - last_heartbeat >= 5.0)
-            if now - last_heartbeat >= 30 or step_changed:
-                extra = {k: progress_state[k] for k in ("step", "max_steps") if k in progress_state}
+            node_changed = cur_node is not None and cur_node != last_emitted_node and (now - last_heartbeat >= 1.5)
+            if now - last_heartbeat >= 30 or step_changed or node_changed:
+                if now - last_stats_at >= 30.0:
+                    cached_stats = _fetch_system_stats(port) or cached_stats
+                    last_stats_at = now
+                extra = {k: progress_state[k] for k in ("step", "max_steps", "executing_node",
+                                                        "executing_node_type", "cached_node_count",
+                                                        "queue_remaining") if k in progress_state}
+                if cached_stats:
+                    extra["system_stats"] = cached_stats
                 step_mono = progress_state.get("step_mono")
                 if isinstance(step_mono, float) and step_mono >= started_at:
                     extra["step_elapsed_seconds"] = round(step_mono - started_at, 2)
@@ -1332,6 +1947,8 @@ def render_prompt(config, segment_fields, graph, selected, port, process, output
                 last_heartbeat = now
                 if isinstance(cur_step, int):
                     last_emitted_step = cur_step
+                if cur_node is not None:
+                    last_emitted_node = cur_node
             time.sleep(remaining(deadline, 0.5))
     finally:
         stop_ws.set()
@@ -1361,8 +1978,8 @@ def parse_lora_log_diagnostics(log_path, offset=0):
     }
 
 
-def render(config, checkout, executable, run_root, device, setup_deadline, deadline):
-    workflows = render_workflows(config)
+def render(config, checkout, executable, run_root, device, setup_deadline, deadline, *, custom_node_tags=()):
+    workflows = list(render_workflows(config))
     output = run_root / "output"
     log_path = run_root / "comfy.log"
     control_path = run_root / "control.json"
@@ -1388,7 +2005,13 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                 stale.unlink(missing_ok=True)
             except OSError:
                 pass
-    reused = _try_reuse_warm_comfy(run_root, deadline, setup_deadline)
+    launch_sig = _comfy_launch_signature(config, custom_node_tags)
+    reused = _try_reuse_warm_comfy(
+        run_root, deadline, setup_deadline,
+        expected_sig=launch_sig,
+        unload_models=bool(config.get("unload_models_before_render", False)),
+        free_memory=bool(config.get("free_memory_before_render", False)),
+    )
     process = None
     guard = None
     reaped = True
@@ -1398,13 +2021,14 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
         port = reused["port"]
         info = reused["info"]
         comfy_pid = reused["pid"]
-        emit(config, "comfy_reused", port=port, pid=comfy_pid)
+        emit(config, "comfy_reused", port=port, pid=comfy_pid,
+             unloaded_models=reused.get("unloaded_models", False))
         log_mode = "a"
     else:
         port = local_port()
         log_mode = "w"
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": device, "PYTHONUNBUFFERED": "1"}
-    args = [executable, checkout / "main.py", "--base-directory", run_root, "--listen", "127.0.0.1", "--port", str(port), "--disable-all-custom-nodes", "--offline", "--disable-metadata", "--disable-assets"]
+    args = _build_comfy_args(executable, checkout, run_root, port, config)
     with log_path.open(log_mode, encoding="utf-8") as log:
         if reused is None:
             process = subprocess.Popen(
@@ -1434,41 +2058,98 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                 try:
                     server_file.write_text(json.dumps({
                         "pid": process.pid, "port": port, "start_ticks": _proc_start_ticks(process.pid),
+                        "launch_sig": launch_sig, "comfy_revision": config.get("comfy_revision"),
+                        "comfy_repository": _comfy_repository_url(config),
                     }), encoding="utf-8")
                 except OSError:
                     pass
-            node_types = {node["class_type"] for _, _, graph, _ in workflows for node in graph.values()}
+            node_types = {node["class_type"] for _, _, graph, _, _ in workflows for node in graph.values()}
             unsupported = sorted(node_types - info.keys())
             if unsupported:
                 raise RuntimeFailure("graph", "固定 ComfyUI 环境缺少这些节点 " + ", ".join(unsupported))
             previous_output = None
-            mute = config.get("audio_mode") == "mute"
-            for segment_id, selected, graph, tail in workflows:
+            segment_outputs_map = {}
+            default_mute = config.get("audio_mode") == "mute"
+            queue_state = {"append": [], "delete": set(), "applied_ids": []}
+            wf_idx = 0
+            while wf_idx < len(workflows):
+                # Drain any live append_segments / delete_segments queue ops queued while previous segment ran.
+                _consume_control_interrupt(control_path, port=None, expected_nonce=config.get("nonce"),
+                                           queue_state=queue_state)
+                if queue_state["append"]:
+                    for raw_seg in queue_state["append"]:
+                        item_wf = _workflow_item(raw_seg)
+                        extra_missing = sorted({n["class_type"] for n in item_wf[2].values()} - info.keys())
+                        if extra_missing:
+                            raise RuntimeFailure("graph", "追加分段缺少这些节点 " + ", ".join(extra_missing))
+                        workflows.append(item_wf)
+                    emit(config, "queue_appended", count=len(queue_state["append"]), total=len(workflows))
+                    queue_state["append"].clear()
+                segment_id, selected, graph, tail, seg_meta = workflows[wf_idx]
+                wf_idx += 1
+                if segment_id is not None and segment_id in queue_state["delete"]:
+                    queue_state["delete"].discard(segment_id)
+                    emit(config, "segment_deleted", segment_id=segment_id)
+                    continue
                 segment_fields = {} if segment_id is None else {"segment_id": segment_id}
-                ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"))
+                seg_mute = (seg_meta.get("audio_mode") == "mute") if "audio_mode" in seg_meta else default_mute
+                ctrl = _consume_control_interrupt(control_path, port=port, expected_nonce=config.get("nonce"),
+                                                  queue_state=queue_state)
                 if ctrl:
+                    if ctrl["action"] == "skip_segment":
+                        emit(config, "segment_skipped", request_id=ctrl["request_id"], **segment_fields)
+                        continue
                     emit(config, "generation_interrupted", **ctrl, **segment_fields)
                     raise GenerationInterrupted(ctrl["request_id"], ctrl["action"], ctrl["keep_comfy"])
                 if tail is not None:
-                    if previous_output is None:
-                        raise RuntimeFailure("configuration", "续接分段缺少前序输出视频。")
-                    end = tail["end_frame"]
-                    start = end - tail["frames"]
-                    target = run_root / "input" / tail["file"]
-                    include_audio = bool(tail.get("include_audio", not mute))
-                    prepare_media(executable, "tail", previous_output, target, deadline,
-                                  start, end, "with_audio" if include_audio else "video_only")
-                    emit(config, "continuation_ready", start_frame=start, end_frame=end,
-                         include_audio=include_audio, **segment_fields)
+                    tail_src_spec = tail.get("source")
+                    if isinstance(tail_src_spec, str) and tail_src_spec.startswith("segment:"):
+                        ref_sid = tail_src_spec.split(":", 1)[1]
+                        tail_source = segment_outputs_map.get(ref_sid)
+                        if tail_source is None:
+                            candidate_on_disk = run_root / f"video-{safe_name(ref_sid)}.mp4"
+                            tail_source = candidate_on_disk if candidate_on_disk.is_file() else None
+                    elif isinstance(tail_src_spec, str) and tail_src_spec.startswith("input:"):
+                        tail_source = rooted(run_root / "input", safe_name(tail_src_spec.split(":", 1)[1]))
+                    elif isinstance(tail_src_spec, str) and tail_src_spec.startswith("file:"):
+                        tail_source = run_root / safe_name(tail_src_spec.split(":", 1)[1])
+                    else:
+                        tail_source = previous_output
+                    if tail_source is None or not Path(tail_source).is_file():
+                        raise RuntimeFailure("configuration", f"续接分段缺少前序或指定的源视频（{tail_src_spec or 'previous_output'}）。")
+                    end = tail.get("end_frame")
+                    want_frames = int(tail["frames"])
+                    target = run_root / "input" / safe_name(tail["file"])
+                    include_audio = bool(tail.get("include_audio", not seg_mute))
+                    if end == "end" or end is None:
+                        prepare_media(executable, "tail", tail_source, target, deadline,
+                                      want_frames, "end", "with_audio" if include_audio else "video_only")
+                        emit(config, "continuation_ready", frames=want_frames, end_frame="end",
+                             source=tail_src_spec or "previous_output", include_audio=include_audio, **segment_fields)
+                    else:
+                        start = int(end) - want_frames
+                        prepare_media(executable, "tail", tail_source, target, deadline,
+                                      start, int(end), "with_audio" if include_audio else "video_only")
+                        emit(config, "continuation_ready", start_frame=start, end_frame=int(end),
+                             source=tail_src_spec or "previous_output", include_audio=include_audio, **segment_fields)
                 log.flush()
                 log_offset = log_path.stat().st_size if log_path.is_file() else 0
-                source = render_prompt(config, segment_fields, graph, selected, port, process, output, log_path, deadline,
-                                       control_path=control_path, comfy_pid=comfy_pid)
+                try:
+                    source = render_prompt(
+                        config, segment_fields, graph, selected, port, process, output, log_path, deadline,
+                        control_path=control_path, comfy_pid=comfy_pid,
+                        front=(seg_meta.get("priority") == "front"),
+                        preview_dir=run_root,
+                        queue_state=queue_state,
+                    )
+                except SegmentSkipped:
+                    # Wait briefly for ComfyUI to unwind the interrupted step before launching the next segment.
+                    continue
                 log.flush()
                 lora_diag = parse_lora_log_diagnostics(log_path, log_offset)
                 if lora_diag:
                     segment_fields["lora_diagnostics"] = lora_diag
-                if mute:
+                if seg_mute:
                     silent = source.with_name(source.stem + "-muted.mp4")
                     prepare_media(executable, "mute", source, silent, deadline)
                     if silent.is_file():
@@ -1479,6 +2160,8 @@ def render(config, checkout, executable, run_root, device, setup_deadline, deadl
                 size = source.stat().st_size
                 filename = "video.mp4" if segment_id is None else f"video-{segment_id}.mp4"
                 previous_output = source.replace(run_root / filename)
+                if segment_id is not None:
+                    segment_outputs_map[segment_id] = previous_output
                 emit(config, "output_ready", sha256=sha, size_bytes=size, **segment_fields)
         except GenerationInterrupted as exc:
             keep_comfy_alive = bool(exc.keep_comfy)
@@ -1563,43 +2246,86 @@ def run(config):
     assets = config["assets"]
     if len({asset["path"] for asset in assets}) != len(assets):
         raise RuntimeFailure("configuration", "模型卡有重复的模型目标路径。")
-    workers = max(1, min(6, int(config.get("asset_workers", 3))))
-    with ThreadPoolExecutor(max_workers=workers + 1) as pool:
+    # Fast warm-reuse path: when a live ComfyUI server already exists for this job/revision and
+    # the environment + already-linked assets are verified, skip redundant subprocess import probes.
+    fast_warm = False
+    srv_meta = read_json(run_root / "comfy-server.json") if (run_root / "comfy-server.json").is_file() else None
+    if (isinstance(srv_meta, dict) and not prepare_only and not config.get("custom_nodes")
+            and srv_meta.get("comfy_revision") == config.get("comfy_revision")
+            and srv_meta.get("comfy_repository", COMFY_REPOSITORY) == _comfy_repository_url(config)
+            and isinstance(srv_meta.get("pid"), int) and _pid_alive(srv_meta["pid"])):
         environment_cache = run_root / "runtime-env" if config.get("local_environment") else cache
-        emit(config, "environment_setup_started", stage="environment", revision=config["comfy_revision"],
-             shared_cache=environment_cache == cache and bool(configured_cache))
-        boot = pool.submit(prepare_comfy, config, environment_cache, run_root, setup_deadline)
-        model_tasks = [pool.submit(prepare_asset, asset, config, cache, run_root, setup_deadline) for asset in assets]
-        tasks = [boot, *model_tasks]
-        pending_assets = len(model_tasks)
-        if not pending_assets:
-            emit(config, "assets_ready", stage="assets", count=0, shared_cache=bool(configured_cache))
-        try:
-            for task in as_completed(tasks):
-                stage = "environment" if task is boot else "assets"
-                try:
-                    result = task.result()
-                except BaseException as failure:
-                    emit(config, "setup_failed", stage=stage, error_kind=error_kind(failure))
-                    raise
-                if task is boot:
-                    checkout, python, cache_hit = result
-                    emit(config, "environment_ready", stage=stage, cache_hit=cache_hit,
-                         revision=config["comfy_revision"])
-                else:
-                    pending_assets -= 1
-                    if not pending_assets:
-                        emit(config, "assets_ready", stage=stage, count=len(assets),
-                             shared_cache=bool(configured_cache))
-        except BaseException:
-            setup_deadline.cancelled.set()
-            for task in tasks:
-                task.cancel()
-            raise
+        co = _comfy_checkout_dir(environment_cache, config)
+        if (co / "main.py").is_file():
+            envs_dir = environment_cache / "envs"
+            py_hit = None
+            if envs_dir.is_dir():
+                for rd in sorted(envs_dir.glob("*/ready.json")):
+                    cand_py = rd.parent / "venv" / "bin" / "python"
+                    if cand_py.is_file():
+                        py_hit = cand_py
+                        break
+            if py_hit is not None:
+                checkout, python, cache_hit = co, py_hit, True
+                fast_warm = True
+                emit(config, "environment_ready", stage="environment", cache_hit=True,
+                     fast_warm=True, revision=config["comfy_revision"])
+                # Only prepare assets whose staged symlink does not already point to a valid cached file.
+                pending_list = []
+                for asset in assets:
+                    rel = safe_relative(asset["path"])
+                    dest = rooted(run_root / "models", rel.parent.as_posix()) / rel.name
+                    if not (dest.is_symlink() and dest.is_file() and dest.resolve().is_relative_to(cache.resolve())
+                            and cached_receipt(dest.resolve(), asset, dest.resolve().with_suffix(".verified.json"))):
+                        pending_list.append(asset)
+                if pending_list:
+                    with ThreadPoolExecutor(max_workers=max(1, min(6, int(config.get("asset_workers", 3))))) as apool:
+                        for fut in [apool.submit(prepare_asset, a, config, cache, run_root, setup_deadline) for a in pending_list]:
+                            fut.result()
+                emit(config, "assets_ready", stage="assets", count=len(assets),
+                     shared_cache=bool(configured_cache), fast_warm=True)
+    custom_node_tags = []
+    if not fast_warm:
+        workers = max(1, min(6, int(config.get("asset_workers", 3))))
+        with ThreadPoolExecutor(max_workers=workers + 1) as pool:
+            environment_cache = run_root / "runtime-env" if config.get("local_environment") else cache
+            emit(config, "environment_setup_started", stage="environment", revision=config["comfy_revision"],
+                 shared_cache=environment_cache == cache and bool(configured_cache))
+            boot = pool.submit(prepare_comfy, config, environment_cache, run_root, setup_deadline)
+            model_tasks = [pool.submit(prepare_asset, asset, config, cache, run_root, setup_deadline) for asset in assets]
+            tasks = [boot, *model_tasks]
+            pending_assets = len(model_tasks)
+            if not pending_assets:
+                emit(config, "assets_ready", stage="assets", count=0, shared_cache=bool(configured_cache))
+            try:
+                for task in as_completed(tasks):
+                    stage = "environment" if task is boot else "assets"
+                    try:
+                        result = task.result()
+                    except BaseException as failure:
+                        emit(config, "setup_failed", stage=stage, error_kind=error_kind(failure))
+                        raise
+                    if task is boot:
+                        checkout, python, cache_hit = result
+                        emit(config, "environment_ready", stage=stage, cache_hit=cache_hit,
+                             revision=config["comfy_revision"])
+                    else:
+                        pending_assets -= 1
+                        if not pending_assets:
+                            emit(config, "assets_ready", stage=stage, count=len(assets),
+                                 shared_cache=bool(configured_cache))
+            except BaseException:
+                setup_deadline.cancelled.set()
+                for task in tasks:
+                    task.cancel()
+                raise
+        if config.get("custom_nodes"):
+            custom_node_tags = prepare_custom_nodes(config, cache, run_root, python, setup_deadline)
+            emit(config, "custom_nodes_ready", count=len(custom_node_tags), nodes=custom_node_tags)
     if prepare_only:
         emit(config, "prepared", asset_count=len(assets), environment_cache_hit=cache_hit)
         return
-    render(config, checkout, python, run_root, device, setup_deadline, deadline)
+    render(config, checkout, python, run_root, device, setup_deadline, deadline, custom_node_tags=custom_node_tags)
 
 
 def launch_detached(config):
@@ -1612,6 +2338,10 @@ def launch_detached(config):
     log_path.write_text("", encoding="utf-8")
     inner_code = base64.b64decode(config["_runner_b64"].encode("ascii")).decode("utf-8")
     runner_path.write_text(inner_code, encoding="utf-8")
+    child_env = os.environ.copy()
+    hf_tok = config.get("_hf_token")
+    if isinstance(hf_tok, str) and hf_tok.strip():
+        child_env["HF_TOKEN"] = hf_tok.strip()
     wrapper = (
         "import subprocess, sys\n"
         f"with open({str(log_path)!r}, 'ab', buffering=0) as log:\n"
@@ -1623,6 +2353,7 @@ def launch_detached(config):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=child_env,
         start_new_session=True,
     )
     emit(config, "detached_started", pid=proc.pid)

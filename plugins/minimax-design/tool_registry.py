@@ -47,8 +47,17 @@ OBJECT_LIST = {"type": "array", "items": DICT}
 WATCH_PHASES = {"type": "array", "minItems": 1, "uniqueItems": True,
                 "items": {"type": "string", "enum": [
                     "awaiting_generation", "warm_idle", "review_pending", "cleanup_pending",
+                    "output_ready", "sampling", "preview_ready",
                     "failed", "completed", "cancelled",
                 ]}}
+H3_SAMPLER_ENUM = [
+    "res_multistep", "euler", "euler_ancestral", "uni_pc", "uni_pc_bh2",
+    "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "dpmpp_3m_sde", "heun", "deis", "lcm", "er_sde",
+]
+H3_SCHEDULER_ENUM = [
+    "simple", "beta", "normal", "sgm_uniform", "karras", "exponential", "ddim_uniform", "linear_quadratic",
+]
+COMPONENT_KIND_ENUM = ["weight", "custom_node", "workflow", "engine"]
 
 
 def mapping(value):
@@ -76,9 +85,11 @@ expose("doctor", lazy("controller", "doctor", "colab"), "Check the local Colab t
        {"name": STR, "live": BOOL, "cli_transport": CLI_TRANSPORT})
 expose("check_colab_cli_update", lazy("controller", "check_cli_update", "colab"), "Check the upstream official Colab CLI release and validate the best available version without allocating compute.",
        {"name": STR, "cli_transport": CLI_TRANSPORT})
-expose("configure_runtime", lazy("controller", "configure_runtime", "colab"), "Read or update local-only runtime settings, including preferred GPUs and optional pre-mounted caches.",
+expose("configure_runtime", lazy("controller", "configure_runtime", "colab"), "Read or update local-only runtime settings, including preferred GPUs, ComfyUI launch options, preview method, download concurrency, review auto-release timeout, and optional pre-mounted caches.",
        {"gpus": {"type": "array", "items": STR},
         "cache_dir": STR, "drive_cache_relative": STR, "wheelhouse": STR, "offline": BOOL, "asset_workers": INT,
+        "download_streams": INT, "preview_method": {"type": "string", "enum": ["none", "latent2rgb", "taesd", "auto"]},
+        "hf_token_env": STR, "review_timeout_seconds": INT, "comfy_options": DICT,
         "design_executable": STR, "queue_hook": QUEUE_HOOK})
 expose("colab_accounts", lazy("controller", "account", "colab"), "List, add, sign in, verify, select, rename or remove saved Colab accounts, or read usage. Use ADC file paths only; auth returns the official interactive sign-in command.",
        {"action": {"type": "string", "enum": ["list", "add", "auth", "verify", "use", "rename", "remove", "usage"]},
@@ -87,25 +98,44 @@ expose("colab_accounts", lazy("controller", "account", "colab"), "List, add, sig
 expose("list_cards", lazy("controller", "list_cards", "colab"), "List available Colab model cards, weight variants and LoRAs.")
 expose("register_card", lazy("controller", "register_card", "colab"), "Install a user-supplied local model-card JSON. No GPU is allocated.",
        {"path": STR, "replace": BOOL}, ["path"])
+expose("unregister_card", lazy("controller", "unregister_card", "colab"), "Remove a custom installed model card JSON. Built-in cards cannot be removed.",
+       {"card_id": STR}, ["card_id"])
+expose("register_component", lazy("controller", "register_component", "colab"),
+       "Register a reusable modular model-card building block: weight (safetensors/gguf/ckpt), custom_node (SHA-pinned ComfyUI node repo), workflow (ComfyUI API graph template), or engine (ComfyUI repo/fork + launch options).",
+       {"kind": {"type": "string", "enum": COMPONENT_KIND_ENUM}, "component_id": STR, "spec": DICT, "replace": BOOL},
+       ["kind", "component_id", "spec"])
+expose("list_components", lazy("controller", "list_components", "colab"),
+       "List registered modular model-card components (weights, custom_nodes, workflows, engines).",
+       {"kind": {"type": "string", "enum": COMPONENT_KIND_ENUM}})
+expose("unregister_component", lazy("controller", "unregister_component", "colab"),
+       "Remove a registered modular component by kind and component_id.",
+       {"kind": {"type": "string", "enum": COMPONENT_KIND_ENUM}, "component_id": STR},
+       ["kind", "component_id"])
+expose("compose_card", lazy("controller", "compose_card", "colab"),
+       "Assemble and install a custom model card dynamically from registered weight, custom_node, workflow and engine components (e.g. MAGI-2, Wan, custom ComfyUI forks or GGUF models).",
+       {"card_id": STR, "workflow": {"oneOf": [STR, DICT]}, "variants": OBJECT_LIST,
+        "engine": {"oneOf": [STR, DICT]}, "custom_nodes": {"type": "array", "items": {"oneOf": [STR, DICT]}},
+        "loras": DICT, "limits": DICT, "mode": STR, "native_h3": BOOL, "replace": BOOL},
+       ["card_id", "variants"])
 expose("list_loras", lazy("controller", "list_loras", "colab"), "List independently registered LoRAs with their compatible model cards and active variants.")
-expose("register_lora", lazy("controller", "register_lora", "colab"), "Register a local or Hugging Face safetensors LoRA independently of an existing native H3 model card. Explicitly select compatible variants. No GPU is allocated and remote weights are not downloaded.",
+expose("register_lora", lazy("controller", "register_lora", "colab"), "Register a local, Hugging Face, or direct HTTPS safetensors LoRA independently of an existing native H3 model card. Compatible variants are auto-inferred from local safetensors metadata when omitted. No GPU is allocated and remote weights are not downloaded.",
        {"card_id": STR, "lora_id": STR, "variants": {"type": "array", "items": STR}, "replace": BOOL,
-        "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "steps": INT},
-       ["card_id", "lora_id", "variants"])
+        "local_path": STR, "hf_repo": STR, "hf_revision": STR, "hf_file": STR, "hf_token": STR,
+        "url": STR, "sha256": STR, "size_bytes": INT, "steps": INT},
+       ["card_id", "lora_id"])
+expose("unregister_lora", lazy("controller", "unregister_lora", "colab"), "Remove an independently registered LoRA from a card.",
+       {"card_id": STR, "lora_id": STR}, ["card_id", "lora_id"])
 expose("plan_video", lazy("controller", "plan_video", "colab"),
-       "Freeze a local plan with assets, LoRAs and GPU candidates. All native H3 Ref2VA cards (h3-r2v and "
+       "Freeze a local plan with assets, LoRAs, ComfyUI options and GPU candidates. All native H3 Ref2VA cards (h3-r2v and "
        "h3-r2v-1080) accept image_1..image_9, optional video_1..video_3 and optional audio_1..audio_3 references "
        "(up to 12 files total) and share compatible ref2va LoRAs. Prefer official H3 resolution presets via "
        "resolution ('480p'|'768p'|'1080p') + aspect_ratio ('16:9'|'9:16'|'1:1'|'4:3'|'3:4'|'21:9'). "
-       "Leave variant unset to let the worker run full-bf16 on H100/G4/A100-80GB and auto-adapt in-place to "
-       "pruned-bf16/int8 if Colab allocates an A100-40GB. timeout_seconds accepts 60..86400s and can be adjusted "
-       "live via update_video_timeout. Native H3 defaults to 3 takes; set takes=1 or 2 to override. "
-       "Multi-segment batches on h3-r2v/h3-r2v-1080 default to native 22-frame AV-overlap continuation "
-       "(previous_tail) for seamless continuous scenes; pass continuation='independent' for unrelated shots "
-       "(e.g. 5 separate shots with no cross-shot reference), or set continuation/references per individual segment. "
-       "Set keep_runtime=true to keep the allocated GPU VM & ComfyUI warm in warm_idle after completion (auto-releases "
-       "after idle_timeout_seconds, default 1800s) so you can immediately submit revised or follow-up plans via resume_video. "
-       "preflight_only checks hardware and storage.",
+       "Supports up to 12 takes, parameter sweep grids (sweep={param: [values]}), full per-segment overrides "
+       "(audio_mode, loras, steps, sampler, scheduler, resolution, denoise, continue_from, guide_video, priority), "
+       "ComfyUI launch/VRAM/preview tuning (comfy_options), attach_session to reuse an existing Colab session, "
+       "fallback_accounts + check_cu_before_start for multi-account resilience, and review_timeout_seconds auto-release "
+       "on errors. Multi-segment batches default to native 22-frame AV-overlap continuation (previous_tail) or "
+       "continuation='independent' for unrelated shots.",
        {"card": STR, "account": STR, "cli_transport": CLI_TRANSPORT,
         "runtime_shape": {"type": "string", "enum": RUNTIME_SHAPES_ENUM},
         "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
@@ -114,12 +144,26 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
         "resolution": {"type": "string", "enum": ["480p", "768p", "1080p"]},
         "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]},
         "width": INT, "height": INT, "seconds": NUM, "seed": INT,
-        "takes": {"type": "integer", "minimum": 1, "maximum": 3},
+        "takes": {"type": "integer", "minimum": 1, "maximum": 12},
+        "sweep": mapping({"type": "array", "minItems": 1}),
         "segments": {"type": "array", "minItems": 2, "maxItems": 16, "items": {
             "type": "object", "properties": {
                 "id": {"type": "string", "pattern": SEGMENT_ID_PATTERN},
                 "prompt": STR, "seconds": NUM, "seed": INT,
                 "continuation": {"type": "string", "enum": ["independent", "previous_tail"]},
+                "continue_from": STR,
+                "guide_video": STR, "guide_frame_idx": INT,
+                "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
+                "loras": mapping(NUM),
+                "steps": INT,
+                "sampler": {"type": "string", "enum": H3_SAMPLER_ENUM},
+                "scheduler": {"type": "string", "enum": H3_SCHEDULER_ENUM},
+                "ref_image_size": {"type": "string", "enum": ["match", "max"]},
+                "shift_video": NUM, "shift_audio": NUM, "denoise": NUM,
+                "resolution": {"type": "string", "enum": ["480p", "768p", "1080p"]},
+                "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]},
+                "width": INT, "height": INT,
+                "priority": {"type": "string", "enum": ["normal", "front"]},
                 "references": mapping(STR),
                 "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
                                               "required": ["project_id", "version_id"], "additionalProperties": False}),
@@ -130,12 +174,17 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
         "design_references": mapping({"type": "object", "properties": {"project_id": STR, "version_id": STR},
                                       "required": ["project_id", "version_id"], "additionalProperties": False}),
         "bindings": DICT, "steps": INT,
-        "sampler": {"type": "string", "enum": ["res_multistep", "euler", "euler_ancestral", "uni_pc"]},
-        "scheduler": {"type": "string", "enum": ["simple", "beta", "normal", "sgm_uniform"]},
+        "sampler": {"type": "string", "enum": H3_SAMPLER_ENUM},
+        "scheduler": {"type": "string", "enum": H3_SCHEDULER_ENUM},
         "ref_image_size": {"type": "string", "enum": ["match", "max"]},
-        "shift_video": NUM, "shift_audio": NUM,
+        "shift_video": NUM, "shift_audio": NUM, "denoise": NUM,
+        "guide_video": STR, "guide_frame_idx": INT,
+        "comfy_options": DICT, "download_streams": INT, "hf_token_env": STR,
         "preflight_only": BOOL, "hold_for_generation": BOOL,
-        "keep_runtime": BOOL, "idle_timeout_seconds": INT, "queue_hook": QUEUE_HOOK,
+        "keep_runtime": BOOL, "idle_timeout_seconds": INT, "review_timeout_seconds": INT,
+        "attach_session": STR, "release_on_finish": BOOL,
+        "fallback_accounts": TEXT_LIST, "check_cu_before_start": BOOL,
+        "queue_hook": QUEUE_HOOK,
         "timeout_seconds": INT, "setup_timeout_seconds": INT})
 expose("start_video", lazy("controller", "start_video", "colab"), "Run a frozen plan in its own Colab GPU session. Up to two jobs per account can run independently, subject to Colab capacity. Download each verified MP4 and release only this job's session.",
        {"job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL}, ["job_id", "plan_sha256", "authorize_cloud"])
@@ -172,11 +221,12 @@ expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
        "Returns exact edits, audio checks and seam measurements.",
        {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
 expose("cancel_video", lazy("controller", "cancel_video", "colab"),
-       "Cancel one owned run. By default (keep_runtime=false) stops and releases its exact Colab VM immediately. "
+       "Cancel one owned run. By default (keep_runtime=false) stops and releases its exact Colab VM immediately and "
+       "automatically stops any Relax stage_watch watchers bound to this job (disable via stop_watches=false). "
        "Pass keep_runtime=true to interrupt ONLY the active ComfyUI sampling while keeping the allocated VM, ComfyUI "
        "server and loaded model weights warm in warm_idle (auto-releases after idle_timeout_seconds, default 1800s) so "
        "you can push revised prompts/segments/references via resume_video without requeuing.",
-       {"job_id": STR, "keep_runtime": BOOL, "idle_timeout_seconds": INT}, ["job_id"])
+       {"job_id": STR, "keep_runtime": BOOL, "idle_timeout_seconds": INT, "stop_watches": BOOL}, ["job_id"])
 expose("update_video_timeout", lazy("controller", "update_video_timeout", "colab"),
        "Dynamically extend or adjust timeout on a planned or live running Colab video job (up to 86400s) without "
        "altering its frozen plan_sha256. Pushes the updated deadline to both the local monitor and the live Colab VM.",
@@ -191,13 +241,37 @@ expose("review_runtime", lazy("controller", "review_runtime", "colab"), "Inspect
        {"job_id": STR, "action": {"type": "string", "enum": ["inspect", "keep", "release"]}, "reason": STR},
        ["job_id", "action"])
 expose("resume_video", lazy("controller", "resume_video", "colab"),
-       "Submit or hot-swap a frozen replacement plan (new prompts, segments, continuation, references or LoRAs) onto "
-       "an existing live Colab VM. Works in awaiting_generation, warm_idle, OR directly mid-sampling/generating "
-       "(interrupts the active ComfyUI prompt and immediately starts the replacement on the same warm GPU without "
-       "losing the VM or re-downloading base weights). Also supports pre-dispatch disconnect recovery from review_pending.",
+       "Submit or hot-swap a frozen replacement plan (new prompts, segments, continuation, references, LoRAs, "
+       "or even another card/resolution/variant) onto an existing live Colab VM. Works in awaiting_generation, warm_idle, "
+       "OR directly mid-sampling/generating. Pass allow_modified_plan=true in review_pending to recover from OOM/bad-prompt "
+       "errors on the same retained VM with a fixed plan.",
        {"job_id": STR, "plan_job_id": STR, "plan_sha256": STR, "authorize_cloud": BOOL,
-        "keep_runtime": BOOL, "extend_seconds": INT},
+        "keep_runtime": BOOL, "extend_seconds": INT, "allow_modified_plan": BOOL},
        ["job_id", "plan_job_id", "plan_sha256", "authorize_cloud"])
+expose("patch_video", lazy("controller", "patch_video", "colab"),
+       "One-call clone + partial patch (prompt, seed, loras, resolution/aspect_ratio 480p->1080p promote, card, "
+       "segment_patches, comfy_options) of a previous plan. When authorize_cloud=true and the original VM is live "
+       "(generating/sampling/warm_idle/awaiting_generation/review_pending), hot-swaps directly onto that same VM.",
+       {"job_id": STR, "authorize_cloud": BOOL, "resume": BOOL, "keep_runtime": BOOL, "extend_seconds": INT,
+        "segment_patches": mapping(DICT),
+        "card": STR, "variant": STR, "prompt": STR, "seconds": NUM, "seed": INT,
+        "resolution": {"type": "string", "enum": ["480p", "768p", "1080p"]},
+        "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]},
+        "width": INT, "height": INT, "takes": INT, "audio_mode": {"type": "string", "enum": ["generated", "mute"]},
+        "continuation": {"type": "string", "enum": ["independent", "previous_tail"]},
+        "loras": mapping(NUM), "references": mapping(STR), "segments": OBJECT_LIST,
+        "steps": INT, "sampler": {"type": "string", "enum": H3_SAMPLER_ENUM},
+        "scheduler": {"type": "string", "enum": H3_SCHEDULER_ENUM},
+        "denoise": NUM, "comfy_options": DICT, "timeout_seconds": INT},
+       ["job_id"])
+expose("control_video_queue", lazy("controller", "control_video_queue", "colab"),
+       "Live mid-batch ComfyUI queue control on a running job without restarting the batch: "
+       "action='skip_segment' interrupts only the active segment and continues to the next segment; "
+       "action='delete_segments' drops queued future segment IDs; "
+       "action='append_segments' uploads any new references and appends new segment(s) onto the live batch.",
+       {"job_id": STR, "action": {"type": "string", "enum": ["skip_segment", "delete_segments", "append_segments"]},
+        "segment_ids": TEXT_LIST, "segments": OBJECT_LIST},
+       ["job_id", "action"])
 expose("retry_cleanup", lazy("controller", "retry_cleanup", "colab"), "Recover and release the exact owned session from an unresolved or interrupted job.",
        {"job_id": STR}, ["job_id"])
 expose("design_projects", lazy("design_bridge", "list_projects", "design"), "Read the local MiniMax Design project list.")
@@ -496,7 +570,8 @@ expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio
         "bgm_start": NUM, "bgm_fade_in": NUM, "bgm_fade_out": NUM,
         "bgm_loop": BOOL, "bgm_region_only": BOOL,
         "auto_align_bgm": BOOL, "bgm_headroom_db": NUM,
-        "reference_bgm_path": STR, "reference_bgm_db": NUM, "bgm_loudness_group": STR},
+        "reference_bgm_path": STR, "reference_bgm_db": NUM, "bgm_loudness_group": STR,
+        "use_stem_cache": BOOL, "reuse_stems_dir": STR},
        ["mode"])
 
 

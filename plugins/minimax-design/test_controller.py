@@ -1281,7 +1281,7 @@ class ControllerTests(unittest.TestCase):
         inputs = next(n["inputs"] for n in nodes.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")
         first = nodes[inputs["ref_images.ref_image_0"][0]]["inputs"]["image"]
         second = nodes[inputs["ref_images.ref_image_1"][0]]["inputs"]["image"]
-        self.assertEqual((first, second), ("reference-2.jpg", "reference-1.jpg"))
+        self.assertEqual((first, second), (f"reference-{sha256(a)[:16]}.jpg", f"reference-{sha256(b)[:16]}.jpg"))
 
     def test_finish_after_verified_download_and_one_transfer_retry(self):
         provider = ColabFixture(corrupt_downloads=1)
@@ -1666,7 +1666,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(frozen["continuation"], "previous_tail")
         self.assertEqual(frozen["frames"], 520)
         candidate = frozen["candidates"][0]
-        self.assertEqual([item["name"] for item in candidate["uploads"]], ["reference-1.png"])
+        self.assertEqual([item["name"] for item in candidate["uploads"]], [f"reference-{sha256(image)[:16]}.png"])
         graphs = candidate["segments"]
         self.assertEqual([item["id"] for item in receipt["segments"]], ["opening", "ending"])
         for segment, entry in zip(graphs, entries, strict=True):

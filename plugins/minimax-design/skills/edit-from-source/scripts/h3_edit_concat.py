@@ -308,13 +308,14 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
     if channels:
         filters.append("".join(f"[a{i}]" for i in range(count))
                        + f"concat=n={count}:v=0:a=1,asetpts=N/SR/TB[sound]")
-        audio_args = ["-map", "[sound]", "-c:a", "aac", "-ar", str(AUDIO_RATE), "-ac", str(channels)]
+        audio_args = ["-map", "[sound]", "-c:a", "aac", "-b:a", "256k", "-ar", str(AUDIO_RATE), "-ac", str(channels)]
     inputs = [value for segment in segments for value in ("-i", str(segment["source"]))]
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror", "-copyts", *inputs,
         "-filter_complex_threads", "4", "-filter_complex", ";".join(filters), "-map", "[picture]",
-        "-r", str(FPS), "-fps_mode", "cfr", *picture_codec_args([segment["source"] for segment in segments]), *audio_args,
-        "-movflags", "+faststart", str(output),
+        "-r", str(FPS), "-fps_mode", "cfr",
+        *picture_codec_args([segment["source"] for segment in segments], width=shape[0], height=shape[1]),
+        *audio_args, "-movflags", "+faststart", str(output),
     ])
     observed = probe_video(output)
     if (observed["frames"], observed["width"], observed["height"], observed["video_start"]) != (frames, *shape, 0):

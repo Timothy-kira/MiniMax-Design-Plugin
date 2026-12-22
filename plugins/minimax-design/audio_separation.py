@@ -1009,6 +1009,191 @@ def _run_cinematic_cli(py_exe: str, args: list[str], timeout: int = 600) -> dict
     return json.loads(proc.stdout.strip())
 
 
+def _hq_stem_cache_root() -> Path:
+    return audio_home() / "stem-cache" / "high"
+
+
+def _hq_stem_cache_key(src_sha: str, audio_stream: int, model_preset: str, start: float | None, end: float | None) -> str:
+    span = "full" if (start is None and end is None) else f"{start}:{end}"
+    return hashlib.sha256(f"hq-v1|{src_sha}|{audio_stream}|{model_preset}|{span}".encode("utf-8")).hexdigest()[:24]
+
+
+def _resolve_hq_stems_in_dir(directory: Path) -> dict[str, str] | None:
+    if not directory.is_dir():
+        return None
+    def _pick(*patterns: str) -> Path | None:
+        for pat in patterns:
+            matches = sorted(directory.glob(pat))
+            if matches and matches[0].is_file():
+                return matches[0]
+        return None
+    speech = _pick("speech_roformer.wav", "speech_bandit.wav", "speech.wav", "*_speech.wav", "vocals.wav", "*_vocals.wav")
+    sfx = _pick("sfx_bandit.wav", "sfx.wav", "*_sfx.wav")
+    if speech is None or sfx is None:
+        return None
+    music = _pick("music_removed.wav", "music.wav", "*_music.wav", "bgm.wav", "*_bgm.wav")
+    clean = _pick("clean_ensemble_speech_sfx.wav", "clean_ensemble.wav", "clean_bandit_speech_sfx.wav")
+    out = {"speech": str(speech), "sfx": str(sfx)}
+    if music is not None:
+        out["music_removed"] = str(music)
+    if clean is not None:
+        out["clean_ensemble"] = str(clean)
+    return out
+
+
+def _slice_hq_stems_worker(
+    py_exe: str,
+    src_stems: dict[str, str],
+    work_root: Path,
+    *,
+    offset_s: float,
+    end_s: float | None,
+) -> dict[str, str]:
+    """Slice cached full/covering high-quality stems to [offset_s, end_s] in a short-lived subprocess."""
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import numpy as np, soundfile as sf\n"
+        "req = json.loads(sys.argv[1])\n"
+        "out_dir = Path(req['out_dir'])\n"
+        "out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "off_s, end_s = float(req['offset_s']), req['end_s']\n"
+        "result = {}\n"
+        "for key, p in req['stems'].items():\n"
+        "    info = sf.info(p)\n"
+        "    sr = info.samplerate\n"
+        "    i0 = max(0, min(info.frames, int(round(off_s * sr))))\n"
+        "    i1 = info.frames if end_s is None else max(i0 + 1, min(info.frames, int(round(float(end_s) * sr))))\n"
+        "    with sf.SoundFile(p, 'r') as rf:\n"
+        "        rf.seek(i0)\n"
+        "        data = rf.read(i1 - i0, dtype='float32', always_2d=True)\n"
+        "    dst = out_dir / f'{key}.wav'\n"
+        "    sf.write(str(dst), data, sr, subtype='PCM_24')\n"
+        "    result[key] = str(dst)\n"
+        "if 'clean_ensemble' not in result and 'speech' in result and 'sfx' in result:\n"
+        "    sp, sr = sf.read(result['speech'], dtype='float32', always_2d=True)\n"
+        "    sx, _ = sf.read(result['sfx'], dtype='float32', always_2d=True)\n"
+        "    n = min(len(sp), len(sx))\n"
+        "    dst = out_dir / 'clean_ensemble.wav'\n"
+        "    sf.write(str(dst), np.clip(sp[:n] + sx[:n], -0.999, 0.999), sr, subtype='PCM_24')\n"
+        "    result['clean_ensemble'] = str(dst)\n"
+        "print(json.dumps(result))\n"
+    )
+    payload = json.dumps({"stems": src_stems, "out_dir": str(work_root / "sliced_stems"),
+                          "offset_s": offset_s, "end_s": end_s})
+    proc = subprocess.run(
+        [py_exe, "-X", "utf8", "-B", "-c", script, payload],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"缓存高质量分轨切片失败：{proc.stderr.strip() or proc.stdout.strip()}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _prune_hq_stem_cache(cache_root: Path, max_entries: int = 12, max_bytes: int = 4 * 1024 * 1024 * 1024) -> None:
+    if not cache_root.is_dir():
+        return
+    entries = []
+    for child in cache_root.iterdir():
+        if not child.is_dir():
+            continue
+        meta_p = child / "meta.json"
+        accessed = child.stat().st_mtime
+        if meta_p.is_file():
+            try:
+                accessed = float(json.loads(meta_p.read_text(encoding="utf-8")).get("accessed_at") or accessed)
+            except Exception:
+                pass
+        sz = sum(f.stat().st_size for f in child.rglob("*") if f.is_file())
+        entries.append((accessed, sz, child))
+    entries.sort(key=lambda item: item[0])
+    total = sum(item[1] for item in entries)
+    while entries and (len(entries) > max_entries or total > max_bytes):
+        _, sz, victim = entries.pop(0)
+        shutil.rmtree(victim, ignore_errors=True)
+        total -= sz
+
+
+def _hq_stem_cache_lookup(
+    py_exe: str,
+    src_sha: str,
+    audio_stream: int,
+    model_preset: str,
+    start: float | None,
+    end: float | None,
+    reuse_stems_dir: str | None,
+    use_stem_cache: bool,
+    work_root: Path,
+) -> tuple[dict[str, str], str, Path] | None:
+    if reuse_stems_dir:
+        rdir = Path(reuse_stems_dir).expanduser().resolve()
+        stems = _resolve_hq_stems_in_dir(rdir)
+        if stems is not None:
+            if start is not None or end is not None:
+                stems = _slice_hq_stems_worker(py_exe, stems, work_root, offset_s=float(start or 0.0), end_s=end)
+            return stems, "reuse_stems_dir", rdir
+
+    if not use_stem_cache:
+        return None
+    cache_root = _hq_stem_cache_root()
+    if not cache_root.is_dir():
+        return None
+
+    def _try_dir(entry_dir: Path, label: str) -> tuple[dict[str, str], str, Path] | None:
+        meta_p = entry_dir / "meta.json"
+        if not meta_p.is_file():
+            return None
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (meta.get("source_sha256") != src_sha
+                or int(meta.get("audio_stream", -1)) != audio_stream
+                or meta.get("model_preset") != model_preset):
+            return None
+        stems = _resolve_hq_stems_in_dir(entry_dir)
+        if stems is None:
+            return None
+        c_start = meta.get("start")
+        c_end = meta.get("end")
+        exact = (c_start == start and c_end == end)
+        full_cov = (c_start is None and c_end is None)
+        range_cov = (
+            c_start is not None and start is not None and float(c_start) <= float(start)
+            and (c_end is None or (end is not None and float(c_end) >= float(end)))
+        )
+        if not (exact or full_cov or range_cov):
+            return None
+        meta["accessed_at"] = time.time()
+        try:
+            controller.save(meta_p, meta)
+        except OSError:
+            pass
+        if not exact:
+            base_off = float(c_start or 0.0)
+            rel_start = max(0.0, float(start or 0.0) - base_off)
+            rel_end = None if end is None else max(rel_start + 0.01, float(end) - base_off)
+            stems = _slice_hq_stems_worker(py_exe, stems, work_root, offset_s=rel_start, end_s=rel_end)
+        return stems, label, entry_dir
+
+    exact_key = _hq_stem_cache_key(src_sha, audio_stream, model_preset, start, end)
+    hit = _try_dir(cache_root / exact_key, "exact_region_cache")
+    if hit is not None:
+        return hit
+    full_key = _hq_stem_cache_key(src_sha, audio_stream, model_preset, None, None)
+    if full_key != exact_key:
+        hit = _try_dir(cache_root / full_key, "full_file_cache")
+        if hit is not None:
+            return hit
+    for child in sorted(cache_root.iterdir()):
+        if child.is_dir() and child.name not in (exact_key, full_key):
+            hit = _try_dir(child, "covering_region_cache")
+            if hit is not None:
+                return hit
+    return None
+
+
 def _process_high_quality_audio(
     *,
     py_exe: str,
@@ -1036,11 +1221,13 @@ def _process_high_quality_audio(
     speech_duck_db: float,
     automation_json: str | None,
     overwrite: bool,
+    use_stem_cache: bool = True,
+    reuse_stems_dir: str | None = None,
 ) -> dict:
     """Universal cross-platform high-quality 3-stem (Bandit-v2 DnR v3 + BS-RoFormer) orchestrator.
 
     Every heavy inference step runs inside a short-lived child subprocess so 0 bytes of GPU VRAM
-    or PyTorch RAM ever remain resident in the MCP server.
+    or PyTorch RAM ever remain resident in the MCP server. Reuses cached full/region stems automatically.
     """
     work_root = audio_home() / "tmp" / f"hq-{uuid.uuid4().hex[:12]}"
     work_root.mkdir(parents=True, exist_ok=True)
@@ -1061,25 +1248,67 @@ def _process_high_quality_audio(
 
     # Local high-quality execution across Windows / macOS MPS / Linux CUDA & ROCm / CPU
     try:
-        cmd_args = ["run-local", str(src_path), str(work_root), "--model-preset", model_preset, "--audio-stream", str(audio_stream)]
-        if start is not None:
-            cmd_args.extend(["--start", str(start)])
-        if end is not None:
-            cmd_args.extend(["--end", str(end)])
-        if authorized:
-            cmd_args.append("--authorized")
-        sep_res = _run_cinematic_cli(py_exe, cmd_args, timeout=900)
-        if sep_res.get("status") != "completed":
-            sep_res["quality"] = "high"
-            sep_res["compute_target"] = "local"
-            return sep_res
+        src_sha = _sha256_file(src_path)
+        cached = _hq_stem_cache_lookup(
+            py_exe, src_sha, audio_stream, model_preset, start, end,
+            reuse_stems_dir, use_stem_cache, work_root,
+        )
+        if cached is not None:
+            outs, cache_source, cache_dir = cached
+            sep_res = {
+                "status": "completed",
+                "quality": "high",
+                "compute_target": "local",
+                "model_preset": model_preset,
+                "stem_cache_hit": True,
+                "stem_cache_source": cache_source,
+                "stem_cache_dir": str(cache_dir),
+                "outputs": outs,
+            }
+        else:
+            cmd_args = ["run-local", str(src_path), str(work_root), "--model-preset", model_preset, "--audio-stream", str(audio_stream)]
+            if start is not None:
+                cmd_args.extend(["--start", str(start)])
+            if end is not None:
+                cmd_args.extend(["--end", str(end)])
+            if authorized:
+                cmd_args.append("--authorized")
+            sep_res = _run_cinematic_cli(py_exe, cmd_args, timeout=900)
+            if sep_res.get("status") != "completed":
+                sep_res["quality"] = "high"
+                sep_res["compute_target"] = "local"
+                return sep_res
+            outs = sep_res["outputs"]
+            sep_res["stem_cache_hit"] = False
+            if use_stem_cache:
+                cache_root = _hq_stem_cache_root()
+                ckey = _hq_stem_cache_key(src_sha, audio_stream, model_preset, start, end)
+                entry_dir = cache_root / ckey
+                entry_dir.mkdir(parents=True, exist_ok=True)
+                for key_name, fname in (
+                    ("speech", "speech.wav"),
+                    ("sfx", "sfx.wav"),
+                    ("music_removed", "music_removed.wav"),
+                    ("clean_ensemble", "clean_ensemble.wav"),
+                ):
+                    if outs.get(key_name) and Path(outs[key_name]).is_file():
+                        shutil.copy2(outs[key_name], entry_dir / fname)
+                now = time.time()
+                controller.save(entry_dir / "meta.json", {
+                    "source_sha256": src_sha, "audio_stream": audio_stream,
+                    "model_preset": model_preset, "start": start, "end": end,
+                    "created_at": now, "accessed_at": now,
+                })
+                _prune_hq_stem_cache(cache_root)
+                sep_res["stem_cache_dir"] = str(entry_dir)
 
-        outs = sep_res["outputs"]
         delivered: dict[str, str] = {}
         parent = src_path.parent
         stem = src_path.stem
 
-        def _deliver(src_f: str, dest_str: str | None, default_name: str | None = None) -> str | None:
+        def _deliver(src_f: str | None, dest_str: str | None, default_name: str | None = None) -> str | None:
+            if not src_f or not Path(src_f).is_file():
+                return None
             dest = Path(dest_str).expanduser().resolve() if dest_str else (parent / default_name if default_name else None)
             if dest is None:
                 return None
@@ -1090,23 +1319,23 @@ def _process_high_quality_audio(
             return str(dest)
 
         if mode == "separate":
-            delivered["vocals"] = _deliver(outs["speech"], vocals_output, f"{stem}_speech.wav")
-            delivered["sfx"] = _deliver(outs["sfx"], sfx_output, f"{stem}_sfx.wav")
-            delivered["bgm"] = _deliver(outs["music_removed"], bgm_output, f"{stem}_music.wav")
+            delivered["vocals"] = _deliver(outs.get("speech"), vocals_output, f"{stem}_speech.wav")
+            delivered["sfx"] = _deliver(outs.get("sfx"), sfx_output, f"{stem}_sfx.wav")
+            delivered["bgm"] = _deliver(outs.get("music_removed"), bgm_output, f"{stem}_music.wav")
             if clean_audio or output:
-                delivered["clean_audio"] = _deliver(outs["clean_ensemble"], clean_audio or output)
+                delivered["clean_audio"] = _deliver(outs.get("clean_ensemble"), clean_audio or output)
             sep_res["outputs"] = {k: v for k, v in delivered.items() if v}
             return sep_res
 
         # remove_bgm / replace_bgm
         if vocals_output:
-            delivered["vocals"] = _deliver(outs["speech"], vocals_output)
+            delivered["vocals"] = _deliver(outs.get("speech"), vocals_output)
         if sfx_output:
-            delivered["sfx"] = _deliver(outs["sfx"], sfx_output)
+            delivered["sfx"] = _deliver(outs.get("sfx"), sfx_output)
         if bgm_output:
-            delivered["bgm"] = _deliver(outs["music_removed"], bgm_output)
+            delivered["bgm"] = _deliver(outs.get("music_removed"), bgm_output)
         if clean_audio:
-            delivered["clean_audio"] = _deliver(outs["clean_ensemble"], clean_audio)
+            delivered["clean_audio"] = _deliver(outs.get("clean_ensemble"), clean_audio)
 
         final_wav = Path(output).expanduser().resolve() if output else (work_root / "final_mix.wav")
         mix_args = [
@@ -1198,6 +1427,8 @@ def process_audio_bgm(
     model_preset: str = "cinematic_ensemble",
     speech_duck_db: float = -3.5,
     automation_json: str | None = None,
+    use_stem_cache: bool = True,
+    reuse_stems_dir: str | None = None,
 ) -> dict:
     """Unified workflow entry point for separate / remove_bgm / replace_bgm / mix_bgm / cancel."""
     if mode not in VALID_MODES:
@@ -1210,6 +1441,13 @@ def process_audio_bgm(
         raise ValueError(f"model_preset 必须是 {sorted(VALID_MODEL_PRESETS)} 之一")
     if type(authorized) is not bool:
         raise ValueError("authorized 必须是布尔值")
+    if type(use_stem_cache) is not bool:
+        raise ValueError("use_stem_cache 必须是布尔值")
+    if reuse_stems_dir is not None:
+        rdir = Path(reuse_stems_dir).expanduser()
+        if not rdir.is_absolute() or not rdir.is_dir():
+            raise ValueError(f"reuse_stems_dir 必须是已存在的绝对目录路径：{reuse_stems_dir}")
+        reuse_stems_dir = str(rdir.resolve())
     speech_duck_db = _validate_finite_num(speech_duck_db, "speech_duck_db", lo=-24.0, hi=0.0)
     if mode == "cancel":
         return _cancel_job(job_id)
@@ -1336,12 +1574,18 @@ def process_audio_bgm(
             speech_duck_db=speech_duck_db,
             automation_json=automation_json,
             overwrite=overwrite,
+            use_stem_cache=use_stem_cache,
+            reuse_stems_dir=reuse_stems_dir,
         )
 
     # Check Python & dependencies first with actionable instructions
-    py_exe, py_mods, inspected = _select_python(require_uvr=needs_uvr)
+    has_reuse_stems = bool(reuse_stems_dir and (
+        (Path(reuse_stems_dir) / "vocals.wav").is_file()
+        or list(Path(reuse_stems_dir).glob("*_vocals.wav"))
+    ))
+    py_exe, py_mods, inspected = _select_python(require_uvr=needs_uvr and not has_reuse_stems)
     base_missing = [m for m in ("av", "numpy", "scipy", "soundfile") if not py_mods.get(m)]
-    engine_missing = [] if (not needs_uvr or py_mods.get("onnxruntime") or py_mods.get("sherpa_onnx")) else ["onnxruntime"]
+    engine_missing = [] if (not needs_uvr or has_reuse_stems or py_mods.get("onnxruntime") or py_mods.get("sherpa_onnx")) else ["onnxruntime"]
     missing = base_missing + engine_missing
     if not py_exe or missing:
         guidance = _install_guidance(py_exe, missing)
@@ -1353,7 +1597,8 @@ def process_audio_bgm(
 
     # Check model integrity (never silently download!)
     resolved_model_str: str | None = None
-    if needs_uvr:
+    resolved_model_sha: str | None = None
+    if needs_uvr and not has_reuse_stems:
         model_info = inspect_model(model_path=model_path, extra_roots=[src_path.parent])
         if model_info["status"] != "ready":
             return {
@@ -1365,6 +1610,7 @@ def process_audio_bgm(
                 "next_action": _build_download_request(model_info)["next_action"],
             }
         resolved_model_str = model_info["path"]
+        resolved_model_sha = model_info.get("actual_sha256") or MODEL_SHA256
         if not _is_isolated_model_override(model_path=None, model_dir=None):
             _record_model_registry(Path(resolved_model_str))
 
@@ -1485,6 +1731,11 @@ def process_audio_bgm(
         "bgm_fade_out": bgm_fade_out,
         "bgm_loop": bgm_loop,
         "bgm_region_only": bgm_region_only,
+        "use_stem_cache": use_stem_cache,
+        "stem_cache_dir": str(audio_home() / "stem-cache" / "fast") if use_stem_cache else None,
+        "reuse_stems_dir": reuse_stems_dir,
+        "source_sha256": _sha256_file(src_path) if (use_stem_cache or reuse_stems_dir) else None,
+        "model_sha256": resolved_model_sha,
     }
 
     if execution == "auto":

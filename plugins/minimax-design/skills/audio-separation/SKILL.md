@@ -47,6 +47,8 @@ description: 本地离线人声/特效声(SFX)/纯背景音乐无损分轨、区
 | `bgm_gain_db` / `voice_gain_db` | `-12.0` / `0.0` | 换/混 BGM 时新配乐与原声底轨增益（dB） |
 | `bgm_start` / `bgm_fade_in` / `bgm_fade_out` / `bgm_loop` | `0.0` / `0.5` / `1.0` / `true` | 新 BGM 切入偏移、淡入/淡出时长及不足时长自动循环 |
 | `video_audio_codec` | `"auto"` | 视频零重编码回填时的音轨编码：`.mp4` 默认 `aac`（256 kbps + `faststart`）、`.mov` 默认无损 `pcm_s24le`、`.mkv` 默认无损 `flac` |
+| `use_stem_cache` | `true` | 开启跨任务持久化分轨缓存（`~/.minimax-design/audio-separation/stem-cache/{fast,high}`，LRU 上限防膨）：对同一源文件跑过全片或覆盖区间分轨后，后续任何子区间去音乐（如去除 `xx s` 到 `yy s`）、改增益或换 BGM 均按精确采样切片秒级复用，**零重复 ML 推理** |
+| `reuse_stems_dir` | `None` | 显式指定本地已下载/已分离好的分轨目录（含 `vocals.wav`+`accompaniment.wav` 或 `speech*.wav`+`sfx*.wav`），直接复用并支持按 `[start, end]` 区间切片，无需联网或重跑推理 |
 
 ## 验收与可核对指标
 
