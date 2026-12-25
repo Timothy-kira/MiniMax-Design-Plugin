@@ -207,18 +207,24 @@ def merge_host_file(name, base, release, local):
         result = new
     elif name.endswith(".json"):
         previous_manifest, release_manifest, local_manifest = map(json.loads, (old, new, actual))
+        if name in MANIFESTS:
+            # Release prose/metadata fields belong to the package release, not local host config.
+            for meta_key in ("description", "exampleQueries", "interface"):
+                if meta_key in release_manifest and meta_key in local_manifest and local_manifest[meta_key] != release_manifest[meta_key]:
+                    previous_manifest[meta_key] = local_manifest[meta_key]
         if name == ".minimax-plugin/plugin.json":
             previous_skills = previous_manifest.get("skills")
             release_skills = release_manifest.get("skills")
             local_skills = local_manifest.get("skills")
             if all(isinstance(skills, list) for skills in (previous_skills, release_skills, local_skills)):
                 removed = [skill for skill in previous_skills if skill not in release_skills]
-                if removed and [skill for skill in previous_skills if skill not in removed] == release_skills:
-                    local_manifest["skills"] = [skill for skill in local_skills if skill not in removed]
-                    previous_manifest["skills"] = release_skills
-                elif release_skills[:len(previous_skills)] == previous_skills:
-                    appended = release_skills[len(previous_skills):]
-                    local_manifest["skills"] = local_skills + [skill for skill in appended if skill not in local_skills]
+                added = [skill for skill in release_skills if skill not in previous_skills]
+                if removed or added:
+                    updated = [skill for skill in local_skills if skill not in removed]
+                    for skill in added:
+                        if skill not in updated:
+                            updated.append(skill)
+                    local_manifest["skills"] = updated
                     previous_manifest["skills"] = release_skills
         merged = merge_json(previous_manifest, release_manifest, local_manifest)
         result = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode()

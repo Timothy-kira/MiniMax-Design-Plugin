@@ -23,22 +23,27 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 15 项专业技能（Studio Vault 角色关系图谱与跨剧复用、剧本与运镜、"
-        "Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、截拳道打斗编排、"
-        "视觉无损本地剪辑与开放式 SFX/BGM 音效库、本地人声分离与去/换 BGM、拼豆图纸及 MiniMax H3／Colab 工作流）。"
+        "短剧与视频全流程创作插件包，内置 16 项专业技能（独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "角色换装三视图与局部微调、剧本与运镜、Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、"
+        "截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
+        "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）。"
         "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 15 workflow skills and native "
-        "Studio Vault knowledge graph, open editing SFX/BGM library, Git-like deliverable ledger, and "
-        "visually lossless local editing + Colab H3 compute."
+        "MiniMax Design video and short-drama creation plugin bundle with 16 workflow skills and native "
+        "Studio Vault knowledge graph, open editing SFX/BGM library, Git-like deliverable ledger, "
+        "visually lossless local & interactive short-drama editing, and Colab ComfyUI compute."
     ),
 }
 
 SKILL_META: dict[str, dict[str, object]] = {
     "minimax-design": {
         "display_name": "MiniMax Design 总控",
-        "display_description": "短剧与视频创作总入口：串联画布素材检索、剧本分镜、运镜微表情、原片剪辑及 H3／Colab 视频生成。",
+        "display_description": "短剧与视频创作总入口：串联 Studio Vault 素材与关系检索、剧本分镜、运镜微表情、原片与互动式短剧剪辑及 Colab 云端 ComfyUI 生成。",
+    },
+    "studio-vault": {
+        "display_name": "Studio Vault 素材与关系图谱",
+        "display_description": "模型无关的本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧本毫秒检索复用、类 Git 提示词绑定与跨窗口状态机。",
     },
     "audio-separation": {
         "display_name": "本地人声/特效声分离与去/换 BGM",
@@ -49,12 +54,12 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "用于短剧灵感讨论、写剧本与改剧本，以及短片与 AI 视频分镜的机位、构图、调度、跟拍、焦点与剪辑衔接设计。",
     },
     "design-character-lookup": {
-        "display_name": "角色设定与换装",
-        "display_description": "查找画布角色、英文名和原始设定图，用于整套换装、制作打码三视图和归档角色造型。",
+        "display_name": "角色设定核查与整套换装",
+        "display_description": "核对角色英文名与受保护原始母设定图，专责整套新造型换装、含大头像三视图生成与按需局部打码归档。",
     },
     "edit-from-source": {
-        "display_name": "本地高画质剪辑与成片账本",
-        "display_description": "视觉无损高画质本地剪辑、开放式 SFX/BGM 音效库、双语字幕烧录、剧集索引、类 Git 轻量剪辑账本与可重复挂起定稿清理。",
+        "display_name": "本地高画质与互动短剧剪辑",
+        "display_description": "视觉无损高画质本地剪辑、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本。",
     },
     "fuse-bead-pattern": {
         "description": (
@@ -80,12 +85,12 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "根据角色图、分镜或情绪线索设计分时微表情，并在分镜提示词成稿后进行人物表演复核与最小改动建议。",
     },
     "minimax-design-colab": {
-        "display_name": "Colab GPU 视频生成",
-        "display_description": "通过 Google Colab GPU 运行 MiniMax H3 或本地 ComfyUI 视频工作流，管理模型卡与 LoRA 并自动回收算力。",
+        "display_name": "链接 Colab 云端算力 ComfyUI",
+        "display_description": "链接 Google Colab 云端算力运行 ComfyUI（原生 MiniMax H3 与模块化自定义模型卡）视频工作流，承接 Studio Vault 引用与绑定清单并自动回收算力。",
     },
     "minimax-h3-design": {
-        "display_name": "MiniMax H3 制作手册",
-        "display_description": "依据 MiniMax H3 与 Design 使用手册编写制作简报、分镜和多模态提示词，核对素材限制与画布资产复用。",
+        "display_name": "MiniMax H3 提示词规范",
+        "display_description": "依据 MiniMax H3 官方手册编写制作简报、三段式多模态提示词与分镜，核对时长/画幅/参考槽位限制与微表情自检（不含本地资产库或 Colab 调度）。",
     },
     "partial-wardrobe": {
         "display_name": "局部造型微调",

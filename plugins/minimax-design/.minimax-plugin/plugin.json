@@ -2,21 +2,22 @@
   "schemaVersion": 1,
   "name": "minimax-design",
   "displayName": "MiniMax Design",
-  "version": "0.4.0",
-  "description": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。",
+  "version": "0.5.0",
+  "description": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM，以及视觉无损高画质本地剪辑、字幕烧录与互动式短剧剪辑。",
   "author": "Akira",
   "icon": "design-icon.png",
   "category": "Studio",
   "exampleQueries": [
     "从 Studio Vault 调出当前剧本的角色关系与母设定图，写 9:16 分镜，标清机位、台词和心声。",
     "用本地素材高画质剪辑成片，从音效库配动耳朵音效和无损 BGM，并加中英双语字幕。",
-    "把定稿分镜和 Studio Vault 资产整理成 H3 生成计划，核对参考槽位、片段时长和模型卡。"
+    "分析无字幕成片的互动短剧剪辑门禁点，导出 HTML 对白时码并按需打成小红书小工具 HEVC 包。"
   ],
   "apps": [],
   "mcpServers": [
     "servers.mcp.json"
   ],
   "skills": [
+    "skills/studio-vault/SKILL.md",
     "skills/design-character-lookup/SKILL.md",
     "skills/partial-wardrobe/SKILL.md",
     "skills/minimax-design-colab/SKILL.md",

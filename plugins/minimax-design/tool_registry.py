@@ -414,6 +414,35 @@ expose("export_edit_subtitles", lazy("media_tools", "export_subtitles", "edit"),
        {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT,
         "music_icon": MUSIC_ICON, "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "output", "user_request"])
+expose("interactive_drama_edit", lazy("media_tools", "interactive_drama_edit", "edit"),
+       "Interactive short-drama editing core with optional platform distribution adapters. "
+       "Universal core (default distribution='general', no 10 MB / Chrome 61 / offline restrictions): "
+       "action='analyze_cuts' detects frame-exact shot cuts, interactive gate pairs (gate_at = cut-1, jump_to = cut), "
+       "freeze-frame TAIL_SEC audio conflicts and exports native PNG gate frames for hotspot measurement; "
+       "action='export_cues' exports subtitle-free HTML dialogue LINES JSON clamped strictly before shot cuts; "
+       "action='encode_media' pins every interactive jump_to frame as a closed-GOP IDR keyframe (H.264 or HEVC hvc1). "
+       "Optional distribution='xiaohongshu_minitool' (ONLY when publishing to Xiaohongshu mini-tools): "
+       "action='optimize_package' and action='audit_package' apply <10 MB HEVC/H.264 optimization with VMAF/SSIM/PSNR, "
+       "per-CSS-weight font subsetting, WebP asset compression, STORE/DEFLATE-9 ZIP packing, and offline/Chrome-61 audit.",
+       {"action": {"type": "string", "enum": ["analyze_cuts", "export_cues", "encode_media", "optimize_package", "audit_package"]},
+        "distribution": {"type": "string", "enum": ["general", "xiaohongshu_minitool"]},
+        "source": STR, "output": STR, "audio_source": STR,
+        "captions": {"oneOf": [STR, OBJECT_LIST]},
+        "cuts": {"type": "array", "items": NUM},
+        "codec": {"type": "string", "enum": ["h264", "hevc"]},
+        "gate_jump_frames": {"type": "array", "items": INT},
+        "crf": INT, "preset": STR, "audio_bitrate_kbps": INT, "zones": STR,
+        "max_video_bytes": INT,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
+        "measure_quality": BOOL,
+        "threshold": NUM, "min_gap_frames": INT, "tail_sec": NUM,
+        "export_gate_frames_dir": STR, "include_audio_audit": BOOL,
+        "lead_s": NUM, "hold_s": NUM, "cut_margin_s": NUM, "id_prefix": STR,
+        "package_path": STR, "output_zip": STR, "master_video": STR,
+        "font_src_dir": STR, "image_sources": mapping(STR),
+        "paper_max_height": INT, "paper_quality": INT,
+        "max_zip_bytes": INT, "output_dir": STR},
+       ["action"])
 
 expose("find_local_assets", lazy("local_assets", "search", "edit"),
        "Find media and documents by filename prefix in a specified local folder tree. First use builds a local index. "

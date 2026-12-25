@@ -309,7 +309,7 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
     audio_args = ["-an"]
     if channels:
         filters.append("".join(f"[a{i}]" for i in range(count))
-                       + f"concat=n={count}:v=0:a=1,asetpts=N/SR/TB[sound]")
+                       + f"concat=n={count}:v=0:a=1,asetnsamples=n=1024:p=0,asetpts=N/SR/TB[sound]")
         audio_bitrate = "192k" if channels == 1 else "320k"
         audio_args = ["-map", "[sound]", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", str(AUDIO_RATE), "-ac", str(channels)]
     inputs = [value for segment in segments for value in ("-i", str(segment["source"]))]

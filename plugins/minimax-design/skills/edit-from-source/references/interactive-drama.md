@@ -1,0 +1,72 @@
+# 互动式短剧剪辑与可选平台分发指南
+
+互动式短剧的核心工程能力落在**剪辑时间轴、无字幕母带与帧精确门禁点**上，因此原生归属 `edit-from-source`。
+
+> **架构铁律：严格隔离「通用互动剧剪辑核心」与「小红书小工具分发适配」**
+> - 默认模式 `distribution="general"` **绝不施加** `< 10 MB` 体积硬限、离线零网络禁令或 Chrome 61 CSS 约束；
+> - 仅当明确发布到小红书小工具时，才显式传入 `distribution="xiaohongshu_minitool"` 启用对应的轻量压缩与合规审计。
+
+---
+
+## 一、通用互动式短剧剪辑核心（`distribution="general"`，平台无关）
+
+### 1. 无烧录字幕高画质母带
+
+- **严禁将台词烧录进视频画面**：互动短剧的对白（含角色英文原名、`心声` 标签、中英双语排版与装饰纹样）由 HTML/CSS 浮层随 `video.currentTime` 动态驱动。
+- 剪辑拼接阶段沿用 `edit-from-source` 默认 `quality_mode="high"` / `"master"` 导出干净无字幕母带，并保留独立无损混音 WAV（如有 BGM/音效混音需求）。
+
+### 2. 帧精确切点与交互门禁对（`action="analyze_cuts"`）
+
+每个交互节点都绑定在**一对相邻精确帧**上：
+- **`arm_at`**：交互按钮渐显入场时刻（避开台词显示窗）；
+- **`gate_at`（`gate_frame = cut - 1`）**：出镜镜头的**精确最后一帧**——用户未点时由 `<canvas>` 抓取该帧定格画面；
+- **`jump_to`（`jump_frame = cut`）**：交互完成后切入的目标镜头**精确首帧**（既可用于线性续播，也可用于多分支跳转）。
+
+调用 `interactive_drama_edit(action="analyze_cuts", source=<无字幕母带>, tail_sec=0.5, export_gate_frames_dir=...)` 可一次性拿到：
+1. 全片真实 PTS 硬切点与候选门禁对；
+2. 每个 `gate_at` 后 `TAIL_SEC`（默认 `0.5s`）的音频包络检测——`<canvas>` 定格期间视频本身会再播 `TAIL_SEC` 并由 WebAudio `linearRampToValueAtTime(0)` 平滑淡出，若该窗口内能量陡增（如误带入下一镜开头人声），工具会自动发出预警；
+3. 门禁帧原画 PNG 截图，便于直接量出画面内可点击热点（如告示纸、道具）的精确百分比包围盒。
+
+### 3. HTML 对白时码 JSON 导出（`action="export_cues"`）
+
+复用 `extract_edit_dialogue` / `approve_dialogue_draft` / `align_edit_timeline` 产出的核准对白，调用 `interactive_drama_edit(action="export_cues", captions=..., source=<母带>)`：
+- 自动按实测听感偏移：入场提前 `lead_s=0.05s`、收尾留白 `hold_s=0.35s`；
+- **严格钳制在下一个镜头硬切点前 `0.02s`**，绝不让上一镜台词残留在下一镜画面里；
+- 角色人名保留英文原文不音译，保留 `心声` 标记，同时返回结构化 JSON 与可直接粘贴的 `var LINES = [...]`。
+
+### 4. 门禁关键帧锁准编码（`action="encode_media", distribution="general"`）
+
+浏览器执行 `video.currentTime = jump_to` 时，若 `jump_to` 不是闭 GOP IDR 关键帧，移动端必须从几十帧前重解码，造成明显卡顿或闪帧。
+- `encode_media` 默认将帧 `0` 与全部 `gate_jump_frames` 写入 `-force_key_frames expr:eq(n,0)+...`，HEVC 显式加 `open-gop=0` 与 `-tag:v hvc1`，H.264 显式加 BT.709 与 `+faststart`，并自动逐帧复核 `gate_keyframes_verified: true`。
+- 通用 Web / PWA / App 分发不受 10 MB 限制，可保持高码率或分段流式加载。
+
+---
+
+## 二、可选分发适配：小红书小工具（`distribution="xiaohongshu_minitool"`）
+
+> **仅在明确面向小红书小工具分发时启用**，通过显式传 `distribution="xiaohongshu_minitool"` 触发，绝不影响其他平台的互动剧输出。
+
+### 1. 四层不降显示效果的 `< 10 MB` 压缩体系（`action="optimize_package"`）
+
+1. **优先从干净母带 + 无损 WAV 一次直出（零二次压缩代际损耗）**：
+   - **HEVC 路线（`codec="hevc"`，默认推荐）**：原生分辨率 `yuv420p` 8-bit **`-profile:v main -tag:v hvc1`** + **`open-gop=0:keyint=240:min-keyint=24:aq-mode=2:bframes=8`** + 锁定全部门禁帧为 IDR 关键帧（默认 `crf=28`，可按需设 `crf=26`；如 27.2s 720p 实测从 `7.94 MiB` 压至 `~4.01 MiB / -49.4%`，`VMAF = 96.34`）；
+   - **H.264 全端兜底路线（`codec="h264"`）**：原生分辨率 `libx264 -preset veryslow -crf 26 -x264-params aq-mode=1:...`（支持 `zones` 心理视觉分区给特写与定格门禁帧 `+8%` 码率倾斜，100% 兼容老旧 Android Chrome 61 WebView）；
+   - **音频保持双声道立体声**：48 kHz 立体声 `AAC-LC 96 kbps`（绝不盲目降单声道损失空间感）；
+   - **避免反效果手段**：不要降分辨率、不要用 `aq-mode=3`（暗场反增码率）、不要用 `hqdn3d`（快镜涂抹拉低 VMAF）。
+2. **按 CSS 字重精确字体子集化（100% 像素逐比特一致）**：
+   - 用词法解析剔除 JS/CSS 代码注释，只采集 HTML DOM 真实渲染文本并按 CSS `font-weight`（`400 / 500 / 600`）与 `unicode-range` 分别子集化，自动删除零使用字重字体及其 `@font-face` 声明，校验 0 缺字。
+3. **静态图与文本优化**：
+   - 灯箱/道具高清大图（如 `paper.webp`）从原 PNG 按移动端横屏 `@3x` Retina 上限（`paper_max_height=1200, paper_quality=82`）直出 `method=6` WebP；
+   - HTML/CSS/JS/JSON 安全去注释精简。
+4. **智能 ZIP 封装**：
+   - `.mp4` / `.woff2` / `.webp` / `.jpg` / `.png` 走 **`ZIP_STORED`**（避免对已压缩媒体二次 deflate 反膨胀）；
+   - `.html` / `.js` / `.css` / `.json` 走 **`ZIP_DEFLATED level=9`**。
+
+### 2. 发布前小红书合规体检（`action="audit_package", distribution="xiaohongshu_minitool"`）
+
+一次核验 5 项红线：
+1. 整包严格 `< 10 MB`；
+2. 100% 离线零禁用 API（无 `fetch`/`XMLHttpRequest`/`WebSocket`/`Worker`/`eval`/`requestFullscreen`/`serviceWorker`/`http(s)://`）；
+3. Chrome 61 CSS 兼容（无独立 `inset:` 属性与 flex `gap:` 属性）；
+4. 视频 `yuv420p`、HEVC 带 `hvc1`、`+faststart` 且全部 `jump_to` 门禁点均为关键帧；
+5. 全部渲染文字在随包 `.woff2` 字体中 0 缺字。

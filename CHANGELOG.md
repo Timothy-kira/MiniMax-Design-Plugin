@@ -2,6 +2,19 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 技能边界解耦（独立 `studio-vault`）与互动式短剧剪辑并入 `edit-from-source`（0.5.0）
+
+- **技能边界三向解耦**：
+  - 新增模型无关的独立技能 **`studio-vault`**（宇宙/剧本、正交资产与不可变版本血缘、多对人物/场景关系图谱、跨剧毫秒检索、类 Git 提示词素材绑定与跨窗口状态机）；
+  - **`design-character-lookup`** 聚焦角色英文名核查、整套换装与打码三视图；
+  - **`minimax-h3-design`** 纯化为 MiniMax H3 制作简报、三段式多模态提示词与输入约束自检，彻底移出资产库管理与 Colab 执行；
+  - **`minimax-design-colab`** 独占链接 Colab 云端算力运行 ComfyUI 及 `vault_references` / `from_prompt_binding` 接参执行。
+- **互动式短剧原生并入 `edit-from-source`（严格隔离通用剪辑核心与可选小红书分发档）**：
+  - 新增 `plugins/minimax-design/skills/edit-from-source/scripts/interactive_drama.py`、`references/interactive-drama.md` 与统一 MCP 工具 **`interactive_drama_edit`**（`analyze_cuts`、`export_cues`、`encode_media`、`optimize_package`、`audit_package`）；
+  - 通用核心（默认 `distribution="general"`）：无烧录字幕高画质母带、真实 PTS 硬切点与交互门禁对 `(gate_at, jump_to)` 分析、定帧声尾 `TAIL_SEC` 音频冲突审计、门禁帧原画截图、切点防跨镜 HTML `LINES` 对白 JSON 导出及全部 `jump_to` 帧闭 GOP IDR 关键帧锁定；
+  - 可选小红书分发档（`distribution="xiaohongshu_minitool"`，仅面向小红书小工具分发时启用）：`< 10 MB` 严控压缩（支持 HEVC `hvc1` Main 8-bit 闭 GOP 与 H.264 High，含自动 CRF 搜索与实时 VMAF/SSIM/PSNR 验收）、按 CSS 字重精确字体子集化、图片 WebP 优化、文本安全去注释、`ZIP_STORED`/`DEFLATE-9` 封装及离线零网络 + Chrome 61 CSS 合规体检。
+- **修复 `h3_edit_concat.py` 多段重叠拼接音频偶发缺帧**：在 `concat=v=0:a=1` 后加入 `asetnsamples=n=1024:p=0` 规整多段 `acrossfade` 产生的不规则音频分帧，彻底消除 FFmpeg 7 多线程滤镜图下 3 段及以上拼接丢失尾段 1200 采样的竞争缺陷。
+
 ## 原生 Studio Vault 知识图谱/开放剪辑音效库/类 Git 成片账本、彻底剥离外部客户端与视觉无损本地导出（0.4.0）
 
 - **彻底脱离外部 MiniMax Design 桌面客户端 & 精简剥离 3 块非核心功能**：

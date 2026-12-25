@@ -1,7 +1,7 @@
 {
   "name": "minimax-design",
-  "version": "0.4.0",
-  "description": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。",
+  "version": "0.5.0",
+  "description": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM，以及视觉无损高画质本地剪辑、字幕烧录与互动式短剧剪辑。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
@@ -9,7 +9,7 @@
     "category": "Productivity",
     "logo": "./design-icon.png",
     "composerIcon": "./design-icon.png",
-    "shortDescription": "Studio Vault 知识图谱素材/音效/成片管理、短剧剧本与分镜、Colab 视频生成与视觉无损本地剪辑",
-    "longDescription": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。"
+    "shortDescription": "Studio Vault 素材与关系图谱、短剧剧本分镜、Colab ComfyUI 生成与高画质/互动式本地剪辑",
+    "longDescription": "原生本地短剧与视频全流程创作插件：支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM，以及视觉无损高画质本地剪辑、字幕烧录与互动式短剧剪辑。"
   }
 }

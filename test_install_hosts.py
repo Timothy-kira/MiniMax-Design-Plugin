@@ -391,7 +391,8 @@ class HostInstallTests(unittest.TestCase):
         payload = build_doubao_plugin_zip_bytes(repo_root, require_icon=True)
         summary = validate_doubao_plugin_zip_bytes(payload)
         self.assertIn("minimax-design", summary["skills"])
-        self.assertGreaterEqual(len(summary["skills"]), 14)
+        self.assertIn("studio-vault", summary["skills"])
+        self.assertGreaterEqual(len(summary["skills"]), 15)
         self.assertNotIn(b"C:\\Users\\", payload)
 
 

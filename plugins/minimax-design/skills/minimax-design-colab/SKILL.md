@@ -1,6 +1,6 @@
 ---
 name: minimax-design-colab
-description: 使用 Google Colab GPU 运行 MiniMax H3 或已配置的本地 ComfyUI 视频工作流，管理自定义模型卡与 LoRA，自动下载成片并释放当前任务专属算力。
+description: 链接 Google Colab 云端算力运行 ComfyUI（原生 MiniMax H3 与模块化自定义模型卡）视频工作流，承接 Studio Vault 素材引用与提示词绑定清单，支持热换镜、队列控制、LoRA 管理、自动收片与算力释放。不负责本地素材整理（studio-vault）或 H3 提示词规范编写（minimax-h3-design）。
 ---
 
 在豆包工作中，从当前连接器的工具列表选取本文所用的工具。若客户端展示带命名空间的工具名，按末尾的工具名匹配，例如 `list_cards`、`plan_video` 或 `video_status`。

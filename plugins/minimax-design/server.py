@@ -94,7 +94,8 @@ def main():
         params = packet["params"]
         args = params.get("arguments") or {}
         key = {"render_edit_segment": "output", "export_video_screenshots": "directory",
-               "align_edit_timeline": "output", "concat_edit_videos": "output"}.get(params["name"])
+               "align_edit_timeline": "output", "concat_edit_videos": "output",
+               "interactive_drama_edit": "output_zip" if isinstance(args, dict) and args.get("output_zip") else "output"}.get(params["name"])
         if key and isinstance(args, dict) and isinstance(args.get(key), str):
             try:
                 identity = os.path.normcase(str(Path(args[key]).resolve()))
@@ -103,7 +104,7 @@ def main():
             with writes[hash(identity) % len(writes)]:
                 respond(packet)
         elif params["name"] in {"render_edit_segment", "align_edit_timeline",
-                                "process_audio_bgm", "concat_edit_videos"}:
+                                "process_audio_bgm", "concat_edit_videos", "interactive_drama_edit"}:
             respond(packet)
         else:
             with legacy_edit:
@@ -140,6 +141,7 @@ def main():
                 "concat_segments", "concat_edit_videos", "burn_approved_subtitles", "export_edit_subtitles",
                 "episode_cleanup", "series_cleanup", "upsert_series_episode",
                 "render_edit_segment", "export_video_screenshots", "process_audio_bgm",
+                "interactive_drama_edit",
             }:
                 LIFECYCLE.submit("media_edits", 2, respond_edit, packet)
             elif is_local_read(packet):

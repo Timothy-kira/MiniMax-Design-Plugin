@@ -1,6 +1,6 @@
 ---
 name: edit-from-source
-description: 视觉无损高画质本地工程剪辑、双语字幕烧录、音乐标识、开放式剪辑音效（SFX）/BGM 库（studio_audio）、剧集索引与类 Git 轻量成片账本及可重复挂起定稿清理（studio_deliverable）。
+description: 视觉无损高画质本地工程剪辑、互动式短剧剪辑（无字幕母带、门禁切点、HTML 对白时码及可选小红书分发适配）、双语字幕烧录、音乐标识、开放式剪辑音效（SFX）/BGM 库（studio_audio）、剧集索引与类 Git 轻量成片账本及可重复挂起定稿清理（studio_deliverable）。
 ---
 
 # 本地高画质剪辑与成片账本
@@ -41,6 +41,17 @@ description: 视觉无损高画质本地工程剪辑、双语字幕烧录、音�
 - 新建 ASS 复制[默认字幕模板](assets/default-subtitles.ass)（横屏 1920×1080 基准：中文 Microsoft YaHei 45、英文 Segoe UI 33、顶部歌词 Segoe UI 39，描边 1.25px），角色人名一律保留原文不音译。
 - 已有核准字幕或旧工程时，用 `align_edit_timeline` 重新计算字幕与 BGM 落点；缺少时间时调用 `extract_edit_dialogue` → `review_dialogue_draft` → `approve_dialogue_draft`。独立原速片段定位用 `match_edit_clip`。
 - 直接加字幕用 `export_edit_subtitles`（带用户原话），逐项审阅后用 `approve_subtitle_export` + `burn_approved_subtitles`（均流复制原声音轨，支持 `music_icon` 白色圆描边小音符，并用 `subtitle_review.py` 在成片尺寸验收）。
+
+## 互动式短剧剪辑（无字幕母带、门禁切点与可选平台分发）
+
+互动式短剧的核心在**帧精确剪辑点与无字幕时间轴**（详细规范见 [互动式短剧指南](references/interactive-drama.md)），统一通过 `interactive_drama_edit` 工具驱动：
+
+- **通用互动剧核心（默认 `distribution="general"`，无平台体积硬限）**：
+  - **跳过字幕烧录**：保持成片画面 100% 干净无字，字幕改由 HTML/CSS 浮层渲染；用 `interactive_drama_edit(action="export_cues", captions=..., source=...)` 从核准对白导出 `LINES` JSON（自动 `-0.05s` 提前入画、`+0.35s` 尾留白、严格钳制在下一镜头硬切点前、保留英文人名与 `心声` 标记）。
+  - **门禁切点与声尾核查**：用 `action="analyze_cuts"` 提取真实 PTS 硬切点与推荐门禁对 `(gate_at = cut-1, jump_to = cut)`，审计定帧后 `TAIL_SEC`（默认 `0.5s`）音频包络避免撞入下一句人声，并可导出门禁帧原画 PNG 标定画面内可点热点包围盒。
+  - **闭 GOP 门禁关键帧锁准**：用 `action="encode_media", gate_jump_frames=[...]` 强制将全部 `jump_to` 帧锁定为闭 GOP IDR 关键帧，消除点击继续后的回溯解码卡顿，同时延续高画质标准（不套用 10 MB 压缩上限）。
+- **仅小红书小工具分发时启用 `distribution="xiaohongshu_minitool"`**：
+  - 仅在明确发布至小红书小工具时才传入 `distribution="xiaohongshu_minitool"`，使用 `action="optimize_package"` 与 `action="audit_package"` 执行 `< 10 MB` 严控压缩（支持 HEVC `hvc1` Main 8-bit 闭 GOP 与 H.264 High，含真实 VMAF/SSIM/PSNR 验收）、按 CSS 字重精确字体子集化、灯箱图 WebP 优化、安全去注释精简、`ZIP_STORED`/`DEFLATE-9` 打包，以及小红书离线零网络 + Chrome 61 CSS 合规体检。
 
 ## 剧集索引与旧清理工具兼容
 

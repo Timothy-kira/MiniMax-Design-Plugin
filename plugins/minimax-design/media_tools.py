@@ -82,6 +82,13 @@ def python_for(script, action=None):
             modules = ("av",)
         if not (os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")):
             modules += ("imageio_ffmpeg",)
+    elif script == "interactive_drama.py":
+        ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
+        ffprobe = os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")
+        if not ffmpeg:
+            modules += ("imageio_ffmpeg",)
+        if not ffprobe:
+            modules += ("av",)
     elif script == "locate_source_clip.py":
         modules = ("numpy",)
         if not (os.environ.get("FFPROBE_BINARY") or shutil.which("ffprobe")):
@@ -318,3 +325,118 @@ def extract_dialogue(
     for start, end in review or []:
         args += ["--review", str(start), str(end)]
     return run_media_tool("transcribe_dialogue.py", args)
+
+
+def interactive_drama_edit(
+    action,
+    source=None,
+    output=None,
+    audio_source=None,
+    captions=None,
+    cuts=None,
+    distribution="general",
+    codec=None,
+    gate_jump_frames=None,
+    crf=None,
+    preset=None,
+    audio_bitrate_kbps=None,
+    zones=None,
+    max_video_bytes=None,
+    quality_mode="high",
+    measure_quality=True,
+    threshold=24.0,
+    min_gap_frames=10,
+    tail_sec=0.5,
+    export_gate_frames_dir=None,
+    include_audio_audit=True,
+    lead_s=0.05,
+    hold_s=0.35,
+    cut_margin_s=0.02,
+    id_prefix="ln",
+    package_path=None,
+    output_zip=None,
+    master_video=None,
+    font_src_dir=None,
+    image_sources=None,
+    paper_max_height=1200,
+    paper_quality=82,
+    max_zip_bytes=None,
+    output_dir=None,
+):
+    """Run interactive short-drama cut analysis, HTML dialogue cue export, gate-keyframe encode, or distribution packaging."""
+    path_params = {
+        "source": source,
+        "output": output,
+        "audio_source": audio_source,
+        "export_gate_frames_dir": export_gate_frames_dir,
+        "package_path": package_path,
+        "output_zip": output_zip,
+        "master_video": master_video,
+        "font_src_dir": font_src_dir,
+        "output_dir": output_dir,
+    }
+    if isinstance(captions, str):
+        path_params["captions"] = captions
+    for label, val in path_params.items():
+        if val is not None and (not isinstance(val, str) or not Path(val).is_absolute()):
+            raise ValueError(f"{label} must be an absolute local path")
+    if image_sources is not None:
+        if not isinstance(image_sources, dict) or any(
+            not isinstance(v, str) or not Path(v).is_absolute() for v in image_sources.values()
+        ):
+            raise ValueError("image_sources must map relative package paths to absolute local file paths")
+
+    payload = {
+        "action": action,
+        "source": source,
+        "output": output,
+        "audio_source": audio_source,
+        "captions": captions,
+        "cuts": cuts,
+        "distribution": distribution,
+        "codec": codec,
+        "gate_jump_frames": gate_jump_frames,
+        "crf": crf,
+        "preset": preset,
+        "audio_bitrate_kbps": audio_bitrate_kbps,
+        "zones": zones,
+        "max_video_bytes": max_video_bytes,
+        "quality_mode": quality_mode,
+        "measure_quality": measure_quality,
+        "threshold": threshold,
+        "min_gap_frames": min_gap_frames,
+        "tail_sec": tail_sec,
+        "export_gate_frames_dir": export_gate_frames_dir,
+        "include_audio_audit": include_audio_audit,
+        "lead_s": lead_s,
+        "hold_s": hold_s,
+        "cut_margin_s": cut_margin_s,
+        "id_prefix": id_prefix,
+        "package_path": package_path,
+        "output_zip": output_zip,
+        "master_video": master_video,
+        "font_src_dir": font_src_dir,
+        "image_sources": image_sources,
+        "paper_max_height": paper_max_height,
+        "paper_quality": paper_quality,
+        "max_zip_bytes": max_zip_bytes,
+        "output_dir": output_dir,
+    }
+    cleaned = {k: v for k, v in payload.items() if v is not None}
+
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    if same_python:
+        import interactive_drama
+        try:
+            act = cleaned.pop("action")
+            return interactive_drama.interactive_drama_edit(act, **cleaned)
+        except ValueError as error:
+            if "Install FFmpeg" not in str(error) and "Metadata requires ffprobe or PyAV" not in str(error):
+                raise
+            cleaned["action"] = action
+    return run_media_tool(
+        "interactive_drama.py",
+        ["--payload-json", json.dumps(cleaned, ensure_ascii=False)],
+        timeout=600,
+    )
