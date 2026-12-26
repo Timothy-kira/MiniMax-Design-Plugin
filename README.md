@@ -3,16 +3,14 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.5.1）
+## 更新日志（0.5.3）
 
-- **互动式短剧画质优先 2-pass `no-sao` HEVC 升级与多片工程修复（`interactive_drama_edit`）**：
-  - `encode_media` 与 `optimize_package` 新增 **`two_pass=True` + `quality_first=True`** 画质优先闭 GOP HEVC 路线（关闭 `sao=0` / `strong-intra-smoothing=0`，启用 `deblock=-1,-1`、`bframes=8:b-adapt=2:ref=5:rc-lookahead=40:psy-rd=2.0:psy-rdoq=1.5:rdoq-level=2:qcomp=0.65` 与规范 BT.709 TV 色彩元数据，同码率下较默认 `sao=1` + 二次重压提升 VMAF `+2.5 ~ +3.3`）；
-  - 新增 **`audio_copy=True`**（零重编码保留原高品质音频）、近间距门禁帧自适应 `min-keyint`（防止 `< 24` 帧间距的门禁 IDR 被编码器忽略）、**`extra_chars_by_weight`**（按 CSS 字重补全 JS 动态文案避免字体子集缺字）与分片字典式 `gate_jump_frames` 多片包审计，并修复 `measure_video_quality` 的 FFmpeg `split` 滤镜图复用错误；
-  - 沉淀并文档化真机零闪烁门禁静态定帧 WebP + `requestVideoFrameCallback` 时钟、旋转容器（`rotate(90deg)`）禁用原生滚动改用 `--uh` 一屏居中排版，以及无门禁连续 BGM 段落合并单流消除跨 `<video>` 断音卡顿的工程规范。
-- **修复 MiniMax Code 宿主插件自动发现与安装自愈（`install_hosts.py`）**：
-  - 安装器新增 MiniMax v1 规范校验（`validate_minimax_v1_package`）、缺失声明技能自动恢复补齐与空目录清理（`prune_empty_dirs`），彻底修复同版重装或宿主更新后 MiniMax Code 无法发现 `minimax-design` 的问题。
+- **互动短剧移动端低延迟 HEVC 编码与防卡死/音画同步加固（`interactive_drama_edit`）**：
+  - 小红书小工具（`distribution="xiaohongshu_minitool"`）HEVC 默认档升级为移动端低延迟闭 GOP 配置：`open-gop=0:keyint=72:min-keyint=1:bframes=2:b-adapt=2:b-pyramid=0:ref=3:rc-lookahead=32` 并在 `-x265-params` 显式写入 `colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited`（`DPB=4`、`reorder=1`、`max_latency=3`、`colour_primaries=1`，且锁定门禁帧时自动 `min-keyint=1` 防止周期 IDR 吞掉门禁关键帧），消除真机解码缓冲过深引起的音画滞后与硬解冲刷卡死，保留 `>99.8%` VMAF；
+  - `audit_package(distribution="xiaohongshu_minitool")` 新增移动端音画同步预警，自动检出 `createMediaElementSource(` 劫持 `<video>` 音轨与运行期动态修改 `playbackRate` 的高危写法；
+  - 更新 `references/interactive-drama.md`，固化移动端局部变速预烘焙（全程 `1.0x`）、原生音轨零劫持与 `rVFC` 单时钟权威驱动规范。
 
-> 查看 0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.5.1、0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 

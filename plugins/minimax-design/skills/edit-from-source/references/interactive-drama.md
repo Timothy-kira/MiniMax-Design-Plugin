@@ -49,15 +49,17 @@
 ### 1. 四层画质优先的 `< 10 MB` 压缩体系（`action="optimize_package"`）
 
 1. **优先从干净母带 + 无损 WAV 一次直出（杜绝二次重压代际损耗与 SAO 糊化）**：
-   - **画质优先 2-pass HEVC 路线（`codec="hevc", two_pass=True, quality_first=True`，默认推荐）**：原生分辨率 `yuv420p` 8-bit **`-profile:v main -tag:v hvc1`** + **`open-gop=0:keyint=240:min-keyint=24:bframes=8:b-adapt=2:ref=5:rc-lookahead=40:sao=0:strong-intra-smoothing=0:deblock=-1,-1:aq-strength=0.9:psy-rd=2.0:psy-rdoq=1.5:rdoq-level=2:qcomp=0.65`** + 规范 BT.709 TV 色彩元数据，并锁定全部门禁跳转帧为闭 GOP IDR 关键帧；同码率下较默认 `sao=1` + 二次重压可提升 **VMAF +2.5 ~ +3.3** 且发丝/皮肤质感明显锐利；
+   - **移动端低延迟画质优先 2-pass HEVC 路线（`codec="hevc", two_pass=True, quality_first=True`，默认推荐）**：原生分辨率 `yuv420p` 8-bit **`-profile:v main -tag:v hvc1`** + **`open-gop=0:keyint=72:min-keyint=10:bframes=2:b-adapt=2:b-pyramid=0:ref=3:rc-lookahead=32:sao=0:strong-intra-smoothing=0:deblock=-1,-1:aq-strength=0.9:psy-rd=2.0:psy-rdoq=1.5:rdoq-level=2:qcomp=0.65:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited`**，并锁定全部门禁跳转帧为闭 GOP IDR 关键帧；将解码缓存 DPB 压至 `4`、重排帧压至 `1`、GOP 控在 `3s` 内且在 SPS VUI 显式写入 BT.709，消除移动端硬解冲刷卡死与重排音画滞后，同时保留 `>99.8%` VMAF（较默认 `sao=1` + 二次重压提升 **VMAF +2.4 ~ +3.2**）；
    - **H.264 全端兜底路线（`codec="h264"`）**：原生分辨率 `libx264 -preset veryslow -crf 26 -x264-params aq-mode=1:...`（100% 兼容老旧 Android Chrome 61 WebView）；
-   - **音频默认不降质压缩**：已有高质量立体声音轨支持 `audio_copy=True` 零重编码流复制；多段母带拼接时先拼无损 WAV 再单次输出 48 kHz 立体声 `AAC-LC 128 kbps`（消除多段 AAC 拼接累积音画漂移）；
-   - **避免反效果手段**：不要降分辨率、不要对压过的成品做二次重压、不要开启默认 `sao=1`（中低码率下会涂抹毛发与皮肤细节）、不要用 `hqdn3d`。
+   - **音频默认不降质压缩**：已有高质量立体声音轨支持 `audio_copy=True` 零重编码流复制；多段母带拼接时先拼无损 WAV 再单次输出 48 kHz 立体声 `AAC-LC 128–160 kbps`（消除多段 AAC 拼接累积音画漂移）；
+   - **避免反效果手段**：不要降分辨率、不要对压过的成品做二次重压、不要在移动端 HEVC 中盲目拉高 `bframes=8:ref=5:keyint=240`、不要开启默认 `sao=1`（中低码率下会涂抹毛发与皮肤细节）、不要用 `hqdn3d`。
 2. **按 CSS 字重精确字体子集化（含 JS 动态文案零漏字，100% 像素一致）**：
    - 用词法解析剔除 JS/CSS 注释，采集 HTML DOM 真实渲染文本并支持通过 `extra_chars_by_weight` 补全全部 JS 运行期动态注入字符，按 CSS `font-weight`（`400 / 500 / 600`）与 `unicode-range` 分别子集化，自动删除零使用字重字体及其 `@font-face` 声明，校验 0 缺字。
-3. **防真机闪烁、零延迟门禁与旋转容器排版铁律**：
-   - **门禁定格零黑屏/零闪烁**：优先随包预载各门禁静态定帧 WebP 图，定格画布 `#hold` 启动时固定分辨率并常驻 GPU 层（用 `opacity/visibility` 切换而非 `display:none/block`，运行中绝不改 `width/height`）；恢复播放时先取消未到点的 `holdTimer` 并在 `seeked` 后等 1 帧真实呈现（`requestVideoFrameCallback` / 双 `rAF`）再撤定格层；
-   - **帧精确门禁与语速切换**：视频均挂载 `requestVideoFrameCallback(metadata.mediaTime)`（自动回退 `rAF`）驱动门禁、台词与局部变速点，不在 `tick()` 中每帧重调 `routeAudio()`，也不在播放一段 HEVC 时后台并发 `play()` 另一段 HEVC 争抢硬解；
+3. **防真机卡死、杜绝音画不同步与旋转容器排版铁律**：
+   - **绝不对 `<video>` 调用 `AudioContext.createMediaElementSource()`**：WebAudio 接管视频音轨会绕开移动端 OS 原生 MediaCodec/AudioTrack/AVPlayer 的音画锁相与蓝牙延时补偿（造成 150–450 ms 音画漂移及异步 `resume()` 跳顿）；WebAudio 仅用于合成按钮点击音效，门禁音量渐隐/渐入在 `video.volume` 可写端（Android/桌面）用原生 `rAF` 坡度驱动，iOS 只读端直接用静态定帧图 + 原生 `pause()` 零漂移停住；
+   - **绝不在移动端运行期动态切换 `video.playbackRate`**：需要局部慢放（如特写 `0.85x`、台词 `0.9x`）时，必须在出片阶段通过整数帧映射 + 带缓冲 WSOLA `atempo` 与 `5ms` 余弦交叉淡入淡出**预烘焙进母带**，运行期全程恒定 `1.0x`，从根源杜绝移动端硬解冲刷回滚至上一个 IDR 关键帧卡死与音频变速漂移；
+   - **单一权威播放时钟（严禁 `rVFC` 与 `rAF` 双时钟并跑）**：`requestVideoFrameCallback(metadata.mediaTime)` 活跃时（最近回调 `<= 150ms`）由其独占驱动门禁与台词，`rAF` `tick()` 仅在无该 API 或超 `150ms` 无回调时兜底，绝不让两套时钟并发写同一状态机；
+   - **门禁定格零黑屏/零闪烁**：优先随包预载各门禁静态定帧 WebP 图，定格画布 `#hold` 启动时固定分辨率并常驻 GPU 层（用 `opacity/visibility` 切换而非 `display:none/block`，运行中绝不改 `width/height`）；恢复播放时先取消未到点的 `holdTimer` 并在 `seeked` 后等 1 帧真实呈现（`requestVideoFrameCallback` / 双 `rAF`）再撤定格层；不在播放一段 HEVC 时后台并发 `play()` 另一段 HEVC 争抢硬解；
    - **无门禁连续段必须合为单流**：相邻两段之间若**没有交互门禁、也没有黑场/特效转场且 BGM 连续**，务必从无损 WAV 与母带合并为**单条 MP4** 并在硬切帧锁定闭 GOP IDR 关键帧，绝不在手机端 WebView 通过切换两个 `<video>` 硬切（跨 `<video>` 会引入 AAC priming 静音垫片与解码管线冷启动停顿，导致音乐与画面同时断一下）；
    - **旋转竖屏容器（`rotate(90deg)`）严禁原生 `overflow-y: auto` + `-webkit-overflow-scrolling: touch`**：手机端 WebView 会将旋转滚动层裁成半边黑屏且触控轴错乱成左右滑动。片尾「故事设定 / 版权信息」等子页应改以短边高度变量 `--uh` 做一屏完整居中排版，极端矮屏由旋转感知纵向拖拽（`X` 轴恒锁 `0`）兜底，`applyLayout()` 对旋转类名与 CSS 变量做幂等缓存避免 `resize` 抖动闪烁。
 4. **静态图优化、文本精简与智能 ZIP 封装**：

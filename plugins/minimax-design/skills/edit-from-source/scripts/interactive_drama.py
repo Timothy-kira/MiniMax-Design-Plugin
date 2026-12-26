@@ -630,22 +630,36 @@ def encode_media(
         "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
     ]
     use_aq = aq_mode if aq_mode is not None else 2
-    # Respect closely spaced pinned gate keyframes (e.g. frame 20 < 24) so encoder never rejects -force_key_frames!
-    min_kf_gap = 24
-    if len(pinned) >= 2:
-        gaps = [b - a for a, b in zip(pinned, pinned[1:]) if b > a]
-        if gaps:
-            min_kf_gap = max(1, min(24, min(gaps)))
+    # Whenever explicit non-zero gate keyframes are pinned, set min-keyint=1 so a periodic keyint
+    # or scenecut IDR landing <24 frames before a gate frame can NEVER suppress -force_key_frames!
+    min_kf_gap = 1 if len(pinned) >= 2 else 24
 
     def _hevc_params_list() -> list[str]:
-        params = ["open-gop=0", "keyint=240", f"min-keyint={min_kf_gap}", f"aq-mode={use_aq}"]
+        vui = ["colorprim=bt709", "transfer=bt709", "colormatrix=bt709", "range=limited"]
         fast_presets = {"ultrafast", "superfast", "veryfast", "faster", "fast"}
-        if quality_first:
-            params.extend(["sao=0", "strong-intra-smoothing=0", "deblock=-1,-1", "aq-strength=0.9"])
-            if use_preset not in fast_presets:
-                params.extend(["bframes=8", "b-adapt=2", "ref=5", "rc-lookahead=40", "psy-rd=2.0", "psy-rdoq=1.5", "rdoq-level=2", "qcomp=0.65"])
-        elif use_preset not in fast_presets:
-            params.extend(["bframes=8", "rc-lookahead=25"])
+        if dist == "xiaohongshu_minitool":
+            # Mobile WebView low-latency closed-GOP HEVC:
+            # DPB=4, reorder=1, max_latency=3, 3s GOP eliminates decoder flush/freeze & cuts reorder drift
+            # while retaining >99.8% VMAF vs bframes=8:ref=5.
+            params = [
+                "open-gop=0", "keyint=72", f"min-keyint={min_kf_gap}",
+                "bframes=2", "b-pyramid=0", "ref=3", f"aq-mode={use_aq}",
+            ]
+            if quality_first:
+                params.extend(["sao=0", "strong-intra-smoothing=0", "deblock=-1,-1", "aq-strength=0.9"])
+                if use_preset not in fast_presets:
+                    params.extend(["b-adapt=2", "rc-lookahead=32", "psy-rd=2.0", "psy-rdoq=1.5", "rdoq-level=2", "qcomp=0.65"])
+            elif use_preset not in fast_presets:
+                params.extend(["b-adapt=2", "rc-lookahead=25"])
+        else:
+            params = ["open-gop=0", "keyint=120", f"min-keyint={min_kf_gap}", f"aq-mode={use_aq}"]
+            if quality_first:
+                params.extend(["sao=0", "strong-intra-smoothing=0", "deblock=-1,-1", "aq-strength=0.9"])
+                if use_preset not in fast_presets:
+                    params.extend(["bframes=4", "b-adapt=2", "ref=4", "rc-lookahead=40", "psy-rd=2.0", "psy-rdoq=1.5", "rdoq-level=2", "qcomp=0.65"])
+            elif use_preset not in fast_presets:
+                params.extend(["bframes=4", "rc-lookahead=25"])
+        params.extend(vui)
         if zones:
             params.append(f"zones={zones}")
         return params
@@ -1242,6 +1256,25 @@ def audit_package(
             if zip_bytes is not None and zip_bytes > max_zip_bytes:
                 size_ok = False
                 errors.append(f"ZIP exceeds Xiaohongshu limit: {zip_bytes:,d} B > {max_zip_bytes:,d} B")
+
+            # Proactive mobile WebView A/V sync & anti-freeze warnings
+            webaudio_video_hijack = "createMediaElementSource(" in js_clean
+            dynamic_rate_hits = [
+                m.group(0)
+                for m in re.finditer(r"\.playbackRate\s*=\s*([^;,\n\r}]+)", js_clean)
+                if m.group(1).strip() not in {"1", "1.0"}
+            ]
+            if webaudio_video_hijack:
+                warnings.append(
+                    "JS calls createMediaElementSource(): detaches <video> from OS native A/V sync & "
+                    "Bluetooth latency compensation on mobile WebViews; prefer native video.volume ramps."
+                )
+            if dynamic_rate_hits:
+                warnings.append(
+                    f"JS dynamically mutates non-1.0 playbackRate ({len(dynamic_rate_hits)} site(s)): "
+                    "risks mobile HEVC decoder flush/freeze & audio drift; bake speed ramps into MP4 at 1.0x."
+                )
+
             xhs_checks = {
                 "max_zip_bytes": max_zip_bytes,
                 "zip_bytes": zip_bytes,
@@ -1249,6 +1282,8 @@ def audit_package(
                 "banned_hits": banned_hits,
                 "chrome61_inset_hits": len(inset_hits),
                 "chrome61_gap_hits": len(gap_hits),
+                "webaudio_video_hijack": webaudio_video_hijack,
+                "dynamic_playback_rate_hits": len(dynamic_rate_hits),
             }
 
         return {

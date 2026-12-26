@@ -293,6 +293,58 @@ class InteractiveDramaTests(unittest.TestCase):
         minimax_manifest = json.loads((PLUGIN_DIR / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertIn("skills/studio-vault/SKILL.md", minimax_manifest["skills"])
 
+    def test_xhs_hevc_uses_mobile_low_latency_sps_and_audit_warns_sync_footguns(self):
+        import re
+
+        src = self.root / "src_lowlat.mp4"
+        _make_two_shot_video(src)
+        out_hevc = self.root / "xhs_lowlat.mp4"
+        interactive_drama.encode_media(
+            str(src),
+            str(out_hevc),
+            distribution="xiaohongshu_minitool",
+            codec="hevc",
+            preset="medium",
+            gate_jump_frames=[48],
+            measure_quality=False,
+        )
+        tr = subprocess.run(
+            [
+                fast_media.ffmpeg(), "-hide_banner", "-i", str(out_hevc),
+                "-c:v", "copy", "-bsf:v", "trace_headers", "-frames:v", "1", "-f", "null", "-",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+        )
+        dpb_m = re.search(r"sps_max_dec_pic_buffering_minus1\[0\].*?=\s*(\d+)", tr.stderr)
+        reord_m = re.search(r"sps_max_num_reorder_pics\[0\].*?=\s*(\d+)", tr.stderr)
+        prim_m = re.search(r"colour_primaries.*?=\s*(\d+)", tr.stderr)
+        self.assertIsNotNone(dpb_m)
+        self.assertIsNotNone(reord_m)
+        self.assertIsNotNone(prim_m)
+        self.assertLessEqual(int(dpb_m.group(1)) + 1, 4)
+        self.assertLessEqual(int(reord_m.group(1)), 1)
+        self.assertEqual(int(prim_m.group(1)), 1)
+
+        pkg = self.root / "sync_warn_pkg"
+        (pkg / "assets").mkdir(parents=True)
+        (pkg / "assets" / "clip.mp4").write_bytes(out_hevc.read_bytes())
+        (pkg / "index.html").write_text(
+            '<!DOCTYPE html><html><body><video src="./assets/clip.mp4"></video>'
+            '<script src="./assets/main.js"></script></body></html>',
+            encoding="utf-8",
+        )
+        (pkg / "assets" / "main.js").write_text(
+            "var CUE1_JUMP_TO = 2.0;\n"
+            "var s = ctx.createMediaElementSource(video);\n"
+            "video.playbackRate = 0.9;\n",
+            encoding="utf-8",
+        )
+        rep = interactive_drama.audit_package(str(pkg), distribution="xiaohongshu_minitool")
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep["xiaohongshu_checks"]["webaudio_video_hijack"])
+        self.assertEqual(rep["xiaohongshu_checks"]["dynamic_playback_rate_hits"], 1)
+        self.assertGreaterEqual(len(rep["warnings"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

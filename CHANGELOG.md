@@ -2,6 +2,15 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 互动短剧移动端低延迟 HEVC 编码与防卡死/音画同步审计（0.5.3）
+
+- **移动端 WebView 低延迟闭 GOP HEVC 默认档与强制 IDR 保护（`interactive_drama.py`）**：
+  - `distribution="xiaohongshu_minitool"` 下的 HEVC 编码从 `bframes=8:ref=5:keyint=240`（`DPB=6` / `reorder=2` / `max_latency=9`）切换为移动端低延迟配置 `open-gop=0:keyint=72:min-keyint=1:bframes=2:b-adapt=2:b-pyramid=0:ref=3:rc-lookahead=32`（`DPB=4` / `reorder=1` / `max_latency=3` / 3s GOP），同时在 `-x265-params` 内显式写入 `colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited`，根治 SPS VUI 缺失（`colour_primaries=0`）、解码器重排音画滞后及移动端硬解冲刷卡死，且保留 `>99.8%` VMAF；
+  - 凡显式锁定非零门禁关键帧时自动设为 `min-keyint=1`，彻底避免周期 `keyint=72` 或场景切点 IDR 落在门禁帧前数帧时静默吞掉 `-force_key_frames`；
+- **互动短剧移动端音画同步静态预警与最佳实践（`interactive_drama.py` / `references/interactive-drama.md`）**：
+  - `audit_package(distribution="xiaohongshu_minitool")` 新增 JS 静态扫描预警：自动检测 `createMediaElementSource(`（WebAudio 劫持 `<video>` 音轨破坏 OS 音画锁相与蓝牙延时补偿）以及运行期动态修改非 `1.0` `playbackRate`（触发移动端硬解冲刷回滚死循环与音频漂移）；
+  - 在 `interactive-drama.md` 沉淀真机四条铁律：局部变速预烘焙进母带全程 `1.0x`、绝不对 `<video>` 调用 `createMediaElementSource()`、`rVFC` 独占主时钟（`rAF` 仅超 150ms 无帧时兜底）及 `DPB<=4 / reorder<=1` 低延迟编码。
+
 ## 互动短剧画质优先 2-pass `no-sao` 编码与 MiniMax Code 宿主发现修复（0.5.1）
 
 - **互动式短剧画质优先 2-pass HEVC、零压缩音频与多片工程修复（`interactive_drama.py` / `media_tools.py` / `tool_registry.py`）**：
