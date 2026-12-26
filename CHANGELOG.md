@@ -2,6 +2,16 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 互动短剧画质优先 2-pass `no-sao` 编码与 MiniMax Code 宿主发现修复（0.5.1）
+
+- **互动式短剧画质优先 2-pass HEVC、零压缩音频与多片工程修复（`interactive_drama.py` / `media_tools.py` / `tool_registry.py`）**：
+  - `encode_media` 与 `optimize_package` 新增 `two_pass=True`、`target_video_kbps`、`quality_first=True`（`sao=0:strong-intra-smoothing=0:deblock=-1,-1:bframes=8:b-adapt=2:ref=5:rc-lookahead=40:psy-rd=2.0:psy-rdoq=1.5:rdoq-level=2:qcomp=0.65:open-gop=0` + BT.709 TV）、`aq_mode`、`audio_copy=True`（原音轨零重编码流复制）与 `extra_chars_by_weight`（JS 动态文案按 CSS 字重防漏字）；
+  - 根据固定门禁帧间距自适应计算 `min-keyint`（兼容帧间距 `< 24` 的门禁 IDR 关键帧）；
+  - `audit_package` 与 `optimize_package` 支持分片字典 `gate_jump_frames={"clip.mp4": [...]}` 消除多片包跨文件关键帧误报，并修复 `measure_video_quality` 的 FFmpeg `split` 滤镜复用缺陷；
+  - 更新 `references/interactive-drama.md`，沉淀静帧 WebP 防闪、`requestVideoFrameCallback` 帧级时钟、`rotate(90deg)` 竖屏 `--uh` 居中排版及无门禁连续 BGM 段单流合并铁律。
+- **修复 MiniMax Code 宿主自动发现与自愈安装（`install_hosts.py` / `test_install_hosts.py`）**：
+  - 增加 `validate_minimax_v1_package` 包结构校验、同版/升级时自动恢复缺失的声明技能并清理空残留目录（`prune_empty_dirs`），确保 MiniMax Code 自动发现并挂载 `minimax-design` 与 `minimax-design-compute` 两个 MCP 服务。
+
 ## 技能边界解耦（独立 `studio-vault`）与互动式短剧剪辑并入 `edit-from-source`（0.5.0）
 
 - **技能边界三向解耦**：

@@ -3,19 +3,16 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.5.0）
+## 更新日志（0.5.1）
 
-- **技能边界三向解耦（新增独立 `studio-vault`，纯化 `minimax-h3-design`，聚焦 `design-character-lookup` 与 `minimax-design-colab`）**：
-  - 新增独立模型无关技能 **`studio-vault`**，专管宇宙/剧本、正交资产与不可变版本血缘、多对人物/场景关系图谱、跨剧毫秒检索、提示词素材绑定与跨窗口状态机；
-  - **`design-character-lookup`** 回归聚焦「角色设定核查 + 整套换装三视图与打码」，与 `partial-wardrobe` 成对协作；
-  - **`minimax-h3-design`** 纯化为 MiniMax H3 制作简报、三段式多模态提示词写法与输入约束自检，彻底剥离本地资产库整理与 Colab 执行职责；
-  - **`minimax-design-colab`** 独占链接 Google Colab 云端算力运行 ComfyUI（含 `vault_references` / `from_prompt_binding` 接参、模型卡/LoRA、热换镜与算力释放）。
-- **互动式短剧剪辑原生并入 `edit-from-source`（严格隔离通用剪辑核心与可选小红书分发档）**：
-  - 新增核心脚本 `interactive_drama.py` 与统一 MCP 工具 **`interactive_drama_edit`**（`analyze_cuts`、`export_cues`、`encode_media`、`optimize_package`、`audit_package`）；
-  - **通用互动式短剧剪辑核心（默认 `distribution="general"`，无平台体积硬限）**：坚持**无烧录字幕高画质母带**（字幕由 HTML/CSS 驱动），自动探测真实 PTS 硬切点与门禁对 `(gate_at = cut-1, jump_to = cut)`、检测定帧声尾 `TAIL_SEC` 音频冲突、导出门禁原画 PNG 标定热点包围盒、将对白导出为切点前防跨镜的 HTML `LINES` JSON，并强制将全部 `jump_to` 门禁帧编码为闭 GOP IDR 关键帧；
-  - **可选小红书小工具分发档（`distribution="xiaohongshu_minitool"`，仅面向小红书分发时启用）**：按需启用 `< 10 MB` 体积预算压缩（支持 **HEVC `hvc1` Main 8-bit 闭 GOP** 与 **H.264 High**、自动 VMAF/SSIM/PSNR 画质验收）、按 CSS 字重精确字体子集化（自动剔除源码注释泄露字与零使用字重）、图片 WebP 优化、HTML/CSS/JS 安全去注释精简、`ZIP_STORED`/`DEFLATE-9` 封装与小红书离线零网络 + Chrome 61 CSS 合规审计。
+- **互动式短剧画质优先 2-pass `no-sao` HEVC 升级与多片工程修复（`interactive_drama_edit`）**：
+  - `encode_media` 与 `optimize_package` 新增 **`two_pass=True` + `quality_first=True`** 画质优先闭 GOP HEVC 路线（关闭 `sao=0` / `strong-intra-smoothing=0`，启用 `deblock=-1,-1`、`bframes=8:b-adapt=2:ref=5:rc-lookahead=40:psy-rd=2.0:psy-rdoq=1.5:rdoq-level=2:qcomp=0.65` 与规范 BT.709 TV 色彩元数据，同码率下较默认 `sao=1` + 二次重压提升 VMAF `+2.5 ~ +3.3`）；
+  - 新增 **`audio_copy=True`**（零重编码保留原高品质音频）、近间距门禁帧自适应 `min-keyint`（防止 `< 24` 帧间距的门禁 IDR 被编码器忽略）、**`extra_chars_by_weight`**（按 CSS 字重补全 JS 动态文案避免字体子集缺字）与分片字典式 `gate_jump_frames` 多片包审计，并修复 `measure_video_quality` 的 FFmpeg `split` 滤镜图复用错误；
+  - 沉淀并文档化真机零闪烁门禁静态定帧 WebP + `requestVideoFrameCallback` 时钟、旋转容器（`rotate(90deg)`）禁用原生滚动改用 `--uh` 一屏居中排版，以及无门禁连续 BGM 段落合并单流消除跨 `<video>` 断音卡顿的工程规范。
+- **修复 MiniMax Code 宿主插件自动发现与安装自愈（`install_hosts.py`）**：
+  - 安装器新增 MiniMax v1 规范校验（`validate_minimax_v1_package`）、缺失声明技能自动恢复补齐与空目录清理（`prune_empty_dirs`），彻底修复同版重装或宿主更新后 MiniMax Code 无法发现 `minimax-design` 的问题。
 
-> 查看 0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 

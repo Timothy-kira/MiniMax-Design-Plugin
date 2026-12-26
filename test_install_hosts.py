@@ -395,6 +395,53 @@ class HostInstallTests(unittest.TestCase):
         self.assertGreaterEqual(len(summary["skills"]), 15)
         self.assertNotIn(b"C:\\Users\\", payload)
 
+    def test_restores_missing_declared_skill_on_upgrade_and_same_version_and_prunes_empty_dirs(self):
+        skill_md = "skills/star-entrance/SKILL.md"
+        skill_ref = "skills/star-entrance/references/shot-breakdown.md"
+        for root in (self.previous, self.release):
+            plugin = root / installers.PLUGIN
+            (plugin / skill_md).parent.mkdir(parents=True, exist_ok=True)
+            (plugin / skill_md).write_text("---\nname: star-entrance\ndescription: Entrance shots.\n---\n", encoding="utf-8")
+            (plugin / skill_ref).parent.mkdir(parents=True, exist_ok=True)
+            (plugin / skill_ref).write_text("# Breakdown\n", encoding="utf-8")
+            mm_path = plugin / ".minimax-plugin/plugin.json"
+            mm = json.loads(mm_path.read_text(encoding="utf-8"))
+            mm["skills"] = [skill_md]
+            mm_path.write_text(json.dumps(mm), encoding="utf-8")
+        # Simulate MiniMax Code / Antigravity host missing star-entrance and holding stale empty dirs.
+        for target in self.targets:
+            mm_path = target / ".minimax-plugin/plugin.json"
+            mm = json.loads(mm_path.read_text(encoding="utf-8"))
+            mm["skills"] = [skill_md]
+            mm_path.write_text(json.dumps(mm), encoding="utf-8")
+        stale_empty = self.targets[2] / "skills/copy/agents"
+        stale_empty.mkdir(parents=True, exist_ok=True)
+        stale_ag = self.targets[2] / ".antigravity-plugin"
+        stale_ag.mkdir(parents=True, exist_ok=True)
+
+        # Upgrade pass restores missing unchanged declared skill and prunes stale empty dirs.
+        receipt = self.deploy(lambda *_: None)
+        for target in self.targets:
+            self.assertTrue((target / skill_md).is_file())
+            self.assertTrue((target / skill_ref).is_file())
+        self.assertFalse((self.targets[2] / "skills/copy").exists())
+        self.assertFalse(stale_ag.exists())
+        self.assertIn("MiniMax Code", receipt.get("pruned_empty_dirs", {}))
+
+        # Same-version re-run also self-heals a deleted declared skill.
+        shutil.rmtree(self.targets[2] / "skills/star-entrance")
+        self.args.previous = []
+        same_ver = self.deploy(lambda *_: None)
+        self.assertEqual(same_ver["changed_files"]["MiniMax Code"], 2)
+        self.assertTrue((self.targets[2] / skill_md).is_file())
+        self.assertTrue((self.targets[2] / skill_ref).is_file())
+
+    def test_repo_package_passes_minimax_v1_validation(self):
+        repo_root = Path(__file__).resolve().parent
+        files = installers.read_package(repo_root / installers.PLUGIN)
+        errors = installers.validate_minimax_v1_package(files, root_name="minimax-design")
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

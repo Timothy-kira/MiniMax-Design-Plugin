@@ -78,10 +78,16 @@ def _validate_codec(codec: str | None, distribution: str) -> str:
     return value
 
 
-def _run_ffmpeg(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_ffmpeg(
+    args: list[str],
+    *,
+    check: bool = True,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [fast_media.ffmpeg(), "-hide_banner", "-nostdin", "-y", *args]
     res = subprocess.run(
         cmd,
+        cwd=str(cwd) if cwd is not None else None,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -531,7 +537,7 @@ def measure_video_quality(ref_video: Path, dist_video: Path, *, compute_vmaf: bo
     """Measure real SSIM, PSNR, and optional VMAF of dist_video against ref_video."""
     res = _run_ffmpeg([
         "-i", str(dist_video), "-i", str(ref_video),
-        "-lavfi", "[0:v][1:v]ssim;[0:v][1:v]psnr",
+        "-lavfi", "[0:v]split[d1][d2];[1:v]split[r1][r2];[d1][r1]ssim;[d2][r2]psnr",
         "-f", "null", "-",
     ])
     ssim_m = re.search(r"All:([0-9.]+)", res.stderr)
@@ -574,15 +580,21 @@ def encode_media(
     crf: int | None = None,
     preset: str | None = None,
     audio_bitrate_kbps: int | None = None,
+    audio_copy: bool = False,
     zones: str | None = None,
     max_video_bytes: int | None = None,
+    two_pass: bool = False,
+    target_video_kbps: int | None = None,
+    quality_first: bool = True,
+    aq_mode: int | None = None,
     quality_mode: str = "high",
     measure_quality: bool = True,
 ) -> dict[str, Any]:
     """Encode interactive-drama video with strict closed-GOP gate keyframes.
 
     - distribution="general": high-fidelity default with no 10 MB cap; guarantees all gate_jump_frames are IDR keyframes.
-    - distribution="xiaohongshu_minitool": optimized HEVC (hvc1 Main 8-bit closed-GOP) or H.264 High for < 10 MB budget.
+    - distribution="xiaohongshu_minitool": optimized HEVC (hvc1 Main 8-bit closed-GOP, quality-first no-sao/psy-rd,
+      optional 2-pass VBR via two_pass=True & target_video_kbps, optional audio_copy=True) or H.264 High for < 10 MB budget.
     """
     dist = _validate_distribution(distribution)
     use_codec = _validate_codec(codec, dist)
@@ -595,6 +607,8 @@ def encode_media(
     src_probe = _probe_video_and_keyframes(src)
     pinned = sorted({0, *(int(f) for f in (gate_jump_frames or []) if 0 <= int(f) < src_probe["nb_frames"])})
     kf_expr = _build_kf_expr(pinned)
+    fps_val = src_probe["fps"] or 24.0
+    fps_str = str(int(round(fps_val))) if abs(fps_val - round(fps_val)) < 0.01 else f"{fps_val:.6f}"
 
     if dist == "general":
         base_crf = crf if crf is not None else {"master": 13, "high": 16, "balanced": 20}[qmode]
@@ -603,18 +617,80 @@ def encode_media(
         use_preset = preset or "medium"
         a_kbps = audio_bitrate_kbps if audio_bitrate_kbps is not None else 256
     else:
-        # Xiaohongshu mini-tool budget defaults (empirically verified against VMAF >= 95)
+        # Xiaohongshu mini-tool budget defaults (empirically verified against VMAF >= 96)
         if use_codec == "hevc":
             base_crf = crf if crf is not None else 28
             use_preset = preset or "slow"
         else:
             base_crf = crf if crf is not None else 26
             use_preset = preset or "veryslow"
-        a_kbps = audio_bitrate_kbps if audio_bitrate_kbps is not None else 96
+        a_kbps = audio_bitrate_kbps if audio_bitrate_kbps is not None else 128
 
     color_args = [
-        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
     ]
+    use_aq = aq_mode if aq_mode is not None else 2
+    # Respect closely spaced pinned gate keyframes (e.g. frame 20 < 24) so encoder never rejects -force_key_frames!
+    min_kf_gap = 24
+    if len(pinned) >= 2:
+        gaps = [b - a for a, b in zip(pinned, pinned[1:]) if b > a]
+        if gaps:
+            min_kf_gap = max(1, min(24, min(gaps)))
+
+    def _hevc_params_list() -> list[str]:
+        params = ["open-gop=0", "keyint=240", f"min-keyint={min_kf_gap}", f"aq-mode={use_aq}"]
+        fast_presets = {"ultrafast", "superfast", "veryfast", "faster", "fast"}
+        if quality_first:
+            params.extend(["sao=0", "strong-intra-smoothing=0", "deblock=-1,-1", "aq-strength=0.9"])
+            if use_preset not in fast_presets:
+                params.extend(["bframes=8", "b-adapt=2", "ref=5", "rc-lookahead=40", "psy-rd=2.0", "psy-rdoq=1.5", "rdoq-level=2", "qcomp=0.65"])
+        elif use_preset not in fast_presets:
+            params.extend(["bframes=8", "rc-lookahead=25"])
+        if zones:
+            params.append(f"zones={zones}")
+        return params
+
+    def _audio_args() -> list[str]:
+        if aud is None and not src_probe["has_audio"]:
+            return []
+        if audio_copy:
+            return ["-c:a", "copy"]
+        return ["-c:a", "aac", "-b:a", f"{a_kbps}k", "-ar", "48000", "-ac", "2"]
+
+    def _run_two_pass_hevc(kbps: int, target_path: Path) -> None:
+        base_params = _hevc_params_list()
+        base_params.append("log-level=error")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_path = Path(td)
+            stats_name = "x265_2pass.stats"
+            tmp_v = td_path / "video_only.mp4"
+            null_sink = "NUL" if os.name == "nt" else "/dev/null"
+            for pnum in (1, 2):
+                cmd = [
+                    "-i", str(src), "-map", "0:v:0", "-an",
+                    "-r", fps_str,
+                    "-c:v", "libx265", "-preset", use_preset, "-b:v", f"{kbps}k",
+                    "-profile:v", "main", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+                    *color_args,
+                    "-force_key_frames", kf_expr,
+                    "-x265-params", ":".join([*base_params, f"pass={pnum}", f"stats={stats_name}"]),
+                ]
+                if pnum == 1:
+                    cmd += ["-f", "null", null_sink]
+                else:
+                    cmd += ["-movflags", "+faststart", str(tmp_v)]
+                _run_ffmpeg(cmd, cwd=td_path)
+            a_args = _audio_args()
+            if a_args:
+                aud_in = aud if aud is not None else src
+                _run_ffmpeg([
+                    "-i", str(tmp_v), "-i", str(aud_in),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", *a_args,
+                    "-movflags", "+faststart", str(target_path),
+                ], cwd=td_path)
+            else:
+                shutil.move(str(tmp_v), str(target_path))
 
     def _run_once(cur_crf: int, target_path: Path) -> None:
         inputs = ["-i", str(src)]
@@ -626,21 +702,16 @@ def encode_media(
             maps += ["-map", "0:a:0"]
 
         if use_codec == "hevc":
-            x265_params = ["open-gop=0", "keyint=240", "min-keyint=24", "aq-mode=2"]
-            if use_preset not in {"ultrafast", "superfast", "veryfast", "faster", "fast"}:
-                x265_params.extend(["bframes=8", "rc-lookahead=25"])
-            if zones:
-                x265_params.append(f"zones={zones}")
             v_args = [
                 "-c:v", "libx265", "-preset", use_preset, "-crf", str(cur_crf),
                 "-profile:v", "main", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
                 *color_args,
                 "-force_key_frames", kf_expr,
-                "-x265-params", ":".join(x265_params),
+                "-x265-params", ":".join(_hevc_params_list()),
             ]
         else:
             x264_params = [
-                "keyint=240", "min-keyint=24", "scenecut=40", "bframes=8",
+                "keyint=240", f"min-keyint={min_kf_gap}", "scenecut=40", "bframes=8",
                 "b-adapt=2", "ref=8", "rc-lookahead=60", "aq-mode=1",
                 "aq-strength=0.9", "deblock=-1,-1",
             ]
@@ -654,27 +725,36 @@ def encode_media(
                 "-x264-params", ":".join(x264_params),
             ]
 
-        a_args: list[str] = []
-        if aud is not None or src_probe["has_audio"]:
-            a_args = ["-c:a", "aac", "-b:a", f"{a_kbps}k", "-ar", "48000", "-ac", "2"]
+        _run_ffmpeg([*inputs, *maps, *v_args, *_audio_args(), "-movflags", "+faststart", str(target_path)])
 
-        _run_ffmpeg([*inputs, *maps, *v_args, *a_args, "-movflags", "+faststart", str(target_path)])
-
-    chosen_crf = int(base_crf)
+    chosen_crf: int | None = int(base_crf)
+    chosen_kbps: int | None = target_video_kbps
     attempts: list[dict[str, Any]] = []
-    _run_once(chosen_crf, out)
-    attempts.append({"crf": chosen_crf, "bytes": out.stat().st_size})
-
-    # Optional budget search ONLY when max_video_bytes is explicitly requested
-    if max_video_bytes is not None and out.stat().st_size > max_video_bytes:
-        max_crf = 34 if use_codec == "hevc" else 31
-        cur = chosen_crf
-        while out.stat().st_size > max_video_bytes and cur < max_crf:
-            cur += 2 if out.stat().st_size > max_video_bytes * 1.25 else 1
-            cur = min(cur, max_crf)
-            _run_once(cur, out)
-            chosen_crf = cur
-            attempts.append({"crf": cur, "bytes": out.stat().st_size})
+    if two_pass and use_codec == "hevc":
+        if chosen_kbps is None:
+            dur = max(0.5, float(src_probe["duration_s"] or 1.0))
+            if max_video_bytes is not None:
+                est_aud = src_probe["audio_bytes"] if audio_copy else int(dur * a_kbps * 1000 / 8)
+                vid_budget = max(128_000, max_video_bytes - est_aud - 24_000)
+                chosen_kbps = max(250, int((vid_budget * 8) / (dur * 1000)))
+            else:
+                chosen_kbps = 1150
+        chosen_crf = None
+        _run_two_pass_hevc(int(chosen_kbps), out)
+        attempts.append({"two_pass_kbps": int(chosen_kbps), "bytes": out.stat().st_size})
+    else:
+        _run_once(int(base_crf), out)
+        attempts.append({"crf": int(base_crf), "bytes": out.stat().st_size})
+        # Optional budget search ONLY when max_video_bytes is explicitly requested
+        if max_video_bytes is not None and out.stat().st_size > max_video_bytes:
+            max_crf = 34 if use_codec == "hevc" else 31
+            cur = int(base_crf)
+            while out.stat().st_size > max_video_bytes and cur < max_crf:
+                cur += 2 if out.stat().st_size > max_video_bytes * 1.25 else 1
+                cur = min(cur, max_crf)
+                _run_once(cur, out)
+                chosen_crf = cur
+                attempts.append({"crf": cur, "bytes": out.stat().st_size})
 
     out_probe = _probe_video_and_keyframes(out)
     out_kf_set = set(out_probe["keyframes"])
@@ -687,8 +767,12 @@ def encode_media(
         "codec": use_codec,
         "codec_tag": out_probe["codec_tag"],
         "crf": chosen_crf,
+        "two_pass": bool(two_pass and use_codec == "hevc"),
+        "target_video_kbps": chosen_kbps,
+        "quality_first": bool(quality_first),
         "preset": use_preset,
-        "audio_bitrate_kbps": a_kbps if (aud is not None or src_probe["has_audio"]) else None,
+        "audio_copy": bool(audio_copy),
+        "audio_bitrate_kbps": None if (aud is None and not src_probe["has_audio"]) else ("copy" if audio_copy else a_kbps),
         "source_bytes": src_probe["file_bytes"],
         "output_bytes": out_probe["file_bytes"],
         "video_bytes": out_probe["video_bytes"],
@@ -1009,7 +1093,7 @@ def audit_package(
     package_path: str,
     *,
     distribution: str = "general",
-    gate_jump_frames: list[int] | None = None,
+    gate_jump_frames: list[int] | dict[str, list[int]] | None = None,
     max_zip_bytes: int = DEFAULT_XHS_MAX_BYTES,
 ) -> dict[str, Any]:
     """Audit an interactive short-drama package directory or ZIP.
@@ -1068,8 +1152,16 @@ def audit_package(
         video_reports: list[dict[str, Any]] = []
         for mp4 in mp4s:
             vp = _probe_video_and_keyframes(mp4)
-            inferred_jumps = _extract_gate_jump_frames_from_js(all_js, vp["fps"])
-            jumps = sorted(set((gate_jump_frames or []) + inferred_jumps))
+            rel_mp4 = mp4.relative_to(root).as_posix()
+            if isinstance(gate_jump_frames, dict):
+                explicit_jumps = gate_jump_frames.get(rel_mp4) or gate_jump_frames.get(mp4.name) or []
+                jumps = sorted({int(f) for f in explicit_jumps if 0 <= int(f) < vp["nb_frames"]})
+            elif len(mp4s) == 1:
+                inferred_jumps = _extract_gate_jump_frames_from_js(all_js, vp["fps"])
+                jumps = sorted(set((gate_jump_frames or []) + inferred_jumps))
+            else:
+                # Multi-clip package without per-clip map: avoid cross-clip false positives from global JS constants
+                jumps = sorted({int(f) for f in (gate_jump_frames or []) if 0 <= int(f) < vp["nb_frames"]})
             kf_set = set(vp["keyframes"])
             missing_kfs = [f for f in jumps if f not in kf_set]
             if vp["pix_fmt"] != "yuv420p":
@@ -1223,14 +1315,19 @@ def optimize_package(
     crf: int | None = None,
     preset: str | None = None,
     audio_bitrate_kbps: int | None = None,
+    audio_copy: bool = False,
     zones: str | None = None,
+    two_pass: bool = False,
+    quality_first: bool = True,
+    aq_mode: int | None = None,
     master_video: str | None = None,
     audio_source: str | None = None,
     font_src_dir: str | None = None,
+    extra_chars_by_weight: dict[int, str] | dict[str, str] | None = None,
     image_sources: dict[str, str] | None = None,
     paper_max_height: int = 1200,
     paper_quality: int = 82,
-    gate_jump_frames: list[int] | None = None,
+    gate_jump_frames: list[int] | dict[str, list[int]] | None = None,
     max_zip_bytes: int | None = None,
     output_dir: str | None = None,
     measure_quality: bool = True,
@@ -1265,11 +1362,13 @@ def optimize_package(
 
         # 1. Per-weight exact font subsetting (always safe, 100% pixel-identical)
         font_report = {"status": "skipped"}
-        if dist == "xiaohongshu_minitool" or font_src_dir:
+        if dist == "xiaohongshu_minitool" or font_src_dir or extra_chars_by_weight:
+            norm_extra = {int(k): str(v) for k, v in (extra_chars_by_weight or {}).items()} if extra_chars_by_weight else None
             html_text, font_report = _subset_fonts_by_weight(
                 work,
                 html_text,
                 font_src_dir=Path(font_src_dir).resolve(strict=True) if font_src_dir else None,
+                extra_chars_by_weight=norm_extra,
             )
 
         # 2. Image optimization (ONLY in xiaohongshu_minitool or when image_sources explicitly passed)
@@ -1335,8 +1434,14 @@ def optimize_package(
         video_reports: list[dict[str, Any]] = []
         for idx, mp4 in enumerate(mp4s):
             existing_probe = _probe_video_and_keyframes(mp4)
-            inferred_jumps = _extract_gate_jump_frames_from_js(all_js, existing_probe["fps"])
-            jumps = sorted(set((gate_jump_frames or []) + inferred_jumps))
+            rel_mp4 = mp4.relative_to(work).as_posix()
+            if isinstance(gate_jump_frames, dict):
+                jumps = sorted({int(f) for f in (gate_jump_frames.get(rel_mp4) or gate_jump_frames.get(mp4.name) or [])})
+            elif len(mp4s) == 1:
+                inferred_jumps = _extract_gate_jump_frames_from_js(all_js, existing_probe["fps"])
+                jumps = sorted(set((gate_jump_frames or []) + inferred_jumps))
+            else:
+                jumps = sorted({int(f) for f in (gate_jump_frames or []) if 0 <= int(f) < existing_probe["nb_frames"]})
             src_vid = Path(master_video).resolve(strict=True) if (master_video and idx == 0) else mp4
             tmp_out = work / f".enc_{idx}_{mp4.name}"
             per_video_budget = None
@@ -1352,8 +1457,12 @@ def optimize_package(
                 crf=crf,
                 preset=preset,
                 audio_bitrate_kbps=audio_bitrate_kbps,
+                audio_copy=audio_copy,
                 zones=zones,
                 max_video_bytes=per_video_budget,
+                two_pass=two_pass,
+                quality_first=quality_first,
+                aq_mode=aq_mode,
                 measure_quality=measure_quality,
             )
             before_v = existing_probe["file_bytes"]
@@ -1432,8 +1541,13 @@ def interactive_drama_edit(
             crf=kwargs.get("crf"),
             preset=kwargs.get("preset"),
             audio_bitrate_kbps=kwargs.get("audio_bitrate_kbps"),
+            audio_copy=bool(kwargs.get("audio_copy", False)),
             zones=kwargs.get("zones"),
             max_video_bytes=kwargs.get("max_video_bytes"),
+            two_pass=bool(kwargs.get("two_pass", False)),
+            target_video_kbps=kwargs.get("target_video_kbps"),
+            quality_first=bool(kwargs.get("quality_first", True)),
+            aq_mode=kwargs.get("aq_mode"),
             quality_mode=kwargs.get("quality_mode", "high"),
             measure_quality=bool(kwargs.get("measure_quality", True)),
         )
@@ -1446,10 +1560,15 @@ def interactive_drama_edit(
             crf=kwargs.get("crf"),
             preset=kwargs.get("preset"),
             audio_bitrate_kbps=kwargs.get("audio_bitrate_kbps"),
+            audio_copy=bool(kwargs.get("audio_copy", False)),
             zones=kwargs.get("zones"),
+            two_pass=bool(kwargs.get("two_pass", False)),
+            quality_first=bool(kwargs.get("quality_first", True)),
+            aq_mode=kwargs.get("aq_mode"),
             master_video=kwargs.get("master_video"),
             audio_source=kwargs.get("audio_source"),
             font_src_dir=kwargs.get("font_src_dir"),
+            extra_chars_by_weight=kwargs.get("extra_chars_by_weight"),
             image_sources=kwargs.get("image_sources"),
             paper_max_height=int(kwargs.get("paper_max_height", 1200)),
             paper_quality=int(kwargs.get("paper_quality", 82)),

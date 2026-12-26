@@ -253,15 +253,168 @@ def read_file(path):
     return path.read_bytes() if path.is_file() else None
 
 
+def _minimax_declared_paths(manifest_bytes):
+    if not manifest_bytes:
+        return [], set()
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (ValueError, TypeError):
+        return [], set()
+    if not isinstance(manifest, dict):
+        return [], set()
+    paths = []
+    for key in ("icon", "darkIcon"):
+        value = manifest.get(key)
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip())
+    skill_prefixes = set()
+    for key in ("apps", "mcpServers", "skills", "agents", "hooks"):
+        entries = manifest.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            rel = entry.strip()
+            paths.append(rel)
+            if key == "skills":
+                parts = PurePosixPath(rel).parts
+                if len(parts) == 3 and parts[0] == "skills" and parts[2] == "SKILL.md":
+                    skill_prefixes.add(f"skills/{parts[1]}/")
+    return list(dict.fromkeys(paths)), skill_prefixes
+
+
+_MINIMAX_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MINIMAX_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
+_MINIMAX_CATEGORIES = frozenset({
+    "Office", "Studio", "Design & Sites", "Code", "Business",
+    "Sales", "Productivity", "Tools", "Science & Healthcare", "Education", "Other",
+})
+_WIN_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def validate_minimax_v1_package(files, *, root_name="minimax-design"):
+    """Validate an in-memory package mapping against MiniMax Local Plugin V1 rules."""
+    errors = []
+    if len(files) > 1024:
+        errors.append(f"file count {len(files)} exceeds 1024")
+    total_bytes = sum(len(data) for data in files.values())
+    if total_bytes > 64 * 1024 * 1024:
+        errors.append(f"package size {total_bytes} exceeds 64 MiB")
+    seen_lower = {}
+    for rel, data in sorted(files.items()):
+        if len(data) > 16 * 1024 * 1024:
+            errors.append(f"file exceeds 16 MiB: {rel}")
+        if len(rel.encode("utf-8")) > 512:
+            errors.append(f"path exceeds 512 bytes: {rel}")
+        parts = rel.split("/")
+        if len(parts) > 16:
+            errors.append(f"path exceeds 16 segments: {rel}")
+        for seg in parts:
+            if not seg or seg in {".", ".."} or seg.endswith(".") or len(seg.encode("utf-8")) > 128 or not _MINIMAX_SEG_RE.fullmatch(seg):
+                errors.append(f"invalid path segment {seg!r} in {rel}")
+            if seg.split(".")[0].upper() in _WIN_RESERVED:
+                errors.append(f"Windows reserved path segment {seg!r} in {rel}")
+        low = rel.lower()
+        if low in seen_lower:
+            errors.append(f"case-insensitive path collision: {rel} vs {seen_lower[low]}")
+        seen_lower[low] = rel
+        if rel.endswith(".json"):
+            if data.startswith(b"\xef\xbb\xbf"):
+                errors.append(f"UTF-8 BOM not allowed in JSON: {rel}")
+            try:
+                def _no_dups(pairs):
+                    obj = {}
+                    for k, v in pairs:
+                        if k in obj:
+                            errors.append(f"duplicate JSON key {k!r} in {rel}")
+                        obj[k] = v
+                    return obj
+                json.loads(data.decode("utf-8"), object_pairs_hook=_no_dups)
+            except (UnicodeDecodeError, ValueError) as exc:
+                errors.append(f"invalid JSON {rel}: {exc}")
+
+    mm_raw = files.get(".minimax-plugin/plugin.json")
+    if mm_raw is None:
+        return errors + ["missing .minimax-plugin/plugin.json"]
+    try:
+        mm = json.loads(mm_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return errors
+    if not isinstance(mm, dict):
+        return errors + [".minimax-plugin/plugin.json root must be an object"]
+    for req in ("schemaVersion", "name", "version", "description", "author", "icon",
+                "category", "exampleQueries", "apps", "mcpServers", "skills"):
+        if req not in mm:
+            errors.append(f".minimax-plugin/plugin.json missing required field {req!r}")
+    if mm.get("schemaVersion") != 1:
+        errors.append(f"invalid schemaVersion: {mm.get('schemaVersion')!r}")
+    if mm.get("name") != root_name or not _MINIMAX_NAME_RE.fullmatch(str(mm.get("name", ""))):
+        errors.append(f"invalid manifest name: {mm.get('name')!r}")
+    if not isinstance(mm.get("version"), str) or not VERSION.fullmatch(mm["version"]):
+        errors.append(f"invalid SemVer version: {mm.get('version')!r}")
+    if mm.get("category") not in _MINIMAX_CATEGORIES:
+        errors.append(f"invalid category: {mm.get('category')!r}")
+    declared_paths, _ = _minimax_declared_paths(mm_raw)
+    for rel in declared_paths:
+        if rel not in files:
+            errors.append(f"missing declared file: {rel}")
+    for rel in mm.get("skills") or []:
+        if not isinstance(rel, str) or rel not in files:
+            continue
+        parts = PurePosixPath(rel).parts
+        if len(parts) != 3 or parts[0] != "skills" or parts[2] != "SKILL.md":
+            errors.append(f"invalid skill manifest path: {rel}")
+            continue
+        if skill_frontmatter_name(files[rel]) != parts[1]:
+            errors.append(f"skill frontmatter name mismatch: {rel}")
+    for rel in mm.get("mcpServers") or []:
+        if not isinstance(rel, str) or rel not in files:
+            continue
+        try:
+            mcp = json.loads(files[rel].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(mcp, dict) or mcp.get("schemaVersion") != 1 or not isinstance(mcp.get("mcpServers"), dict) or not mcp["mcpServers"]:
+            errors.append(f"invalid MCP manifest: {rel}")
+            continue
+        for srv_name, srv in mcp["mcpServers"].items():
+            if not _MINIMAX_NAME_RE.fullmatch(str(srv_name)):
+                errors.append(f"invalid MCP server name {srv_name!r} in {rel}")
+            if not isinstance(srv, dict) or srv.get("type") not in {"stdio", "streamable-http", "sse"}:
+                errors.append(f"invalid MCP transport for {srv_name!r} in {rel}")
+                continue
+            for banned in ("auth", "oauth", "refresh"):
+                if banned in srv:
+                    errors.append(f"unsupported MCP field {banned!r} in {srv_name!r}")
+            if srv["type"] == "stdio":
+                cmd = srv.get("command")
+                if not isinstance(cmd, str) or not cmd.strip() or "/" in cmd or "\\" in cmd:
+                    errors.append(f"invalid stdio command {cmd!r} in {srv_name!r}")
+            timeout = srv.get("timeout")
+            if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0):
+                errors.append(f"invalid MCP timeout {timeout!r} in {srv_name!r}")
+    return errors
+
+
 def changes_for(target, current, release, previous, launcher=None):
     planned = []
     if previous is not None:
         for name in sorted(previous.keys() | release.keys(), key=lambda name: name.endswith("plugin.json")):
             base, data, local = previous.get(name), release.get(name), current.get(name)
-            if base == data:
-                continue
             if local is None and base is not None and name.startswith("test_") and name.endswith(".py"):
                 # A runtime-only host can intentionally omit previously shipped repository tests.
+                continue
+            if base == data:
+                # Self-heal unchanged non-test, non-skill release files that went missing on disk.
+                if (local is None and data is not None
+                        and not (name.startswith("test_") and name.endswith(".py"))
+                        and not name.startswith("skills/")):
+                    planned.append(Change(target / name, None, data))
                 continue
             try:
                 merged = merge_host_file(name, base, data, local)
@@ -269,6 +422,22 @@ def changes_for(target, current, release, previous, launcher=None):
                 raise ValueError(f"{target / name}: {error}") from error
             if merged != local:
                 planned.append(Change(target / name, local, merged))
+    staged_map = {change.path.relative_to(target).as_posix(): change.after for change in planned}
+    effective_mm = staged_map.get(".minimax-plugin/plugin.json", current.get(".minimax-plugin/plugin.json"))
+    if effective_mm is not None:
+        declared_paths, declared_skill_prefixes = _minimax_declared_paths(effective_mm)
+        declared_set = set(declared_paths)
+        for name in sorted(release):
+            if previous is None and name in CORE_FILES:
+                continue
+            if name.startswith("test_") and name.endswith(".py"):
+                continue
+            effective_val = staged_map[name] if name in staged_map else current.get(name)
+            if effective_val is not None:
+                continue
+            if name in declared_set or any(name.startswith(prefix) for prefix in declared_skill_prefixes):
+                planned.append(Change(target / name, None, release[name]))
+                staged_map[name] = release[name]
     if launcher is not None:
         relative = ".mcp.json"
         staged = next((change for change in planned if change.path == target / relative), None)
@@ -303,7 +472,42 @@ def check_release_core(target, current, release, planned):
     for name in MANIFESTS:
         if name not in effective or json.loads(effective[name])["version"] != version(release):
             raise ValueError(f"Incorrect plugin version: {target / name}")
+    declared_paths, _ = _minimax_declared_paths(effective.get(".minimax-plugin/plugin.json"))
+    for rel in declared_paths:
+        if rel in release and rel not in effective:
+            raise ValueError(f"Missing file declared in .minimax-plugin/plugin.json: {target / rel}")
     return effective
+
+
+def prune_empty_dirs(root, release=None):
+    """Remove stray empty directories (such as removed skills) inside an installed plugin root."""
+    if not root.is_dir() or is_link(root):
+        return []
+    keep_dirs = set()
+    if release:
+        for rel in release:
+            parent = PurePosixPath(rel).parent
+            while str(parent) not in ("", "."):
+                keep_dirs.add(parent.as_posix())
+                parent = parent.parent
+    removed = []
+    for directory, _, _ in os.walk(root, topdown=False):
+        path = Path(directory)
+        if path == root or is_link(path):
+            continue
+        rel = path.relative_to(root).as_posix()
+        parts = PurePosixPath(rel).parts
+        if any(part in {"__pycache__", ".ruff_cache", ".pytest_cache"} for part in parts):
+            continue
+        if rel in keep_dirs:
+            continue
+        try:
+            if not any(path.iterdir()):
+                path.rmdir()
+                removed.append(rel)
+        except OSError:
+            pass
+    return removed
 
 
 def replace(path, payload):
@@ -647,6 +851,13 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         for change in reversed(written):
             replace(change.path, change.before)
         raise
+    pruned = {}
+    for name, path in targets.items():
+        removed_dirs = prune_empty_dirs(path, release)
+        if removed_dirs:
+            pruned[name] = removed_dirs
+    if pruned:
+        receipt["pruned_empty_dirs"] = pruned
     record_dependencies()
     receipt["elapsed_seconds"] = round(perf_counter() - started, 3)
     print(json.dumps(receipt, indent=2))

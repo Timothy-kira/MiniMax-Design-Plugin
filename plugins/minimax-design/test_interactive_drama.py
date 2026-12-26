@@ -137,6 +137,61 @@ class InteractiveDramaTests(unittest.TestCase):
         self.assertIn(48, rep_hevc["keyframes"])
         self.assertTrue(rep_hevc["faststart"])
         self.assertTrue(rep_hevc["frames_match_source"])
+        self.assertIsNotNone(rep_hevc["quality"]["ssim"])
+        self.assertIsNotNone(rep_hevc["quality"]["psnr_avg_db"])
+
+        # Quality-first 2-pass HEVC with uncompressed audio stream copy
+        out_2p = self.root / "xhs_hevc_2pass.mp4"
+        rep_2p = interactive_drama.encode_media(
+            str(src),
+            str(out_2p),
+            distribution="xiaohongshu_minitool",
+            codec="hevc",
+            two_pass=True,
+            target_video_kbps=350,
+            quality_first=True,
+            audio_copy=True,
+            preset="ultrafast",
+            gate_jump_frames=[48],
+            measure_quality=True,
+        )
+        self.assertTrue(rep_2p["two_pass"])
+        self.assertTrue(rep_2p["audio_copy"])
+        self.assertEqual(rep_2p["audio_bitrate_kbps"], "copy")
+        self.assertEqual(rep_2p["codec_tag"], "hvc1")
+        self.assertTrue(rep_2p["gate_keyframes_verified"])
+        self.assertIn(48, rep_2p["keyframes"])
+        self.assertTrue(rep_2p["frames_match_source"])
+
+    def test_audit_package_supports_per_clip_gate_keyframe_map(self):
+        pkg = self.root / "multi_clip"
+        (pkg / "assets").mkdir(parents=True)
+        src = self.root / "src_multi.mp4"
+        _make_two_shot_video(src)
+        interactive_drama.encode_media(
+            str(src), str(pkg / "assets" / "clip.mp4"),
+            distribution="xiaohongshu_minitool", codec="hevc", preset="ultrafast",
+            gate_jump_frames=[48], measure_quality=False,
+        )
+        interactive_drama.encode_media(
+            str(src), str(pkg / "assets" / "clip2.mp4"),
+            distribution="xiaohongshu_minitool", codec="hevc", preset="ultrafast",
+            gate_jump_frames=[24], measure_quality=False,
+        )
+        (pkg / "index.html").write_text(
+            '<!DOCTYPE html><html><head><style>#a{top:0;}</style></head>'
+            '<body><video src="./assets/clip.mp4"></video><video src="./assets/clip2.mp4"></video>'
+            '<script src="./assets/main.js"></script></body></html>',
+            encoding="utf-8",
+        )
+        (pkg / "assets" / "main.js").write_text("var CUE1_JUMP_TO = 2.0;\nvar SEG2_START_AT = 1.0;\n", encoding="utf-8")
+
+        rep = interactive_drama.audit_package(
+            str(pkg),
+            distribution="xiaohongshu_minitool",
+            gate_jump_frames={"clip.mp4": [48], "clip2.mp4": [24]},
+        )
+        self.assertTrue(rep["ok"], rep)
 
     def test_audit_isolates_xiaohongshu_rules_from_general_distribution(self):
         pkg = self.root / "drama_web"
