@@ -2,6 +2,20 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 常规剪辑全面升级 HEVC 硬件加速、Smart-Cut 零损裁剪与帕累托多目标选路（0.6.0）
+
+- **全平台 HEVC (`hvc1`) 成为常规本地剪辑默认编码 + 源码率自适应防体积膨胀（`media_acceleration.py` / `fast_media.py` / `burn_subtitles.py` / `h3_edit_*`）**：
+  - 全链路新增 `codec="hevc|h264|auto"`（全局默认 `hevc` + `-tag:v hvc1`，显式可切 `h264` 或 `auto`），覆盖 NVIDIA `hevc_nvenc`（p6 HQ + AQ + Lookahead + Multipass + `b_ref_mode=middle`）、Apple Silicon `hevc_videotoolbox`、Intel `hevc_qsv`、AMD `hevc_amf`、Linux `hevc_vaapi` 与 CPU `libx265`（`sao=0:strong-intra-smoothing=0:deblock=-1,-1:aq-mode=3` + 10-bit `master` 档）；
+  - `quality_mode="high"` 改为基于源每像素码率（`bpp`）的三档自适应：低码率 AI/网源（如 `1–3 Mbps` 720p HEVC）自动收敛至 `hevc_nvenc CQ 23` / `libx265 CRF 20`（实测 VMAF `99.1–99.5` 肉眼无差，较旧版缩小 `60–75%` 体积），高码率实拍源保持无妥协档；
+  - 音频防膨胀：不再把 `128k` 有损 AAC 原声盲升至 `320k`，未改音轨优先 `-c:a copy`，需重编时按源码率智能定档。
+- **GOP 边界 Smart-Cut 零损极速剪辑与 HEVC 原生拼接 + 新增 `assemble_edit_video` MCP 入口**：
+  - `fast_media.py assemble`（及新增一等 MCP 工具 **`assemble_edit_video`**）在无像素修改时自动启用关键帧边界 Smart-Cut：未切开的完整 GOP 100% 走 `-c copy` 比特无损直拷，仅重编切点旁 1–3 秒半个 GOP，并逐帧解码校验总帧数；
+  - `concat_edit_videos` 移除 `h264` 锚点偏置，原生支持 HEVC 锚点流复制与 `hevc_mp4toannexb` 零重编拼接。
+- **帕累托多目标硬件校准（`SCHEMA = 5`）、云端纯 CPU 零冷启路径与 FFmpeg 7 防偏色修复**：
+  - 废除纯速度排名：新增 `MAX_SIZE_RATIO_VS_CPU = 1.45` 体积膨胀硬门禁（直接淘汰 7.65×/16.25× 膨胀的 AMD 核显路线），并以「50% 体积效率 + 30% 阻尼速度 + 20% 画质」帕累托评分选路；
+  - 修复 `measure_visual_fidelity()` 帧序对齐（`setpts=N/TB`）与 `assemble` / `concat` / `burn_subtitles` 在 FFmpeg 7 中对未标色域源（`color_space=2`）漏加前置 `setparams` 导致的静默 BT.601→BT.709 亮度/色偏缺陷；
+  - 云端无 GPU 纯 CPU 容器 0ms 跳过硬件探测，并按核数自动为 `≤6` 核容器选用 `libx265 -preset fast` + `pools` 限流。
+
 ## 互动短剧移动端低延迟 HEVC 编码与防卡死/音画同步审计（0.5.3）
 
 - **移动端 WebView 低延迟闭 GOP HEVC 默认档与强制 IDR 保护（`interactive_drama.py`）**：

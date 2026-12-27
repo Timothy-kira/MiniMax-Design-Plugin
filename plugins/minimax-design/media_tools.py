@@ -143,16 +143,56 @@ def probe_edit_media(source):
 
 
 def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
-                        quality_mode="high", fingerprint="strict"):
+                        quality_mode="high", codec="hevc", fingerprint="strict"):
     if not (Path(source).is_absolute() and Path(output).is_absolute()):
         raise ValueError("Provide absolute source and output paths")
     args = ["segment", source, output, "--start", str(start), "--encoder", encoder,
-            "--quality-mode", quality_mode, "--fingerprint", fingerprint]
+            "--quality-mode", quality_mode, "--codec", codec, "--fingerprint", fingerprint]
     if duration is not None:
         args += ["--duration", str(duration)]
     if cache is not None:
         args += ["--cache", cache]
     return run_media_tool("fast_media.py", args, timeout=600)
+
+
+def assemble_edit_video(output, clips=None, plan=None, audio=None, ass=None, fps=None,
+                        codec=None, encoder="auto", quality_mode="high", no_smart_cut=False):
+    """Single-pass frame-exact assembly directly from original source intervals via Smart-Cut or HEVC/H.264 GPU."""
+    import tempfile
+
+    if (clips is None) == (plan is None):
+        raise ValueError("Provide either inline clips list or an absolute plan JSON path")
+    if not isinstance(output, str) or not Path(output).is_absolute():
+        raise ValueError("Provide an absolute local output .mp4 path")
+    for label, p in (("plan", plan), ("audio", audio), ("ass", ass)):
+        if p is not None and (not isinstance(p, str) or not Path(p).is_absolute()):
+            raise ValueError(f"{label} must be an absolute local path")
+
+    def _invoke(plan_file):
+        args = ["assemble", str(plan_file), output, "--encoder", encoder, "--quality-mode", quality_mode]
+        if audio is not None:
+            args += ["--audio", audio]
+        if ass is not None:
+            args += ["--ass", ass]
+        if fps is not None:
+            args += ["--fps", str(fps)]
+        if codec is not None:
+            args += ["--codec", codec]
+        if no_smart_cut:
+            args.append("--no-smart-cut")
+        return run_media_tool("fast_media.py", args, timeout=600)
+
+    if plan is not None:
+        return _invoke(plan)
+    if not isinstance(clips, list) or not clips:
+        raise ValueError("clips must be a nonempty list of {source, start_frame, end_frame}")
+    for entry in clips:
+        if not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not Path(entry["source"]).is_absolute():
+            raise ValueError("Each clip requires an absolute local source path")
+    with tempfile.TemporaryDirectory(prefix="minimax-asm-plan-") as td:
+        tmp_plan = Path(td) / "assemble-plan.json"
+        tmp_plan.write_text(json.dumps({"clips": clips}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return _invoke(tmp_plan)
 
 
 def concat_edit_videos(sources, output, anchor_index=None, encoder="auto", quality_mode="high"):
@@ -285,7 +325,7 @@ def export_video_screenshots(source, directory, frames=None, times=None,
 
 
 def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None,
-                     music_icon=None, quality_mode="high"):
+                     music_icon=None, quality_mode="high", codec="hevc"):
     """Burn captions for a direct local edit request, without a review receipt."""
     if not isinstance(user_request, str) or not user_request.strip():
         raise ValueError("Provide the user's request to add subtitles")
@@ -293,7 +333,7 @@ def export_subtitles(source, ass, output, user_request, encoder="auto", video_st
     if not all(path.is_absolute() for path in paths):
         raise ValueError("Provide absolute source, subtitle and output paths")
     args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder,
-            "--quality-mode", quality_mode]
+            "--quality-mode", quality_mode, "--codec", codec]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
     if music_icon is not None:

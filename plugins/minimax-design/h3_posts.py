@@ -71,7 +71,8 @@ def publish_new(staged, destination):
         os.link(staged, destination)
 
 
-def render_edit(job, digest, operation, segments, output, *, crossfade_ms=None, preserve_duration=False):
+def render_edit(job, digest, operation, segments, output, *, crossfade_ms=None, preserve_duration=False,
+                codec="hevc", encoder="auto", quality_mode="high"):
     target = Path(output)
     if not target.is_absolute() or target.suffix.lower() != ".mp4":
         raise ValueError("Supply an absolute output path ending in .mp4")
@@ -90,6 +91,12 @@ def render_edit(job, digest, operation, segments, output, *, crossfade_ms=None, 
         arguments = [operation, str(request), str(staged), str(crossfade_arg)]
         if preserve_duration:
             arguments.append("--preserve-duration")
+        if codec != "hevc":
+            arguments.extend(["--codec", str(codec)])
+        if encoder != "auto":
+            arguments.extend(["--encoder", str(encoder)])
+        if quality_mode != "high":
+            arguments.extend(["--quality-mode", str(quality_mode)])
         report = media_tools.run_media_tool("h3_edit_cli.py", arguments, timeout=110)
         for segment in segments:
             check_source(segment)
@@ -125,15 +132,16 @@ def _selection(job_id, take):
     return job, plan, digest, take, entries, by_id
 
 
-def trim_segment_to_edit_frames(job_id, segment_id, output, take=None):
+def trim_segment_to_edit_frames(job_id, segment_id, output, take=None, codec="hevc", encoder="auto", quality_mode="high"):
     job, _, digest, take, entries, receipts = _selection(job_id, take)
     matches = [item for item in entries if segment_id in (item["id"], item.get("segment_id"))]
     if len(matches) != 1:
         raise ValueError("Select one segment from the chosen take")
-    return render_edit(job, digest, "trim", [verified_segment(job, matches[0], receipts, take)], output)
+    return render_edit(job, digest, "trim", [verified_segment(job, matches[0], receipts, take)], output,
+                       codec=codec, encoder=encoder, quality_mode=quality_mode)
 
 
-def concat_segments(job_id, output, take=None, order=None, crossfade_ms=None):
+def concat_segments(job_id, output, take=None, order=None, crossfade_ms=None, codec="hevc", encoder="auto", quality_mode="high"):
     job, plan, digest, take, entries, receipts = _selection(job_id, take)
     predecessors = {entries[i]["id"]: entries[i - 1]["id"] for i in range(1, len(entries))}
     if order is not None:
@@ -152,4 +160,5 @@ def concat_segments(job_id, output, take=None, order=None, crossfade_ms=None):
         if index == 0 or predecessors.get(segment["id"]) != segments[index - 1]["id"]:
             segment["overlap_frames"] = 0
     return render_edit(job, digest, "concat", segments, output, crossfade_ms=crossfade_ms,
-                       preserve_duration=plan.get("preserve_edit_duration", False))
+                       preserve_duration=plan.get("preserve_edit_duration", False),
+                       codec=codec, encoder=encoder, quality_mode=quality_mode)

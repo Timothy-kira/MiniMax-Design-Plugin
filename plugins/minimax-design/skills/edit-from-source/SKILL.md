@@ -16,13 +16,19 @@ description: 视觉无损高画质本地工程剪辑、互动式短剧剪辑（�
   3. **整轮作废清理**：`abandon_and_clean`。
 - 已有历史目录（含 `edit-project-A..O.json` 与 `edit-project.json`）用 `studio_deliverable(action="import_edit_project", project_path=...)` 一步无损导入为连续 Git 提交链；每轮修改剪辑调用 `studio_deliverable(action="record_commit", session_id=..., message=..., output_path=..., quality_report=...)` 更新 HEAD 与轻量账本，随时 `log` / `diff` / `export_recipe`。
 
-## 视觉无损高画质本地剪辑与导出（防暗中降质）
+## 视觉无损高画质本地剪辑与导出（HEVC 默认 + Smart-Cut + 防偏色防膨胀）
 
-- **默认 `quality_mode="high"`（视觉无损档）**：所有本地渲染管线（`render_edit_segment` / `fast_media.py segment` / `assemble` / `concat_edit_videos` / `export_edit_subtitles` / `burn_approved_subtitles` / `trim_segment_to_edit_frames` / `concat_segments`）均默认走 `high` 视觉无损参数（`libx264 -preset medium -crf 14`、宽松防爆安全顶 + 2.0× VBV 缓冲、NVENC 满血 AQ/Lookahead/Multipass、macOS VideoToolbox `-q:v 88` 无冲突码率封顶、单声道 192k / 立体声 320k AAC），按需可显式切 `quality_mode="master"`（`crf 11` 无上限、10-bit 源保留 `yuv420p10le` High10）或 `quality_mode="balanced"`（体积友好档）。
-- **内置 SSIM/PSNR 画质门禁（`SCHEMA = 4`）**：自动硬件编码校准不再只看速度——硬件路由必须同时通过相对 `libx264` 的 SSIM / PSNR / 码率防塌陷门禁，否则自动标为 `quality_rejected` 淘汰，杜绝核显等低质硬件编码器暗中胜出。
-- **透明 2× 超采样字幕层叠加**：烧录 ASS 字幕时仅对透明 2× RGBA 字幕层做超采样反走样与 `unpremultiply` 后以 `overlay=0:0:format=yuv420:alpha=straight` 合成，**字幕区域以外的原视频像素 100% 逐比特无损（PSNR = ∞）**，且全链路 `setparams` 透传 BT.709 / 源色彩标签。
-- **验收 `quality_report`**：每次导出自动返回 `quality_report`（`quality_mode`、`encoder`、`route`、`source_bitrate_bps`、`output_bitrate_bps`、`bitrate_ratio`、`pix_fmt`、`color_tags` 与告警），并将其随提交写入类 Git 剪辑账本。
-- **原生 YUV420P 管线与精确探针**：找剪点或核对规格先用 `probe_edit_media` 读取真实 `fps`、`nb_frames`、`is_vfr` 与 `bit_rate`；常规裁剪拼接优先用 `fast_media.py assemble` 或 `concat_edit_videos`（参数兼容时零重编码流复制，不兼容时仅重编码差异段），绝不在常规剪辑中用 Python 逐帧转 RGB 管道灌流。只改声音时用 `remux-audio` 流复制画面。
+- **严禁多代接力重编（单一原片清单原则）**：多段剪辑迭代（如段1+2 → +段3 → +段4 → +夜洞 → +水母）绝不把上一次导出的 MP4 当输入再压一遍；始终在 `edit-project.json` / `assemble_edit_video` 中维护原片精确区间清单，每版均从**原始原片一次性导出**。
+- **默认 `codec="hevc"`（`hvc1`）+ 源码率自适应 `quality_mode="high"`**：
+  - 全部本地渲染与字幕烧录管线（`assemble_edit_video` / `render_edit_segment` / `concat_edit_videos` / `export_edit_subtitles` / `burn_approved_subtitles` / `trim_segment_to_edit_frames` / `concat_segments`）均默认输出全端兼容 **`HEVC (hvc1)`**（显式可切 `codec="h264"` 或 `codec="auto"` 跟随原片编码）；
+  - `quality_mode="high"` 采用源码率自适应（按 `bpp` 分档）：低码率 AI / 网源（`≤ 3 Mbps` @ 720p）自动收敛至 `hevc_nvenc CQ 23` / `libx265 CRF 20`（实测 VMAF `99.1–99.5` 肉眼零差，彻底消除 5×–9× 伪细节体积膨胀）；高码率相机实拍源（`> 15 Mbps`）保持 `CQ 17` / `CRF 16` 绝不压损；`quality_mode="master"` 保留无上限归档级与 10-bit 透传。
+- **关键帧边界 Smart-Cut + HEVC/H.264 通用流复制（零损十倍速）**：
+  - 纯裁剪、删中段（如去低头/去残影）与多段拼接（无字幕/滤镜修改像素）优先走 `assemble_edit_video`（自动启用 GOP 边界 Smart-Cut：未切开的完整 GOP 100% `-c copy` 比特无损直拷，仅重编切点旁 1–3 秒半个 GOP，并逐帧解码校验总帧数）或 `concat_edit_videos`（原生支持 `hevc_mp4toannexb` 与 `h264_mp4toannexb` 零重编拼接）；无论本机 GPU 还是云端纯 CPU 沙箱，均能 2–4 秒出片且体积 ≈ `1.0–1.15×` 原片。
+- **帕累托多目标校准 + 云端纯 CPU 一等优化（`SCHEMA = 5`）**：
+  - 废除唯速度排名：硬件路线必须同时通过帧对齐无偏色 `SSIM` / `PSNR` 门禁与 **`1.45×` 体积膨胀硬门禁**（自动淘汰 AMD 核显等快而肿 7×–16× 的路线），并按 **50% 体积效率 + 30% 阻尼速度 + 20% 画质** 帕累托综合选路；
+  - 云端无 GPU 纯 CPU 容器 0ms 跳过无效硬编探测，并按核数自适应 `libx265`（`no-sao + aq-mode=3 + pools`；大核 `medium` / 受限 `≤6` 核容器 `fast`）。
+- **FFmpeg 7 未标色域防偏色 + 透明 2× 超采样字幕层 + 音频防膨胀**：
+  - 全链路前置 `setparams=...` 元数据透传（杜绝未标色域 AI 原片触发错误的 BT.601→BT.709 亮度/色偏转换）；烧录 ASS 字幕保持字幕区外像素 100% 比特无损（PSNR = ∞）与原音轨 `-c:a copy`；需重编音频时按源码率智能定档（不把 128k 源盲升 320k）；每次导出返回 `quality_report`（含 `codec`、`environment`、`smart_cut_copied_ratio` 与双向码率异常预警）。
 
 ## 导出原画截图
 

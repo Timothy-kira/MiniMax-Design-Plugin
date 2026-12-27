@@ -19,6 +19,8 @@ import tempfile
 import zlib
 
 from media_acceleration import (
+    CODECS,
+    DEFAULT_CODEC,
     DEFAULT_QUALITY_MODE,
     HIGH_QUALITY_OPTIONS,
     PROXY_SCALE,
@@ -26,9 +28,13 @@ from media_acceleration import (
     adapt_codec_options,
     build_routes,
     calibrated_routes,
+    encoder_family,
+    has_usable_gpu_device,
     mark_route_failed,
     probe_source_bitrate_bps,
+    resolve_codec,
     subtitle_overlay_graph,
+    validate_codec,
     validate_quality_mode,
 )
 from media_index import (cached_metadata, digest, packet_index,
@@ -258,8 +264,74 @@ def cpu_threads():
     return os.cpu_count() or 1
 
 
-def codec_args(name, *, quality_mode=DEFAULT_QUALITY_MODE):
-    return list(build_routes(name, "picture", ENCODERS, cpu_threads(), quality_mode=quality_mode)[0].output_args)
+def codec_args(name, *, quality_mode=DEFAULT_QUALITY_MODE, codec=None):
+    return list(
+        build_routes(
+            name, "picture", ENCODERS, cpu_threads(),
+            codec=codec, quality_mode=quality_mode,
+        )[0].output_args
+    )
+
+
+def _with_x265_color_vui(output_args, color_tags):
+    """Mirror validated BT.709/TV color tags into -x265-params so HEVC SPS VUI never stays unspecified."""
+    args = list(output_args)
+    if "-x265-params" not in args or not color_tags:
+        return args
+    tag_map = {}
+    i = 0
+    while i + 1 < len(color_tags):
+        tag_map[color_tags[i]] = str(color_tags[i + 1]).lower()
+        i += 2
+    idx = args.index("-x265-params") + 1
+    if idx >= len(args):
+        return args
+    existing = [p for p in args[idx].split(":") if p]
+    keys = {p.split("=", 1)[0] for p in existing}
+    additions = []
+    if tag_map.get("-color_primaries") == "bt709" and "colorprim" not in keys:
+        additions.append("colorprim=bt709")
+    if tag_map.get("-color_trc") == "bt709" and "transfer" not in keys:
+        additions.append("transfer=bt709")
+    if tag_map.get("-colorspace") == "bt709" and "colormatrix" not in keys:
+        additions.append("colormatrix=bt709")
+    if tag_map.get("-color_range") == "tv" and "range" not in keys:
+        additions.append("range=limited")
+    elif tag_map.get("-color_range") == "pc" and "range" not in keys:
+        additions.append("range=full")
+    if additions:
+        args[idx] = ":".join([*existing, *additions])
+    return args
+
+
+def _smart_audio_bitrate(audio_source, *, channels=2, quality_mode=DEFAULT_QUALITY_MODE):
+    """Avoid bloating 128k lossy AAC sources to 320k while keeping lossless/high-rate mixes crisp."""
+    mono = channels == 1
+    if quality_mode == "master":
+        return "192k" if mono else "320k"
+    codec = None
+    bps = None
+    try:
+        info = metadata(audio_source)
+        astream = next((s for s in info.get("streams") or [] if s.get("codec_type") == "audio"), None)
+        if astream:
+            codec = str(astream.get("codec_name") or "").lower()
+            raw_bps = astream.get("bit_rate")
+            if raw_bps:
+                bps = int(float(raw_bps))
+            if astream.get("channels"):
+                mono = int(astream["channels"]) == 1
+    except (OSError, RuntimeError, ValueError, KeyError):
+        pass
+    if codec and (codec.startswith("pcm") or codec in {"flac", "alac", "wavpack"}):
+        return "192k" if mono else "320k"
+    if bps is not None:
+        if bps <= 165_000:
+            return "128k" if mono else "192k"
+        if bps <= 224_000:
+            return "160k" if mono else "256k"
+        return "192k" if mono else "320k"
+    return "160k" if mono else "256k"
 
 
 def _is_10bit_pix_fmt(pix_fmt):
@@ -280,10 +352,12 @@ def build_quality_report(
     stream_copied=False,
     color_tags=None,
     source_pix_fmt=None,
+    smart_cut_copied_ratio=None,
 ):
-    """Inspect rendered MP4 metrics so silent bitrate collapse or missing color tags are immediately visible."""
+    """Inspect rendered MP4 metrics so bitrate collapse, bloat, or missing color tags are immediately visible."""
     out_bps = None
     out_pix_fmt = None
+    out_codec = None
     out_color = list(color_tags or [])
     try:
         out_meta = metadata(output_path_obj, use_cache=False)
@@ -294,6 +368,7 @@ def build_quality_report(
         out_bps = probe_source_bitrate_bps(out_meta, output_path_obj, vstream)
         if vstream:
             out_pix_fmt = vstream.get("pix_fmt")
+            out_codec = vstream.get("codec_name")
             probed_color = _color_args(vstream, default_hd_bt709=False)
             if probed_color:
                 out_color = probed_color
@@ -302,7 +377,9 @@ def build_quality_report(
     ratio = round(out_bps / source_bitrate_bps, 3) if (source_bitrate_bps and out_bps) else None
     cal_ssim = None
     cal_psnr = None
+    cal_env = None
     if isinstance(calibration, dict):
+        cal_env = calibration.get("environment")
         for row in calibration.get("results") or []:
             if row.get("id") == route_id:
                 cal_ssim = row.get("ssim")
@@ -314,11 +391,19 @@ def build_quality_report(
             f"Output video bitrate ({out_bps} bps) is {ratio:.2f}x of source ({source_bitrate_bps} bps); "
             "verify detail preservation or switch to quality_mode='master'."
         )
+    if not stream_copied and ratio is not None and ratio > 2.8 and quality_mode != "master":
+        warnings.append(
+            f"Output video bitrate ({out_bps} bps) is {ratio:.2f}x of source ({source_bitrate_bps} bps); "
+            "consider Smart-Cut stream copy or codec='hevc' / quality_mode='balanced' to avoid bloat."
+        )
     return {
         "quality_mode": quality_mode,
+        "codec": out_codec or encoder_family(encoder),
         "encoder": encoder,
         "route": route_id,
+        **({"environment": cal_env} if cal_env else {}),
         "stream_copied": bool(stream_copied),
+        **({"smart_cut_copied_ratio": round(float(smart_cut_copied_ratio), 4)} if smart_cut_copied_ratio is not None else {}),
         "source_bitrate_bps": source_bitrate_bps,
         "output_bitrate_bps": out_bps,
         "bitrate_ratio": ratio,
@@ -342,8 +427,10 @@ def encoder_routes(
     *,
     faststart=True,
     quality_mode=DEFAULT_QUALITY_MODE,
+    codec=DEFAULT_CODEC,
 ):
     mode = validate_quality_mode(quality_mode)
+    use_codec = "h264" if (workload == "proxy" and codec is None) else validate_codec(codec)
     threads = cpu_threads()
     source_bitrate_bps = None
     stream = None
@@ -368,14 +455,23 @@ def encoder_routes(
         workload,
         ENCODERS,
         threads,
+        codec=use_codec,
+        source_codec=stream.get("codec_name") if stream else None,
         source_bitrate_bps=source_bitrate_bps,
         width=stream.get("width") if stream else None,
         height=stream.get("height") if stream else None,
+        fps=stream.get("fps") if stream else None,
         quality_mode=mode,
         source_pix_fmt=stream.get("pix_fmt") if stream else None,
     )
     if requested != "auto" or len(routes) <= 1:
-        return routes, {"status": "direct", "quality_mode": mode} if requested == "auto" else None
+        env_label = "cpu_only" if not has_usable_gpu_device() else "direct"
+        return routes, {
+            "status": "direct",
+            "environment": env_label,
+            "quality_mode": mode,
+            "codec": routes[0].codec_family,
+        } if requested == "auto" else None
     try:
         if media is None:
             media = metadata(source)
@@ -1144,9 +1240,10 @@ def segment(args):
     )
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         stage = Path(stage)
+        req_codec = validate_codec(getattr(args, "codec", DEFAULT_CODEC))
         routes, calibration = encoder_routes(
             args.encoder, source, workload, duration=args.duration, start=args.start,
-            media=src_meta, faststart=faststart, quality_mode=quality_mode,
+            media=src_meta, faststart=faststart, quality_mode=quality_mode, codec=req_codec,
         )
         cache_paths = segment_cache_paths(args, routes, dependencies, target, faststart, quality_mode)
         result = stage / "render.mp4"
@@ -1177,11 +1274,14 @@ def segment(args):
             shutil.copyfile(args.ass, stage / "subtitle.ass")
         ff_exe = ffmpeg()
         base_steps = []
+        # Avoid setpts=PTS-STARTPTS on passthrough streams: FFmpeg 7 resets outlink frame_rate to 0/1
+        # after setpts, causing HEVC/VBV encoders to fall back to 1/time_base and starve bitrate.
+        # Input seeking (-ss before -i) already zeros timestamps while preserving frame_rate and durations.
         if args.ass:
-            base_steps.append("[0:v:0]setpts=PTS-STARTPTS[pre_sub]")
+            base_steps.append("[0:v:0]null[pre_sub]")
             base_steps.append(subtitle_overlay_graph("pre_sub", "base", "subtitle.ass", ffmpeg_exe=ff_exe, tag="seg"))
         else:
-            base_steps.append("[0:v:0]setpts=PTS-STARTPTS[base]")
+            base_steps.append("[0:v:0]null[base]")
         before = ["-abort_on", "empty_output", "-ss", str(args.start)]
         if args.duration is not None:
             before.extend(["-t", str(args.duration)])
@@ -1211,7 +1311,7 @@ def segment(args):
                         "-fps_mode",
                         "passthrough",
                         *(["-t", str(args.duration)] if args.duration is not None else []),
-                        *route.output_args,
+                        *_with_x265_color_vui(route.output_args, color_tags),
                         *color_tags,
                         *(["-movflags", "+faststart"] if faststart else []),
                         str(result),
@@ -1266,7 +1366,8 @@ def proxy(args):
     source = args.source.resolve(strict=True)
     target = output_path(args.output, [source])
     routes, calibration = encoder_routes(
-        getattr(args, "encoder", "auto"), source, "proxy"
+        getattr(args, "encoder", "auto"), source, "proxy",
+        codec=getattr(args, "codec", None) or "h264",
     )
     attempts = []
     with tempfile.TemporaryDirectory(dir=target.parent) as work:
@@ -1457,10 +1558,12 @@ def _has_invalid_color_tags(video):
     return False
 
 
-def _normalize_h264_profile(profile):
+def _normalize_video_profile(profile):
     if not profile:
         return None
     text = str(profile).strip().lower()
+    if "main 10" in text or "main10" in text:
+        return "main10"
     if "constrained baseline" in text or "baseline" in text:
         return "baseline"
     if "high 10" in text or "high10" in text:
@@ -1472,13 +1575,20 @@ def _normalize_h264_profile(profile):
     return None
 
 
-def _format_h264_level(level):
+def _format_video_level(level, codec_name="h264"):
     if level in (None, "", 0, -99):
         return None
     try:
         val = int(level)
         if val <= 0:
             return None
+        if codec_name == "hevc":
+            # HEVC level_idc is 30 * level (e.g. 93 -> 3.1, 120 -> 4.0, 150 -> 5.0)
+            if val >= 30:
+                major = val // 30
+                minor = (val % 30) // 3
+                return f"{major}.{minor}"
+            return str(val)
         if val >= 10:
             return f"{val // 10}.{val % 10}"
         return str(val)
@@ -1523,13 +1633,14 @@ def _inspect_concat_clip(source):
     duration = float(video_meta.get("duration") or info["format"].get("duration") or 0)
     color_args = _color_args(video_meta, default_hd_bt709=False)
     has_valid_color = "-colorspace" in color_args and "-color_primaries" in color_args and "-color_trc" in color_args
+    cname = video_meta.get("codec_name")
     return {
         "source": source,
         "size_bytes": source.stat().st_size,
-        "codec_name": video_meta.get("codec_name"),
-        "profile": _normalize_h264_profile(profile_val),
+        "codec_name": cname,
+        "profile": _normalize_video_profile(profile_val),
         "raw_profile": profile_val,
-        "level": _format_h264_level(level_val),
+        "level": _format_video_level(level_val, cname),
         "width": int(video_meta["width"]),
         "height": int(video_meta["height"]),
         "pix_fmt": video_meta.get("pix_fmt") or "yuv420p",
@@ -1611,19 +1722,21 @@ def _write_concat_list(list_path, paths):
     list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _join_stream_copy(paths, destination, stage, *, annexb=False):
+def _join_stream_copy(paths, destination, stage, *, annexb=False, codec_name="h264"):
+    tag_args = ["-tag:v", "hvc1"] if codec_name == "hevc" else []
     if not annexb:
         list_file = stage / "concat-mp4.txt"
         _write_concat_list(list_file, paths)
         transcode(
             [
                 "-f", "concat", "-safe", "0", "-i", str(list_file),
-                "-c", "copy", "-movflags", "+faststart", str(destination),
+                "-c", "copy", *tag_args, "-movflags", "+faststart", str(destination),
             ],
             stage,
         )
         return
-    # MPEG-TS Annex-B remux injects in-band SPS/PPS at every IDR without re-encoding pixels!
+    # MPEG-TS Annex-B remux injects in-band VPS/SPS/PPS at every IDR without re-encoding pixels!
+    bsf = "hevc_mp4toannexb" if codec_name == "hevc" else "h264_mp4toannexb"
     ts_files = []
     has_audio = False
     for idx, src in enumerate(paths):
@@ -1631,7 +1744,7 @@ def _join_stream_copy(paths, destination, stage, *, annexb=False):
         probe = metadata(src)
         clip_audio = any(s["codec_type"] == "audio" for s in probe["streams"])
         has_audio = has_audio or clip_audio
-        args = ["-i", str(src), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "h264_mp4toannexb"]
+        args = ["-i", str(src), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", bsf]
         if clip_audio:
             args += ["-map", "0:a:0", "-c:a", "copy"]
         else:
@@ -1641,7 +1754,7 @@ def _join_stream_copy(paths, destination, stage, *, annexb=False):
         ts_files.append(ts_path)
     list_file = stage / "concat-ts.txt"
     _write_concat_list(list_file, ts_files)
-    mux_args = ["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+    mux_args = ["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", *tag_args]
     if has_audio:
         mux_args += ["-bsf:a", "aac_adtstoasc"]
     mux_args += ["-movflags", "+faststart", str(destination)]
@@ -1649,7 +1762,7 @@ def _join_stream_copy(paths, destination, stage, *, annexb=False):
 
 
 def concat(args):
-    """Join local MP4 clips with zero re-encoding when compatible, or re-encode ONLY mismatched clips to anchor spec."""
+    """Join local MP4 clips (HEVC or H.264) with zero re-encoding when compatible, or re-encode ONLY mismatched clips to anchor spec."""
     sources = [Path(p).resolve(strict=True) for p in args.sources]
     if len(sources) < 2:
         raise ValueError("concat requires at least two input video files")
@@ -1660,7 +1773,7 @@ def concat(args):
         if not 0 <= anchor_index < len(clips):
             raise ValueError(f"--anchor must be between 0 and {len(clips) - 1}")
     else:
-        # Prefer valid explicit color tags (e.g. bt709), largest matching spec group, High profile, longer duration.
+        # Prefer valid explicit color tags, largest matching spec group, HEVC/High profile, longer duration.
         spec_counts = {}
         for c in clips:
             key = (c["codec_name"], c["profile"], c["level"], c["width"], c["height"], c["pix_fmt"])
@@ -1670,14 +1783,15 @@ def concat(args):
             key = (c["codec_name"], c["profile"], c["level"], c["width"], c["height"], c["pix_fmt"])
             return (
                 1 if c["has_valid_color"] and not c["has_invalid_color"] else 0,
-                1 if c["codec_name"] == "h264" else 0,
                 spec_counts[key],
-                1 if c["profile"] == "high" else 0,
+                1 if c["codec_name"] == "hevc" else 0,
+                1 if c["profile"] in {"high", "main", "main10"} else 0,
                 c["duration"],
             )
         anchor_index = max(range(len(clips)), key=anchor_score)
 
     anchor = clips[anchor_index]
+    anchor_codec = "hevc" if anchor["codec_name"] == "hevc" else "h264"
     expected_shape = (anchor["width"], anchor["height"])
     anchor_color = list(anchor["color_args"]) or _color_args(anchor["video_meta"], default_hd_bt709=True)
     target_fps = anchor["fps"] or 24.0
@@ -1686,8 +1800,11 @@ def concat(args):
     target_sr = anchor["audio_sample_rate"] or next((c["audio_sample_rate"] for c in clips if c["audio_sample_rate"]), 48000)
     target_ch = anchor["audio_channels"] or next((c["audio_channels"] for c in clips if c["audio_channels"]), 2)
     target_layout = "mono" if target_ch == 1 else "stereo"
+    qmode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
+    req_encoder = getattr(args, "encoder", "auto")
 
     per_clip_reports = []
+    used_encoder = "copy"
     with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
         stage = Path(stage_dir)
         prepared_paths = []
@@ -1708,26 +1825,29 @@ def concat(args):
                     "bit_rate": clip["bit_rate"],
                 })
                 continue
-            # Re-encode ONLY this mismatched clip to match the anchor specification cleanly with faithful quality.
+            # Re-encode ONLY this mismatched clip to match the anchor specification (HEVC or H.264) cleanly.
             reencoded_count += 1
             norm_path = stage / f"norm-{idx:03d}.mp4"
-            qmode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
-            codec_opts = adapt_codec_options(
-                "libx264",
-                ENCODERS["libx264"],
-                "picture",
-                source_bitrate_bps=clip["bit_rate"] or anchor["bit_rate"],
-                width=expected_shape[0],
-                height=expected_shape[1],
-                quality_mode=qmode,
+            enc_req = req_encoder if (req_encoder == "auto" or encoder_family(req_encoder) == anchor_codec) else "auto"
+            clip_routes, _ = encoder_routes(
+                enc_req, clip["source"], "picture",
+                duration=clip["duration"], quality_mode=qmode, codec=anchor_codec,
             )
+            chosen_route = clip_routes[0]
+            used_encoder = chosen_route.name
+            v_out_args = _with_x265_color_vui(chosen_route.output_args, anchor_color)
             vf_parts = []
             if (clip["width"], clip["height"]) != expected_shape:
                 vf_parts.append(f"scale={expected_shape[0]}:{expected_shape[1]}:flags=lanczos+accurate_rnd+full_chroma_int")
             elif _is_10bit_pix_fmt(clip["pix_fmt"]) and not _is_10bit_pix_fmt(anchor["pix_fmt"]):
                 vf_parts.append("scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed")
+            sp_filter = _setparams_filter(anchor_color)
+            if sp_filter:
+                vf_parts.append(sp_filter)
             vf_parts.append(f"format={anchor['pix_fmt']}")
-            cmd = ["-i", str(clip["source"])]
+            if chosen_route.video_filter:
+                vf_parts.append(chosen_route.video_filter.lstrip(","))
+            cmd = [*chosen_route.input_args, "-i", str(clip["source"])]
             if any_audio and not clip["has_audio"]:
                 cmd += ["-f", "lavfi", "-i", f"anullsrc=r={target_sr}:cl={target_layout}"]
             cmd += ["-map", "0:v:0", "-vf", ",".join(vf_parts)]
@@ -1735,12 +1855,11 @@ def concat(args):
                 cmd += ["-r", fps_str, "-fps_mode", "cfr"]
             else:
                 cmd += ["-fps_mode", "passthrough"]
-            cmd += ["-c:v", "libx264", *codec_opts, "-pix_fmt", anchor["pix_fmt"]]
-            if anchor["profile"] in {"baseline", "main", "high", "high10"}:
+            cmd += [*v_out_args]
+            if anchor_codec == "h264" and anchor["profile"] in {"baseline", "main", "high", "high10"} and "-profile:v" not in v_out_args:
                 cmd += ["-profile:v", anchor["profile"]]
-            if anchor["level"]:
+            if anchor_codec == "h264" and anchor["level"] and "-level:v" not in v_out_args:
                 cmd += ["-level:v", anchor["level"]]
-            cmd += ["-threads", str(cpu_threads())]
             if anchor["timescale"]:
                 cmd += ["-video_track_timescale", str(anchor["timescale"])]
             cmd += [*anchor_color]
@@ -1753,9 +1872,10 @@ def concat(args):
                     ):
                         cmd += ["-map", "0:a:0", "-c:a", "copy"]
                     else:
-                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "320k", "-ar", str(target_sr), "-ac", str(target_ch)]
+                        a_br = _smart_audio_bitrate(clip["source"], channels=target_ch, quality_mode=qmode)
+                        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", a_br, "-ar", str(target_sr), "-ac", str(target_ch)]
                 else:
-                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "320k", "-shortest"]
+                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
             else:
                 cmd += ["-an"]
             cmd += ["-movflags", "+faststart", str(norm_path)]
@@ -1776,12 +1896,12 @@ def concat(args):
         expected_frames = sum(prepared_frame_counts)
         joined = stage / "joined.mp4"
         join_method = "mp4_concat_copy"
-        _join_stream_copy(prepared_paths, joined, stage, annexb=False)
+        _join_stream_copy(prepared_paths, joined, stage, annexb=False, codec_name=anchor_codec)
         ok, decoded_frames, decoded_shape = _verify_decoded_video(joined, expected_frames, expected_shape)
-        if not ok and anchor["codec_name"] == "h264":
-            # In-band Annex-B SPS/PPS join resolves differing H.264 PPS IDs with ZERO pixel re-encoding of anchor!
+        if not ok and anchor_codec in {"h264", "hevc"}:
+            # In-band Annex-B VPS/SPS/PPS join resolves differing parameter-set IDs with ZERO pixel re-encoding of anchor!
             joined_ts = stage / "joined-annexb.mp4"
-            _join_stream_copy(prepared_paths, joined_ts, stage, annexb=True)
+            _join_stream_copy(prepared_paths, joined_ts, stage, annexb=True, codec_name=anchor_codec)
             ok2, decoded_frames2, decoded_shape2 = _verify_decoded_video(joined_ts, expected_frames, expected_shape)
             if ok2 or decoded_frames2 > decoded_frames:
                 joined = joined_ts
@@ -1794,17 +1914,17 @@ def concat(args):
             )
         joined.replace(target)
 
-    qmode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
     mode = "stream_copy" if reencoded_count == 0 else "minimal_reencode"
     qrep = build_quality_report(
         anchor["bit_rate"], target, quality_mode=qmode,
-        encoder="copy" if reencoded_count == 0 else "libx264",
-        route_id="stream_copy" if reencoded_count == 0 else "libx264",
+        encoder="copy" if reencoded_count == 0 else used_encoder,
+        route_id="stream_copy" if reencoded_count == 0 else used_encoder,
         stream_copied=(reencoded_count == 0), color_tags=anchor_color,
     )
     return {
         "output": str(target),
         "mode": mode,
+        "codec": anchor_codec,
         "quality_mode": qmode,
         "join_method": join_method,
         "anchor_index": anchor_index,
@@ -1855,8 +1975,244 @@ def _count_rendered_frames(path):
         return count, (stream.codec_context.width, stream.codec_context.height)
 
 
+def _probe_source_keyframes(source):
+    """Return (codec_name, nb_frames, timescale, keyframe_indices, unit, pts_list) via PyAV packet demux."""
+    try:
+        import av
+    except ImportError:
+        return None
+    with av.open(str(source)) as container:
+        if not container.streams.video:
+            return None
+        vstream = container.streams.video[0]
+        cname = vstream.codec_context.name
+        if cname not in {"h264", "hevc"}:
+            return None
+        unit = vstream.time_base
+        if not unit or unit <= 0:
+            return None
+        timescale = int(unit.denominator) if unit.numerator == 1 else None
+        pkt_rows = []
+        for pkt in container.demux(vstream):
+            if pkt.dts is None or pkt.pts is None:
+                continue
+            pkt_rows.append((int(pkt.pts), bool(pkt.is_keyframe)))
+    if len(pkt_rows) < 2:
+        return None
+    pkt_rows.sort(key=lambda item: item[0])
+    pts = [row[0] for row in pkt_rows]
+    # Reject duplicate presentation timestamps (ambiguous frame mapping).
+    if any(pts[i] <= pts[i - 1] for i in range(1, len(pts))):
+        return None
+    keyframes = [idx for idx, (_, is_kf) in enumerate(pkt_rows) if is_kf]
+    if not keyframes:
+        return None
+    return cname, len(pts), timescale, keyframes, unit, pts
+
+
+def _try_smart_cut_assemble(
+    clips, *, probes, shape, fps_expr, expected_duration, total_frames,
+    audio_path, color, route, faststart, quality_mode, stage,
+):
+    """Stream-copy untouched full GOPs and re-encode ONLY non-keyframe partial GOP edges, verified frame-exact."""
+    source_info = {}
+    common_codec = None
+    common_pix = None
+    common_timescale = None
+    for clip in clips:
+        src = clip["source"]
+        if src not in source_info:
+            videos = [
+                s for s in probes[src]["streams"]
+                if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+            ]
+            vinfo = videos[clip["video_stream"]]
+            if vinfo.get("is_vfr"):
+                return None
+            kf_data = _probe_source_keyframes(src)
+            if kf_data is None:
+                return None
+            cname, nb_frames, timescale, kfs, unit, pts = kf_data
+            if common_codec is None:
+                common_codec = cname
+                common_pix = vinfo.get("pix_fmt") or "yuv420p"
+                common_timescale = timescale
+            elif cname != common_codec or (vinfo.get("pix_fmt") or "yuv420p") != common_pix:
+                return None
+            source_info[src] = {
+                "codec": cname,
+                "nb_frames": nb_frames,
+                "timescale": timescale,
+                "keyframes": kfs,
+                "unit": unit,
+                "pts": pts,
+                "video_stream": clip["video_stream"],
+            }
+
+    if common_codec not in {"hevc", "h264"}:
+        return None
+    # Ensure partial-GOP edge encoder matches the untouched stream codec!
+    edge_route = route
+    if edge_route.codec_family != common_codec:
+        edge_routes, _ = encoder_routes(
+            "auto", clips[0]["source"], "picture",
+            duration=3.0, quality_mode=quality_mode, codec=common_codec,
+        )
+        edge_route = edge_routes[0]
+
+    tag_args = ["-tag:v", "hvc1"] if common_codec == "hevc" else []
+    v_out_args = _with_x265_color_vui(edge_route.output_args, color)
+    sp_filter = _setparams_filter(color)
+    sp_prefix = f"{sp_filter}," if sp_filter else ""
+    parts = []
+    copied_frames = 0
+    reencoded_frames = 0
+
+    def render_edge(src, v_idx, f0, f1, out_path):
+        global_in, per_in = _split_route_input_args(edge_route.input_args)
+        vf = (
+            f"trim=start_frame={f0}:end_frame={f1},"
+            f"setpts=PTS-STARTPTS,fps={fps_expr},{sp_prefix}format={common_pix}"
+            + (f",{edge_route.video_filter.lstrip(',')}" if edge_route.video_filter else "")
+        )
+        cmd = [
+            "-abort_on", "empty_output", *global_in, *per_in, "-i", str(src),
+            "-map", f"0:v:{v_idx}", "-an", "-vf", vf,
+            "-r", fps_expr, "-fps_mode", "cfr",
+            *v_out_args, *color,
+            *(["-video_track_timescale", str(common_timescale)] if common_timescale else []),
+            str(out_path),
+        ]
+        transcode(cmd, stage)
+        cnt, _ = _count_rendered_frames(out_path)
+        return cnt == (f1 - f0)
+
+    def copy_gops(src, v_idx, k0, k1, info, out_path):
+        nb = info["nb_frames"]
+        pts = info["pts"]
+        unit = info["unit"]
+        if k0 == 0 and k1 == nb:
+            cmd = ["-i", str(src), "-map", f"0:v:{v_idx}", "-an", "-c:v", "copy", *tag_args, str(out_path)]
+        else:
+            # -noaccurate_seek snaps to the last IDR <= t0, so add +2ms epsilon to land cleanly on k0!
+            t0 = max(0.0, float((pts[k0] - pts[0]) * unit) + (0.002 if k0 > 0 else 0.0))
+            cmd = ["-noaccurate_seek", "-ss", f"{t0:.6f}", "-i", str(src), "-map", f"0:v:{v_idx}", "-an"]
+            if k1 < nb:
+                dur_s = float((pts[k1] - pts[k0]) * unit) - 0.002
+                if dur_s <= 0:
+                    return False
+                cmd += ["-t", f"{dur_s:.6f}"]
+            cmd += ["-c:v", "copy", *tag_args, str(out_path)]
+        transcode(cmd, stage)
+        cnt, _ = _count_rendered_frames(out_path)
+        return cnt == (k1 - k0)
+
+    for cidx, clip in enumerate(clips):
+        src = clip["source"]
+        info = source_info[src]
+        f0, f1 = clip["start_frame"], clip["end_frame"]
+        kfs = info["keyframes"]
+        nb = info["nb_frames"]
+        v_idx = clip["video_stream"]
+
+        # Partition [f0, f1) into [f0, k_start) edge + [k_start, k_end) stream copy + [k_end, f1) edge.
+        k_start = next((k for k in kfs if k >= f0), None)
+        k_end = nb if f1 == nb else next((k for k in reversed(kfs) if k <= f1), None)
+        can_copy_mid = (
+            k_start is not None and k_end is not None and k_end > k_start
+            and (k_end - k_start) >= 24
+        )
+        if not can_copy_mid:
+            edge_p = stage / f"sc-{cidx:03d}-full.mp4"
+            if not render_edge(src, v_idx, f0, f1, edge_p):
+                return None
+            parts.append(edge_p)
+            reencoded_frames += f1 - f0
+            continue
+
+        if f0 < k_start:
+            head_p = stage / f"sc-{cidx:03d}-head.mp4"
+            if not render_edge(src, v_idx, f0, k_start, head_p):
+                return None
+            parts.append(head_p)
+            reencoded_frames += k_start - f0
+
+        mid_p = stage / f"sc-{cidx:03d}-copy.mp4"
+        if not copy_gops(src, v_idx, k_start, k_end, info, mid_p):
+            return None
+        parts.append(mid_p)
+        copied_frames += k_end - k_start
+
+        if k_end < f1:
+            tail_p = stage / f"sc-{cidx:03d}-tail.mp4"
+            if not render_edge(src, v_idx, k_end, f1, tail_p):
+                return None
+            parts.append(tail_p)
+            reencoded_frames += f1 - k_end
+
+    # Only use Smart-Cut when it actually saved meaningful re-encoding work.
+    if copied_frames == 0:
+        return None
+
+    joined_video = stage / "sc-video.mp4"
+    if len(parts) == 1:
+        joined_video = parts[0]
+        join_method = "single_part_copy"
+    else:
+        join_method = "mp4_concat_copy"
+        _join_stream_copy(parts, joined_video, stage, annexb=False, codec_name=common_codec)
+        ok, dec_frames, dec_shape = _verify_decoded_video(joined_video, total_frames, shape)
+        if not ok:
+            joined_ts = stage / "sc-video-annexb.mp4"
+            _join_stream_copy(parts, joined_ts, stage, annexb=True, codec_name=common_codec)
+            ok2, dec_frames2, dec_shape2 = _verify_decoded_video(joined_ts, total_frames, shape)
+            if not ok2:
+                return None
+            joined_video = joined_ts
+            join_method = "annexb_ts_copy"
+        elif dec_frames != total_frames or dec_shape != shape:
+            return None
+
+    if len(parts) == 1:
+        ok, dec_frames, dec_shape = _verify_decoded_video(joined_video, total_frames, shape)
+        if not ok:
+            return None
+
+    out_ready = stage / "sc-final.mp4"
+    if audio_path is not None:
+        a_br = _smart_audio_bitrate(audio_path, quality_mode=quality_mode)
+        transcode(
+            [
+                "-i", str(joined_video), "-i", str(audio_path),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", *tag_args,
+                "-c:a", "aac", "-b:a", a_br, "-ar", "48000",
+                "-af", f"apad,atrim=duration={float(expected_duration):.9f}",
+                *(["-movflags", "+faststart"] if faststart else []),
+                str(out_ready),
+            ],
+            stage,
+        )
+    else:
+        if faststart:
+            transcode(["-i", str(joined_video), "-c", "copy", *tag_args, "-movflags", "+faststart", str(out_ready)], stage)
+        else:
+            shutil.copyfile(joined_video, out_ready)
+
+    return {
+        "result_path": out_ready,
+        "codec": common_codec,
+        "encoder": "copy" if reencoded_frames == 0 else edge_route.name,
+        "route_id": "stream_copy" if reencoded_frames == 0 else edge_route.id,
+        "join_method": join_method,
+        "copied_frames": copied_frames,
+        "reencoded_frames": reencoded_frames,
+        "copied_ratio": copied_frames / max(1, total_frames),
+    }
+
+
 def assemble(args):
-    """Join frame-exact SDR clip intervals in a native YUV420P FFmpeg filter graph."""
+    """Join frame-exact SDR clip intervals via GOP-boundary Smart-Cut (when lossless-eligible) or native YUV420P HEVC/H.264 filter graph."""
     from media_index import source_stamp
 
     plan_path = args.plan.resolve(strict=True)
@@ -1961,6 +2317,9 @@ def assemble(args):
     expected_duration = Fraction(total_frames, 1) / fps
     faststart = not getattr(args, "no_faststart", False)
     quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
+    explicit_codec = getattr(args, "codec", None)
+    req_codec = validate_codec(explicit_codec) if explicit_codec is not None else DEFAULT_CODEC
+    no_smart_cut = bool(getattr(args, "no_smart_cut", False))
     workload = "subtitle-export" if ass_path else "picture"
     routes, calibration = encoder_routes(
         args.encoder,
@@ -1971,6 +2330,7 @@ def assemble(args):
         media=primary_probe,
         faststart=faststart,
         quality_mode=quality_mode,
+        codec=req_codec,
     )
     color = _color_args(primary_video, default_hd_bt709=True)
     primary_bps = probe_source_bitrate_bps(primary_probe, clips[0]["source"], primary_video)
@@ -1988,92 +2348,127 @@ def assemble(args):
 
     ff_exe = ffmpeg()
     attempts = []
+    smart_cut_info = None
     with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
         stage = Path(stage_dir)
         if ass_path is not None:
             shutil.copyfile(ass_path, stage / "subtitle.ass")
         result = stage / "assembled.mp4"
-        for i, route in enumerate(routes):
-            preserve_10bit = "yuv420p10le" in route.output_args
-            target_fmt = "yuv420p10le" if preserve_10bit else "yuv420p"
-            dither = "scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed," if (any_10bit and not preserve_10bit) else ""
-            global_in, per_in = _split_route_input_args(route.input_args)
-            input_flags = [*global_in]
-            graph = []
-            for idx, clip in enumerate(clips):
-                input_flags.extend([*per_in, "-i", str(clip["source"])])
-                out_lbl = "joined" if len(clips) == 1 else f"v{idx}"
-                graph.append(
-                    f"[{idx}:v:{clip['video_stream']}]"
-                    f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
-                    f"setpts=PTS-STARTPTS,fps={fps_expr},{dither}format={target_fmt}[{out_lbl}]"
-                )
-            if len(clips) > 1:
-                inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
-                graph.append(f"{inputs_cat}concat=n={len(clips)}:v=1:a=0[joined]")
 
-            cur_lbl = "joined"
-            if ass_path is not None:
-                graph.append(subtitle_overlay_graph(cur_lbl, "subtitled", "subtitle.ass", ffmpeg_exe=ff_exe, tag="asm"))
-                cur_lbl = "subtitled"
-            if route.video_filter:
-                graph.append(f"[{cur_lbl}]{route.video_filter.lstrip(',')}[vout]")
-                cur_lbl = "vout"
-            v_map = f"[{cur_lbl}]"
-
-            audio_flags = ["-an"]
-            if audio_path is not None:
-                audio_idx = len(clips)
-                input_flags.extend(["-i", str(audio_path)])
-                audio_flags = [
-                    "-map",
-                    f"{audio_idx}:a:0",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "320k",
-                    "-ar",
-                    "48000",
-                    "-af",
-                    f"apad,atrim=duration={float(expected_duration):.9f}",
-                ]
-
+        # Layer 1 fast path: keyframe-boundary Smart-Cut + stream copy when no pixels are modified!
+        primary_src_codec = str(primary_video.get("codec_name") or "").lower()
+        codec_allows_smart_cut = (
+            explicit_codec is None
+            or explicit_codec == "auto"
+            or validate_codec(explicit_codec) == primary_src_codec
+        )
+        if not no_smart_cut and ass_path is None and args.fps is None and codec_allows_smart_cut:
             try:
-                transcode(
-                    [
-                        "-abort_on",
-                        "empty_output",
-                        *input_flags,
-                        "-filter_complex_threads",
-                        "4",
-                        "-filter_complex",
-                        ";".join(graph),
+                smart_cut_info = _try_smart_cut_assemble(
+                    clips,
+                    probes=probes,
+                    shape=shape,
+                    fps_expr=fps_expr,
+                    expected_duration=expected_duration,
+                    total_frames=total_frames,
+                    audio_path=audio_path,
+                    color=color,
+                    route=routes[0],
+                    faststart=faststart,
+                    quality_mode=quality_mode,
+                    stage=stage,
+                )
+            except (OSError, RuntimeError, ValueError):
+                smart_cut_info = None
+
+        if smart_cut_info is not None:
+            result = smart_cut_info["result_path"]
+            route = routes[0]
+        else:
+            sp_filter = _setparams_filter(color)
+            sp_prefix = f"{sp_filter}," if sp_filter else ""
+            for i, route in enumerate(routes):
+                preserve_10bit = "yuv420p10le" in route.output_args or "p010le" in route.output_args
+                target_fmt = "yuv420p10le" if preserve_10bit else "yuv420p"
+                dither = "scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed," if (any_10bit and not preserve_10bit) else ""
+                global_in, per_in = _split_route_input_args(route.input_args)
+                input_flags = [*global_in]
+                graph = []
+                for idx, clip in enumerate(clips):
+                    input_flags.extend([*per_in, "-i", str(clip["source"])])
+                    out_lbl = "joined" if len(clips) == 1 else f"v{idx}"
+                    graph.append(
+                        f"[{idx}:v:{clip['video_stream']}]"
+                        f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
+                        f"setpts=PTS-STARTPTS,fps={fps_expr},{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
+                    )
+                if len(clips) > 1:
+                    inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
+                    graph.append(f"{inputs_cat}concat=n={len(clips)}:v=1:a=0[joined]")
+
+                cur_lbl = "joined"
+                if ass_path is not None:
+                    graph.append(subtitle_overlay_graph(cur_lbl, "subtitled", "subtitle.ass", ffmpeg_exe=ff_exe, tag="asm", is_10bit=preserve_10bit))
+                    cur_lbl = "subtitled"
+                if route.video_filter:
+                    graph.append(f"[{cur_lbl}]{route.video_filter.lstrip(',')}[vout]")
+                    cur_lbl = "vout"
+                v_map = f"[{cur_lbl}]"
+
+                audio_flags = ["-an"]
+                if audio_path is not None:
+                    audio_idx = len(clips)
+                    input_flags.extend(["-i", str(audio_path)])
+                    a_br = _smart_audio_bitrate(audio_path, quality_mode=quality_mode)
+                    audio_flags = [
                         "-map",
-                        v_map,
-                        *audio_flags,
-                        "-r",
-                        fps_expr,
-                        "-fps_mode",
-                        "cfr",
-                        *route.output_args,
-                        *color,
-                        *(["-movflags", "+faststart"] if faststart else []),
-                        str(result),
-                    ],
-                    stage,
-                )
-                break
-            except RuntimeError as error:
-                if i == len(routes) - 1:
-                    raise
-                attempts.append(
-                    {
-                        "encoder": route.name,
-                        "route": route.id,
-                        "render_error": str(error),
-                    }
-                )
-                mark_route_failed(route, calibration, error)
+                        f"{audio_idx}:a:0",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        a_br,
+                        "-ar",
+                        "48000",
+                        "-af",
+                        f"apad,atrim=duration={float(expected_duration):.9f}",
+                    ]
+
+                try:
+                    transcode(
+                        [
+                            "-abort_on",
+                            "empty_output",
+                            *input_flags,
+                            "-filter_complex_threads",
+                            "4",
+                            "-filter_complex",
+                            ";".join(graph),
+                            "-map",
+                            v_map,
+                            *audio_flags,
+                            "-r",
+                            fps_expr,
+                            "-fps_mode",
+                            "cfr",
+                            *_with_x265_color_vui(route.output_args, color),
+                            *color,
+                            *(["-movflags", "+faststart"] if faststart else []),
+                            str(result),
+                        ],
+                        stage,
+                    )
+                    break
+                except RuntimeError as error:
+                    if i == len(routes) - 1:
+                        raise
+                    attempts.append(
+                        {
+                            "encoder": route.name,
+                            "route": route.id,
+                            "render_error": str(error),
+                        }
+                    )
+                    mark_route_failed(route, calibration, error)
 
         verify_inputs()
         observed_frames, observed_shape = _count_rendered_frames(result)
@@ -2089,13 +2484,19 @@ def assemble(args):
                 raise ValueError("Assembled output is missing the requested audio stream")
         result.replace(target)
 
+    used_encoder = smart_cut_info["encoder"] if smart_cut_info else route.name
+    used_route_id = smart_cut_info["route_id"] if smart_cut_info else route.id
     qrep = build_quality_report(
-        primary_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
-        calibration=calibration, color_tags=color,
+        primary_bps, target, quality_mode=quality_mode, encoder=used_encoder, route_id=used_route_id,
+        calibration=calibration,
+        stream_copied=(smart_cut_info is not None and smart_cut_info["reencoded_frames"] == 0),
+        color_tags=color,
+        smart_cut_copied_ratio=(smart_cut_info["copied_ratio"] if smart_cut_info else None),
     )
     return {
         "output": str(target),
-        "pipeline": "native_yuv420p_filter_complex",
+        "pipeline": "smart_cut_gop_copy" if smart_cut_info else "native_yuv420p_filter_complex",
+        "codec": smart_cut_info["codec"] if smart_cut_info else route.codec_family,
         "quality_mode": quality_mode,
         "clips": len(clips),
         "total_frames": total_frames,
@@ -2103,8 +2504,16 @@ def assemble(args):
         "duration_seconds": float(expected_duration),
         "width": shape[0],
         "height": shape[1],
-        "encoder": route.name,
-        "route": route.id,
+        "encoder": used_encoder,
+        "route": used_route_id,
+        **({
+            "smart_cut": {
+                "join_method": smart_cut_info["join_method"],
+                "copied_frames": smart_cut_info["copied_frames"],
+                "reencoded_frames": smart_cut_info["reencoded_frames"],
+                "copied_ratio": round(smart_cut_info["copied_ratio"], 4),
+            }
+        } if smart_cut_info else {}),
         "audio": "aac" if audio_path is not None else "none",
         "subtitles": str(ass_path) if ass_path is not None else None,
         "attempts": attempts,
@@ -2124,6 +2533,7 @@ def remux(args):
     if not videos or any(not stream.get("duration") for stream in videos):
         raise ValueError("Could not determine the picture duration for this remux")
     duration = max(float(stream["duration"]) for stream in videos)
+    a_br = _smart_audio_bitrate(sources[1])
     with tempfile.TemporaryDirectory(dir=target.parent) as stage:
         ready = Path(stage) / "delivery.mp4"
         # Keep subtitles/chapters and all video packets. Fill a shorter final mix with silence.
@@ -2148,7 +2558,7 @@ def remux(args):
                 "-c:a",
                 "aac",
                 "-b:a",
-                "320k",
+                a_br,
                 "-af",
                 f"apad,atrim=duration={duration}",
                 "-movflags",
@@ -2205,8 +2615,9 @@ def main():
     thumbnails.add_argument("directory", type=Path)
     thumbnails.add_argument("--count", type=int, default=12)
     thumbnails.add_argument("--width", type=int, default=320)
+    cli_encoders = ["auto", *(name for name in ENCODERS if name not in {"h264_vaapi", "hevc_vaapi"})]
     render = subs.add_parser(
-        "segment", help="render a silent H.264 SDR picture segment"
+        "segment", help="render a silent HEVC/H.264 SDR picture segment"
     )
     render.add_argument("source", type=Path)
     render.add_argument("output", type=Path)
@@ -2221,15 +2632,21 @@ def main():
         help="per-project cache directory for clean picture segments",
     )
     render.add_argument(
+        "--codec",
+        choices=list(CODECS),
+        default=DEFAULT_CODEC,
+        help="hevc (default hvc1), h264, or auto (follow source codec)",
+    )
+    render.add_argument(
         "--encoder",
-        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        choices=cli_encoders,
         default="auto",
     )
     render.add_argument(
         "--quality-mode",
         choices=list(QUALITY_MODES),
         default=DEFAULT_QUALITY_MODE,
-        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
+        help="high (default source-aware visually lossless), master (archival / 10-bit), or balanced",
     )
     render.add_argument(
         "--no-faststart",
@@ -2237,13 +2654,18 @@ def main():
         help="skip relocating MP4 metadata for a local intermediate segment",
     )
     proxy_parser = subs.add_parser(
-        "proxy", help="create a small H.264 SDR viewing copy"
+        "proxy", help="create a small SDR viewing copy"
     )
     proxy_parser.add_argument("source", type=Path)
     proxy_parser.add_argument("output", type=Path)
     proxy_parser.add_argument(
+        "--codec",
+        choices=list(CODECS),
+        default="h264",
+    )
+    proxy_parser.add_argument(
         "--encoder",
-        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        choices=cli_encoders,
         default="auto",
     )
     for command in (inspect, render):
@@ -2269,7 +2691,7 @@ def main():
     mux.add_argument("output", type=Path)
     join = subs.add_parser(
         "assemble",
-        help="join frame-exact SDR clip intervals in a native YUV420P filter graph",
+        help="join frame-exact SDR clip intervals via GOP-boundary Smart-Cut or native YUV420P HEVC/H.264 filter graph",
     )
     join.add_argument("plan", type=Path, help="JSON list or {\"clips\": [...]} of {source, start_frame, end_frame}")
     join.add_argument("output", type=Path)
@@ -2277,15 +2699,26 @@ def main():
     join.add_argument("--ass", type=Path, help="optional ASS/SSA subtitles burned at 2x supersampling")
     join.add_argument("--fps", help="override output frame rate, e.g. 24 or 24000/1001")
     join.add_argument(
+        "--codec",
+        choices=list(CODECS),
+        default=None,
+        help="hevc (default hvc1), h264, or auto (follow source codec); omit to allow Smart-Cut stream copy",
+    )
+    join.add_argument(
+        "--no-smart-cut",
+        action="store_true",
+        help="force full filter-graph re-encode instead of GOP-boundary Smart-Cut",
+    )
+    join.add_argument(
         "--encoder",
-        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        choices=cli_encoders,
         default="auto",
     )
     join.add_argument(
         "--quality-mode",
         choices=list(QUALITY_MODES),
         default=DEFAULT_QUALITY_MODE,
-        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
+        help="high (default source-aware visually lossless), master (archival / 10-bit), or balanced",
     )
     join.add_argument(
         "--no-faststart",
@@ -2294,21 +2727,21 @@ def main():
     )
     smart_cat = subs.add_parser(
         "concat",
-        help="join local MP4 clips with stream copy when compatible or minimal single-clip re-encode on SPS/PPS/color mismatch",
+        help="join local MP4 clips (HEVC or H.264) with stream copy when compatible or minimal single-clip re-encode",
     )
     smart_cat.add_argument("output", type=Path)
     smart_cat.add_argument("sources", nargs="+", type=Path)
     smart_cat.add_argument("--anchor", type=int, help="0-based clip index to keep as untouched anchor spec")
     smart_cat.add_argument(
         "--encoder",
-        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        choices=cli_encoders,
         default="auto",
     )
     smart_cat.add_argument(
         "--quality-mode",
         choices=list(QUALITY_MODES),
         default=DEFAULT_QUALITY_MODE,
-        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
+        help="high (default source-aware visually lossless), master (archival / 10-bit), or balanced",
     )
     args = parser.parse_args()
     try:

@@ -191,6 +191,144 @@ class LocalExportQualityTests(unittest.TestCase):
         self.assertGreaterEqual(max_k, 28000)
         self.assertEqual(buf_k, max_k * 2)
 
+    def test_pareto_calibration_rejects_bloated_hw_and_prefers_balanced_efficiency(self):
+        import media_acceleration as ma
+
+        # 1. Verify Pareto ranking prefers smaller/cleaner route over marginally faster bloated route
+        rows = [
+            {"id": "hw_fast_big", "name": "hevc_amf", "seconds": 1.0, "bytes": 1_800_000, "psnr": 46.5},
+            {"id": "hw_nvenc", "name": "hevc_nvenc", "seconds": 1.4, "bytes": 1_050_000, "psnr": 47.8},
+            {"id": "libx265", "name": "libx265", "seconds": 3.5, "bytes": 1_000_000, "psnr": 48.0},
+        ]
+        ranked = ma._pareto_rank_rows(rows)
+        self.assertEqual(ranked[0]["id"], "hw_nvenc")
+
+        # 2. Verify live _measure anti-bloat gate rejects a hardware route >1.45x CPU baseline size
+        src = self._make_hd_source("bloat_src.mp4", size="320x180", duration="0.8")
+        cpu_route = ma.EncoderRoute("libx264", (), ("-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p"))
+        # Disguised bloated hardware route using CRF 6 (~3x larger than CPU CRF 22!)
+        bloated_hw = ma.EncoderRoute("h264_amf", (), ("-c:v", "libx264", "-preset", "ultrafast", "-crf", "6", "-pix_fmt", "yuv420p"))
+        stream = {"index": 0, "width": 320, "height": 180, "codec_name": "h264", "pix_fmt": "yuv420p"}
+        with (
+            patch.dict(os.environ, {"MINIMAX_MEDIA_CACHE": str(self.root / "bloat_cache")}),
+            patch.object(ma, "_advertised", return_value={"libx264", "h264_amf"}),
+        ):
+            selected, profile = ma.calibrated_routes(
+                FFMPEG, src, [cpu_route, bloated_hw], stream, "picture", 1, 0.0, 0.8, quality_mode="high",
+            )
+        self.assertEqual(profile["schema"], ma.SCHEMA)
+        self.assertEqual(selected[0].name, "libx264")
+        rejected = [r for r in profile["results"] if r["name"] == "h264_amf"][0]
+        self.assertTrue(rejected.get("quality_rejected"))
+        self.assertTrue(any("size_bloat" in reason for reason in rejected.get("rejection_reasons", [])))
+
+    def test_cpu_only_cloud_skips_hw_calibration_and_adapts_x265_preset(self):
+        import media_acceleration as ma
+
+        with patch.dict(os.environ, {"MINIMAX_FORCE_CPU_ONLY": "1"}):
+            self.assertFalse(ma.has_usable_gpu_device())
+            routes_small_vm = ma.build_routes(
+                "auto", "picture", ma.HIGH_QUALITY_OPTIONS, 4,
+                codec="hevc", source_bitrate_bps=1_200_000, width=1280, height=720, fps=24.0, quality_mode="high",
+            )
+            self.assertEqual([r.name for r in routes_small_vm], ["libx265"])
+            out_args = list(routes_small_vm[0].output_args)
+            self.assertEqual(out_args[out_args.index("-preset") + 1], "fast")
+            self.assertEqual(out_args[out_args.index("-crf") + 1], "20")
+            self.assertIn("hvc1", out_args)
+            self.assertIn("pools=4", out_args[out_args.index("-x265-params") + 1])
+
+            # High-core workstation keeps medium preset for extra PSNR/VMAF
+            routes_big_vm = ma.build_routes(
+                "auto", "picture", ma.HIGH_QUALITY_OPTIONS, 16,
+                codec="hevc", source_bitrate_bps=1_200_000, width=1280, height=720, fps=24.0, quality_mode="high",
+            )
+            big_args = list(routes_big_vm[0].output_args)
+            self.assertEqual(big_args[big_args.index("-preset") + 1], "medium")
+            self.assertIn("pools=16", big_args[big_args.index("-x265-params") + 1])
+
+    def test_hevc_default_untagged_color_preservation_and_smart_cut_stream_copy(self):
+        # Create two 3s (72f) 320x180 HEVC hvc1 sources with explicit keyframes at [0, 24, 48] and untagged color_space=2
+        s1 = self.root / "hevc_s1.mp4"
+        s2 = self.root / "hevc_s2.mp4"
+        for idx, dst in enumerate((s1, s2)):
+            self._ff(
+                "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24:duration=3.0",
+                "-f", "lavfi", "-i", f"sine=f={440 + idx * 110}:r=48000:d=3.0",
+                "-c:v", "libx265", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-tag:v", "hvc1", "-x265-params", "open-gop=0:keyint=24:min-keyint=24:log-level=error",
+                "-c:a", "aac", "-b:a", "128k", dst,
+            )
+
+        # 1. Verify HEVC concat stream copy keeps hvc1 and exact 144 frames
+        cat_out = self.root / "cat_hevc.mp4"
+        p_cat = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "fast_media.py"), "concat", str(cat_out), str(s1), str(s2)],
+            env={**os.environ, "FFMPEG_BINARY": FFMPEG},
+            capture_output=True, encoding="utf8", timeout=45,
+        )
+        self.assertEqual(p_cat.returncode, 0, p_cat.stderr)
+        cat_rep = json.loads(p_cat.stdout)
+        self.assertEqual(cat_rep["codec"], "hevc")
+        self.assertEqual(cat_rep["mode"], "stream_copy")
+        self.assertEqual(cat_rep["total_frames"], 144)
+
+        # 2. Verify Smart-Cut assemble on non-keyframe start (f10..72 = 62f) + full s2 (0..72 = 72f) -> 134f exact!
+        plan = self.root / "sc_plan.json"
+        plan.write_text(json.dumps({"clips": [
+            {"source": str(s1), "start_frame": 10, "end_frame": 72},
+            {"source": str(s2), "start_frame": 0, "end_frame": 72},
+        ]}), encoding="utf8")
+        sc_out = self.root / "sc_out.mp4"
+        p_sc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "fast_media.py"), "assemble", str(plan), str(sc_out), "--encoder", "libx265"],
+            env={**os.environ, "FFMPEG_BINARY": FFMPEG},
+            capture_output=True, encoding="utf8", timeout=60,
+        )
+        self.assertEqual(p_sc.returncode, 0, p_sc.stderr)
+        sc_rep = json.loads(p_sc.stdout)
+        self.assertEqual(sc_rep["pipeline"], "smart_cut_gop_copy")
+        self.assertEqual(sc_rep["codec"], "hevc")
+        self.assertEqual(sc_rep["total_frames"], 134)
+        self.assertGreaterEqual(sc_rep["smart_cut"]["copied_frames"], 120)
+
+        # 3. Verify full filter-graph assemble on untagged source produces ZERO BT.601->BT.709 meanY luma crush!
+        full_out = self.root / "full_hevc.mp4"
+        p_full = subprocess.run(
+            [
+                sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "fast_media.py"),
+                "assemble", str(plan), str(full_out), "--no-smart-cut", "--encoder", "libx265",
+            ],
+            env={**os.environ, "FFMPEG_BINARY": FFMPEG},
+            capture_output=True, encoding="utf8", timeout=60,
+        )
+        self.assertEqual(p_full.returncode, 0, p_full.stderr)
+        full_rep = json.loads(p_full.stdout)
+        self.assertEqual(full_rep["codec"], "hevc")
+        self.assertEqual(full_rep["total_frames"], 134)
+        if av is not None:
+            import numpy as np
+            with av.open(str(s1)) as c1, av.open(str(full_out)) as c2:
+                f_src = [f for i, f in enumerate(c1.decode(video=0)) if i == 10][0]
+                f_out = next(c2.decode(video=0))
+                y_src = float(f_src.to_ndarray()[:180, :320].mean())
+                y_out = float(f_out.to_ndarray()[:180, :320].mean())
+                self.assertLess(abs(y_out - y_src), 0.6, f"Unexpected luma shift: src={y_src:.2f} out={y_out:.2f}")
+
+    def test_assemble_edit_video_mcp_registration(self):
+        import tool_registry
+
+        self.assertIn("assemble_edit_video", tool_registry.TOOLS)
+        _, schema = tool_registry.TOOLS["assemble_edit_video"]
+        self.assertTrue(tool_registry.valid_arguments(schema, {"output": "/tmp/out.mp4", "clips": [{"source": "/tmp/a.mp4", "start_frame": 0, "end_frame": 24}]}))
+
+    def test_calibration_sample_graph_preserves_ffmpeg7_framerate(self):
+        import media_acceleration
+
+        graph = media_acceleration._build_sample_graph(0, "picture", ffmpeg_exe="ffmpeg", has_overlay=False)
+        self.assertNotIn("setpts=PTS-STARTPTS", graph)
+        self.assertIn("setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709", graph)
+
 
 if __name__ == "__main__":
     unittest.main()

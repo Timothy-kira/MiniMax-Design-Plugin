@@ -7,34 +7,46 @@ import os
 from pathlib import Path
 import shutil
 
-from fast_media import build_quality_report, call, ffmpeg, metadata
-from media_acceleration import DEFAULT_QUALITY_MODE, adapt_codec_options, probe_source_bitrate_bps, validate_quality_mode
+from fast_media import _smart_audio_bitrate, _with_x265_color_vui, build_quality_report, call, encoder_routes, ffmpeg, metadata
+from media_acceleration import DEFAULT_CODEC, DEFAULT_QUALITY_MODE, adapt_codec_options, probe_source_bitrate_bps, resolve_codec, validate_quality_mode
 from media_index import digest
 
 FPS = 24
 FRAME_TICK = Fraction(1, FPS)
 PICTURE_CODEC = ("-c:v", "libx264", "-preset", "medium", "-crf", "14")
 COLOR_TAGS = ("-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709")
+SETPARAMS_BT709 = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
 
 
-def picture_codec_args(sources, *, width=None, height=None, quality_mode=DEFAULT_QUALITY_MODE):
-    """Select faithful studio libx264 flags preserving crisp visual quality without tight VBV choking."""
+def picture_codec_route(sources, *, width=None, height=None, quality_mode=DEFAULT_QUALITY_MODE, codec=DEFAULT_CODEC, encoder="auto"):
+    """Select calibrated HEVC/H.264 route preserving visual quality without VBV choking or bitrate bloat."""
     mode = validate_quality_mode(quality_mode)
-    bitrates = []
-    for item in sources:
+    primary = Path(sources[0]) if sources else None
+    src_meta = None
+    src_codec = None
+    if primary is not None:
         try:
-            path = Path(item)
-            bps = probe_source_bitrate_bps(metadata(path), path)
-            if bps:
-                bitrates.append(bps)
+            src_meta = metadata(primary)
+            v = next((s for s in src_meta.get("streams") or [] if s.get("codec_type") == "video"), None)
+            if v:
+                src_codec = v.get("codec_name")
         except (OSError, RuntimeError, ValueError):
-            continue
-    max_bps = max(bitrates) if bitrates else None
-    opts = adapt_codec_options(
-        "libx264", list(PICTURE_CODEC[2:]), "picture",
-        source_bitrate_bps=max_bps, width=width, height=height, quality_mode=mode,
+            src_meta = None
+    resolved = resolve_codec(codec, requested_encoder=encoder, source_codec=src_codec, width=width, height=height)
+    routes, calibration = encoder_routes(
+        encoder, primary, "picture", media=src_meta, quality_mode=mode, codec=resolved,
     )
-    return ("-c:v", "libx264", *opts, *COLOR_TAGS)
+    route = routes[0]
+    out_args = _with_x265_color_vui(route.output_args, COLOR_TAGS[2:])
+    return route, (*out_args, *COLOR_TAGS[2:]), calibration
+
+
+def picture_codec_args(sources, *, width=None, height=None, quality_mode=DEFAULT_QUALITY_MODE, codec=DEFAULT_CODEC, encoder="auto"):
+    """Select faithful studio codec flags preserving crisp visual quality without tight VBV choking."""
+    _, args, _ = picture_codec_route(
+        sources, width=width, height=height, quality_mode=quality_mode, codec=codec, encoder=encoder,
+    )
+    return args
 
 
 def _ffprobe():
@@ -186,7 +198,7 @@ def _verify_trim_audio(source, rendered, overlap):
         raise ValueError("H3 trim did not preserve the planned audio timestamps")
 
 
-def trim_segment(segment, output):
+def trim_segment(segment, output, *, codec=DEFAULT_CODEC, encoder="auto", quality_mode=DEFAULT_QUALITY_MODE):
     source = Path(segment["source"]).resolve(strict=True)
     target = Path(output).absolute()
     if target.suffix.lower() != ".mp4" or target.exists() or target.is_symlink():
@@ -201,14 +213,22 @@ def trim_segment(segment, output):
     overlap = _audio_overlap(source_probe, start, end)
     audio = ["-an"]
     if overlap is not None:
-        audio_bitrate = "192k" if source_probe["channels"] == 1 else "320k"
+        audio_bitrate = _smart_audio_bitrate(source, channels=source_probe["channels"], quality_mode=quality_mode)
         audio = ["-map", "0:a:0", "-af", audio_filter(source_probe, 0, wanted)
                  + f",aresample={source_probe['sample_rate']}:first_pts=0", "-c:a", "aac", "-b:a", audio_bitrate]
+    route, v_args, calibration = picture_codec_route(
+        [source], width=source_probe["width"], height=source_probe["height"],
+        quality_mode=quality_mode, codec=codec, encoder=encoder,
+    )
+    # Restore exact 24fps link framerate after setpts so FFmpeg 7 HEVC/VBV rate control never falls back to 1/time_base.
+    vf = f"trim=end_frame={wanted},setpts=PTS-STARTPTS,fps={FPS},{SETPARAMS_BT709}"
+    if route.video_filter:
+        vf += f",{route.video_filter.lstrip(',')}"
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror",
-        "-copyts", "-i", str(source), "-map", "0:v:0", "-vf",
-        f"trim=end_frame={wanted},setpts=PTS-STARTPTS", "-fps_mode", "passthrough",
-        *picture_codec_args([source], width=source_probe["width"], height=source_probe["height"]),
+        "-copyts", *route.input_args, "-i", str(source), "-map", "0:v:0", "-vf", vf,
+        "-r", str(FPS), "-fps_mode", "cfr",
+        *v_args,
         *audio, "-movflags", "+faststart", str(target),
     ])
     rendered = probe_video(target)
@@ -219,8 +239,8 @@ def trim_segment(segment, output):
     _verify_trim_audio(source_probe, rendered, overlap)
     src_bps = probe_source_bitrate_bps(metadata(source), source)
     qrep = build_quality_report(
-        src_bps, target, quality_mode=DEFAULT_QUALITY_MODE, encoder="libx264", route_id="libx264",
-        color_tags=list(COLOR_TAGS[2:]),
+        src_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+        calibration=calibration, color_tags=list(COLOR_TAGS[2:]),
     )
     return {**media_receipt(target, rendered), "source_frames": expected, "trimmed_frames": expected - wanted,
             "audio_silence_prefix_seconds": float(overlap[0]) if overlap is not None else None,

@@ -6,19 +6,21 @@ import math
 from pathlib import Path
 import sys
 
-from fast_media import build_quality_report, call, ffmpeg, metadata
+from fast_media import _smart_audio_bitrate, _split_route_input_args, build_quality_report, call, ffmpeg, metadata
 from h3_edit_trim import (
     COLOR_TAGS,
     FPS,
     FRAME_TICK,
     PICTURE_CODEC,
+    SETPARAMS_BT709,
     audio_filter,
     media_receipt,
     picture_codec_args,
+    picture_codec_route,
     probe_video,
     video_interval,
 )
-from media_acceleration import DEFAULT_QUALITY_MODE, probe_source_bitrate_bps
+from media_acceleration import DEFAULT_CODEC, DEFAULT_QUALITY_MODE, probe_source_bitrate_bps
 
 
 AUDIO_RATE = 48000
@@ -254,7 +256,8 @@ def measure_audio_seams(output, joins, total_frames, channels):
         }
 
 
-def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=False):
+def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=False,
+                    codec=DEFAULT_CODEC, encoder="auto", quality_mode=DEFAULT_QUALITY_MODE):
     """Render a single take directly from its original downloads into a fresh staging file."""
     if len(segments) < 2 or len({segment["take"] for segment in segments}) != 1:
         raise ValueError("Join at least two ordered H3 segments of the same take")
@@ -304,20 +307,26 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
         frames += end - start
 
     count = len(segments)
+    route, v_args, calibration = picture_codec_route(
+        [segment["source"] for segment in segments], width=shape[0], height=shape[1],
+        quality_mode=quality_mode, codec=codec, encoder=encoder,
+    )
+    pic_tail = f",{SETPARAMS_BT709}" + (f",{route.video_filter.lstrip(',')}" if route.video_filter else "")
     filters.append("".join(f"[v{i}]" for i in range(count))
-                   + f"concat=n={count}:v=1:a=0,settb=expr=1/{FPS},setpts=N[picture]")
+                   + f"concat=n={count}:v=1:a=0,settb=expr=1/{FPS},setpts=N{pic_tail}[picture]")
     audio_args = ["-an"]
     if channels:
         filters.append("".join(f"[a{i}]" for i in range(count))
                        + f"concat=n={count}:v=0:a=1,asetnsamples=n=1024:p=0,asetpts=N/SR/TB[sound]")
-        audio_bitrate = "192k" if channels == 1 else "320k"
+        audio_bitrate = _smart_audio_bitrate(segments[0]["source"], channels=channels, quality_mode=quality_mode)
         audio_args = ["-map", "[sound]", "-c:a", "aac", "-b:a", audio_bitrate, "-ar", str(AUDIO_RATE), "-ac", str(channels)]
-    inputs = [value for segment in segments for value in ("-i", str(segment["source"]))]
+    global_in, per_in = _split_route_input_args(route.input_args)
+    inputs = [*global_in, *[value for segment in segments for value in (*per_in, "-i", str(segment["source"]))]]
     call([
         ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-xerror", "-copyts", *inputs,
         "-filter_complex_threads", "4", "-filter_complex", ";".join(filters), "-map", "[picture]",
         "-r", str(FPS), "-fps_mode", "cfr",
-        *picture_codec_args([segment["source"] for segment in segments], width=shape[0], height=shape[1]),
+        *v_args,
         *audio_args, "-movflags", "+faststart", str(output),
     ])
     observed = probe_video(output)
@@ -339,8 +348,8 @@ def concat_segments(segments, output, *, crossfade_ms=None, preserve_duration=Fa
     ]
     qrep = build_quality_report(
         max(src_bitrates) if src_bitrates else None, output,
-        quality_mode=DEFAULT_QUALITY_MODE, encoder="libx264", route_id="libx264",
-        color_tags=list(COLOR_TAGS[2:]),
+        quality_mode=quality_mode, encoder=route.name, route_id=route.id,
+        calibration=calibration, color_tags=list(COLOR_TAGS[2:]),
     )
     return {**media_receipt(output, observed), "segments": spans, "seams": joins,
             "audio": {"mode": "source_with_verified_handles" if crossfades else "source", "sample_rate": observed["sample_rate"]},

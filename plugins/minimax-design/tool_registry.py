@@ -59,6 +59,7 @@ H3_SCHEDULER_ENUM = [
 ]
 COMPONENT_KIND_ENUM = ["weight", "custom_node", "workflow", "engine"]
 QUALITY_MODE_ENUM = ["high", "master", "balanced"]
+VIDEO_CODEC_ENUM = ["hevc", "h264", "auto"]
 
 
 def mapping(value):
@@ -220,13 +221,17 @@ expose("authorize_video_watch", lazy("colab_workflow", "authorize_video_watch", 
         "workspace": STR, "interval_seconds": INT, "deadline_seconds": INT, "stalled_seconds": INT},
        ["job_id", "watch_id", "thread_id", "phases", "user_request", "authorization_source"])
 expose("trim_segment_to_edit_frames", lazy("h3_posts", "trim_segment_to_edit_frames", "edit"),
-       "Render one exact H3 segment from its verified original and frozen edit_frames into a new MP4 with a local edit receipt.",
-       {"job_id": STR, "segment_id": STR, "take": INT, "output": STR}, ["job_id", "segment_id", "output"])
+       "Render one exact H3 segment from its verified original and frozen edit_frames into a new MP4 (default HEVC hvc1 with source-aware high quality) with a local edit receipt.",
+       {"job_id": STR, "segment_id": STR, "take": INT, "output": STR,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM}, "encoder": STR,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}}, ["job_id", "segment_id", "output"])
 expose("concat_segments", lazy("h3_posts", "concat_segments", "edit"),
-       "Join verified originals from one H3 take in frozen or explicitly supplied order. Automatically trims anchored "
+       "Join verified originals from one H3 take in frozen or explicitly supplied order (default HEVC hvc1 with Pareto hardware acceleration). Automatically trims anchored "
        "AV-overlap prefix frames and applies a 25ms sample-aligned audio crossfade across overlap seams (override via crossfade_ms). "
        "Returns exact edits, audio checks and seam measurements.",
-       {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT}, ["job_id", "output"])
+       {"job_id": STR, "output": STR, "take": INT, "order": TEXT_LIST, "crossfade_ms": INT,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM}, "encoder": STR,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}}, ["job_id", "output"])
 expose("cancel_video", lazy("controller", "cancel_video", "colab"),
        "Cancel one owned run. By default (keep_runtime=false) stops and releases its exact Colab VM immediately and "
        "automatically stops any Relax stage_watch watchers bound to this job (disable via stop_watches=false). "
@@ -321,15 +326,23 @@ expose("export_video_screenshots", lazy("media_tools", "export_video_screenshots
         "preview_width": {"type": "integer", "minimum": 64, "maximum": 3840},
         "bit_depth": {"type": "integer", "enum": [8, 16]}}, ["source", "directory"])
 expose("render_edit_segment", lazy("media_tools", "render_edit_segment", "edit"),
-       "Render one silent picture segment from a local source with SSIM/PSNR-gated high-fidelity encoding "
-       "(default quality_mode='high'; also supports 'master' and 'balanced') and preserved color signaling.",
+       "Render one silent picture segment from a local source with Pareto SSIM/PSNR/anti-bloat gated encoding "
+       "(default codec='hevc' hvc1 and source-aware quality_mode='high'; also supports 'h264'/'auto', 'master'/'balanced') and preserved color signaling.",
        {"source": STR, "output": STR, "start": NUM, "duration": NUM, "cache": STR, "encoder": STR,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM},
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
         "fingerprint": FINGERPRINT}, ["source", "output"])
+expose("assemble_edit_video", lazy("media_tools", "assemble_edit_video", "edit"),
+       "Single-pass frame-exact assembly directly from original source intervals (avoiding multi-generation re-encoding). "
+       "Automatically uses GOP-boundary Smart-Cut (stream-copying untouched GOPs at PSNR=inf, ~1.05x size and 10x speed on both GPU and CPU-only cloud hosts) "
+       "when no pixels are modified, or native YUV420P HEVC (hvc1) / H.264 Pareto-accelerated filter graph with optional master audio and 2x supersampled ASS subtitles.",
+       {"output": STR, "clips": OBJECT_LIST, "plan": STR, "audio": STR, "ass": STR, "fps": STR,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM}, "encoder": STR,
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}, "no_smart_cut": BOOL},
+       ["output"])
 expose("concat_edit_videos", lazy("media_tools", "concat_edit_videos", "edit"),
-       "Join two or more local MP4 clips with zero re-encoding when compatible, or automatically re-encode ONLY "
-       "mismatched clip(s) (e.g. different H.264 profile/level/SPS-PPS or invalid color=0 tags) to match the untouched "
-       "anchor clip with high visual fidelity and verified total decoded frames.",
+       "Join two or more local MP4 clips (HEVC or H.264) with zero re-encoding when compatible, or automatically re-encode ONLY "
+       "mismatched clip(s) to match the untouched anchor clip (supporting both hevc_mp4toannexb and h264_mp4toannexb) with verified total decoded frames.",
        {"sources": TEXT_LIST, "output": STR, "anchor_index": INT, "encoder": STR,
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["sources", "output"])
@@ -403,15 +416,17 @@ expose("approve_subtitle_export", lazy("editorial_tools", "approve_subtitle_expo
        ["source", "ass", "user_request", "output"])
 expose("burn_approved_subtitles", lazy("editorial_tools", "burn_approved_subtitles", "edit"),
        "Verify the approved ASS, source and optional music icon, then burn the approved overlays into a new MP4 "
-       "using transparent 2x supersampled subtitle compositing (preserving untouched source pixels) and high-fidelity encoding.",
+       "using transparent 2x supersampled subtitle compositing (preserving untouched source pixels) and Pareto HEVC/H.264 high-fidelity encoding.",
        {"source": STR, "ass": STR, "approval": STR, "output": STR, "encoder": STR, "video_stream": INT,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM},
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "approval", "output"])
 expose("export_edit_subtitles", lazy("media_tools", "export_subtitles", "edit"),
        "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles using transparent 2x "
-       "supersampled subtitle compositing and high-fidelity encoding. Keep the original audio stream and record the "
+       "supersampled subtitle compositing and Pareto HEVC/H.264 high-fidelity encoding. Keep the original audio stream and record the "
        "request separately from exact-text approval. An optional standalone music note can appear during multiple windows.",
        {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT,
+        "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM},
         "music_icon": MUSIC_ICON, "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "output", "user_request"])
 expose("interactive_drama_edit", lazy("media_tools", "interactive_drama_edit", "edit"),

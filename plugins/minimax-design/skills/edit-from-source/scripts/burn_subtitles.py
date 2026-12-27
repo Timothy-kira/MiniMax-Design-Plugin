@@ -12,10 +12,13 @@ import struct
 import tempfile
 
 from media_acceleration import (
+    CODECS,
+    DEFAULT_CODEC,
     DEFAULT_QUALITY_MODE,
     QUALITY_MODES,
     probe_source_bitrate_bps,
     subtitle_overlay_graph,
+    validate_codec,
     validate_quality_mode,
 )
 
@@ -23,6 +26,8 @@ from fast_media import (
     ENCODERS,
     _color_args,
     _is_10bit_pix_fmt,
+    _setparams_filter,
+    _with_x265_color_vui,
     build_quality_report,
     encoder_routes,
     ffmpeg,
@@ -156,14 +161,19 @@ def _place_music_icon(icon, png, video_height):
     return {**icon, "width": width, "height": height, "y": y}
 
 
-def _video_filter(index, route, music_icon, *, src_is_10bit=False, ffmpeg_exe=None):
-    preserve_10bit = "yuv420p10le" in route.output_args
+def _video_filter(index, route, music_icon, *, src_is_10bit=False, ffmpeg_exe=None, color_tags=None):
+    preserve_10bit = "yuv420p10le" in route.output_args or "p010le" in route.output_args
     pre_in = f"0:{index}"
     steps = []
+    sp_filter = _setparams_filter(color_tags or [])
     if src_is_10bit and not preserve_10bit:
-        steps.append(f"[0:{index}]scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed,format=yuv420p[src8]")
+        sp_part = f",{sp_filter}" if sp_filter else ""
+        steps.append(f"[0:{index}]scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed{sp_part},format=yuv420p[src8]")
         pre_in = "src8"
-    steps.append(subtitle_overlay_graph(pre_in, "captioned", "subtitle.ass", ffmpeg_exe=ffmpeg_exe, tag="sub"))
+    elif sp_filter:
+        steps.append(f"[0:{index}]{sp_filter}[src_tagged]")
+        pre_in = "src_tagged"
+    steps.append(subtitle_overlay_graph(pre_in, "captioned", "subtitle.ass", ffmpeg_exe=ffmpeg_exe, tag="sub", is_10bit=preserve_10bit))
     cur = "captioned"
     extra_inputs = []
     if music_icon is not None:
@@ -248,6 +258,7 @@ def burn(args):
         raise ValueError("This H.264 subtitle export requires 8-bit or 10-bit SDR (yuv420p / yuv420p10le)")
 
     quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
+    req_codec = validate_codec(getattr(args, "codec", DEFAULT_CODEC))
     src_is_10bit = _is_10bit_pix_fmt(pix_fmt)
     src_bps = probe_source_bitrate_bps(probe, source, video)
 
@@ -260,7 +271,8 @@ def burn(args):
     offset = _start_offset(probe)
     workload = "subtitle-export+overlay" if icon is not None else "subtitle-export"
     routes, calibration = encoder_routes(
-        args.encoder, source, workload, video_index=video["index"], media=probe, quality_mode=quality_mode
+        args.encoder, source, workload, video_index=video["index"], media=probe,
+        quality_mode=quality_mode, codec=req_codec,
     )
 
     timing = [
@@ -314,7 +326,7 @@ def burn(args):
         ready = stage / "delivery.mp4"
         for route in routes:
             picture_filter, video_map = _video_filter(
-                video["index"], route, icon, src_is_10bit=src_is_10bit, ffmpeg_exe=ff_exe
+                video["index"], route, icon, src_is_10bit=src_is_10bit, ffmpeg_exe=ff_exe, color_tags=color
             )
             try:
                 transcode(
@@ -327,7 +339,7 @@ def burn(args):
                         "-map",
                         video_map,
                         *mapping,
-                        *route.output_args,
+                        *_with_x265_color_vui(route.output_args, color),
                         *color,
                         ready.name,
                     ],
@@ -378,15 +390,21 @@ def main():
     authorization.add_argument("--approval", type=Path, help="Exact-file approval receipt for a reviewed final export")
     authorization.add_argument("--user-request", help="User's direct request to export local subtitles")
     parser.add_argument(
+        "--codec",
+        choices=list(CODECS),
+        default=DEFAULT_CODEC,
+        help="hevc (default hvc1), h264, or auto (follow source codec)",
+    )
+    parser.add_argument(
         "--encoder",
-        choices=["auto", *(name for name in ENCODERS if name != "h264_vaapi")],
+        choices=["auto", *(name for name in ENCODERS if name not in {"h264_vaapi", "hevc_vaapi"})],
         default="auto",
     )
     parser.add_argument(
         "--quality-mode",
         choices=list(QUALITY_MODES),
         default=DEFAULT_QUALITY_MODE,
-        help="high (default visually lossless), master (archival CRF 11 / 10-bit), or balanced",
+        help="high (default source-aware visually lossless), master (archival / 10-bit), or balanced",
     )
     args = parser.parse_args()
     try:

@@ -3,14 +3,14 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.5.3）
+## 更新日志（0.6.0）
 
-- **互动短剧移动端低延迟 HEVC 编码与防卡死/音画同步加固（`interactive_drama_edit`）**：
-  - 小红书小工具（`distribution="xiaohongshu_minitool"`）HEVC 默认档升级为移动端低延迟闭 GOP 配置：`open-gop=0:keyint=72:min-keyint=1:bframes=2:b-adapt=2:b-pyramid=0:ref=3:rc-lookahead=32` 并在 `-x265-params` 显式写入 `colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited`（`DPB=4`、`reorder=1`、`max_latency=3`、`colour_primaries=1`，且锁定门禁帧时自动 `min-keyint=1` 防止周期 IDR 吞掉门禁关键帧），消除真机解码缓冲过深引起的音画滞后与硬解冲刷卡死，保留 `>99.8%` VMAF；
-  - `audit_package(distribution="xiaohongshu_minitool")` 新增移动端音画同步预警，自动检出 `createMediaElementSource(` 劫持 `<video>` 音轨与运行期动态修改 `playbackRate` 的高危写法；
-  - 更新 `references/interactive-drama.md`，固化移动端局部变速预烘焙（全程 `1.0x`）、原生音轨零劫持与 `rVFC` 单时钟权威驱动规范。
+- **常规本地剪辑全面升级 HEVC (`hvc1`) 硬件加速、Smart-Cut 零损裁剪与帕累托多目标选路**：
+  - 全链路剪辑、拼接、字幕烧录与 H3 导出默认升级为全端兼容 **`HEVC (hvc1)`**（覆盖 NVIDIA `hevc_nvenc` / Apple `hevc_videotoolbox` / Intel `hevc_qsv` / Linux `hevc_vaapi` / CPU `libx265 no-sao`，随时支持 `codec="h264"|"auto"`），并引入基于源码率（`bpp`）的 `quality_mode="high"` 自适应档位与音频智能定档，彻底解决低码率 AI 原片剪辑体积暴涨 `4×–9×` 的问题；
+  - 新增一等 MCP 工具 **`assemble_edit_video`** 与 **GOP 边界 Smart-Cut**：纯裁剪、删中段与多段合并自动对未切开完整 GOP 100% 比特无损直拷（`PSNR=∞`、体积 `~1.05×`、云端纯 CPU 与本机均秒级出片），并升级 `concat_edit_videos` 原生支持 HEVC 流复制与 `hevc_mp4toannexb`；
+  - 硬件校准升级 **`SCHEMA = 5` 帕累托多目标选路**（新增 `1.45×` 体积膨胀硬门禁 + 50% 体积 / 30% 阻尼速度 / 20% 画质综合评分）、云端无 GPU 容器 0ms 跳过硬编探测与核数自适应 `libx265`，并修复 FFmpeg 7 未标色域原片静默 BT.601→BT.709 亮度偏色 Bug。
 
-> 查看 0.5.1、0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.5.3、0.5.1、0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 
