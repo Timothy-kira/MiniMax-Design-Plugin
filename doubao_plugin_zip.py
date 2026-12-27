@@ -56,7 +56,7 @@ SKILL_META: dict[str, dict[str, object]] = {
     },
     "design-character-lookup": {
         "display_name": "角色从 0 建档与整套换装",
-        "display_description": "支持从 0 新建人物资产（1:1 正面头肩人脸 → 三视图 → 本地 Pillow 无损合图，合图不走生图），以及已有角色母版核查、整套换装三视图与本地打码归档。",
+        "display_description": "支持从 0 新建人物资产（可用照片直接作左侧 1:1 大头照免重绘、确需清理仅最小改动 → 三视图 → 本地 Pillow 无损合图），以及已有角色母版核查、整套换装与本地打码归档。",
     },
     "edit-from-source": {
         "display_name": "本地高画质与互动短剧剪辑",

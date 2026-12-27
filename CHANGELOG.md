@@ -2,6 +2,12 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 优化人物建档「原图可用直用 + 最小改动」灵活策略（0.8.3）
+
+- **左侧大头照能直接用原图就绝不多此一举生图（`design-character-lookup/references/create-character-from-scratch.md` & `SKILL.md`）**：
+  - 将第一步拆为清晰的三级分流：**① 原图本身清晰可用 → 直接采用原图（最多本地无损裁成 1:1，零生图、零脸型肤色漂移）**；**② 存在明确硬伤（遮挡/贴纸/水印/严重歪斜/切头顶）→ 仅做最小局部清理**，原图已干净的背景、自然光线、肤色、五官与衣领全部原样保留，绝不强行换浅灰/浅米灰底或强行改成白衬衫，也不堆砌泛化骨相模板词；**③ 无参考照纯文字建角 → 才从零生成 1:1 人脸资产**；
+  - 放开背景颜色死锁：第二步全身三视图背景与光感灵活匹配第一步实际底色（或清爽纯白底，不再任何位置要求浅灰/浅米灰），第三步本地 Pillow `compose_character_sheet.py` 原生兼容浅底融底（`--seam feather`）与实拍原图利落拼合（`--seam clean`）。
+
 ## 强化人脸复刻保真规范并修复豆包工作技能同步与旧插件告警（0.8.2）
 
 - **沉淀参考图复刻人脸与肤色保真红线（`design-character-lookup/references/create-character-from-scratch.md` & `SKILL.md`）**：

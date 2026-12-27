@@ -10,7 +10,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 ## 同包技能路由
 
 - 本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧复用检索与类 Git 提示词绑定：`studio-vault`（调用 `studio_entity` / `studio_relation` / `studio_asset` / `studio_search` / `prompt_asset_bindings`）。
-- 角色从 0 新建资产（1:1 正面头肩人脸 → 全身三视图 → 本地无损合图）与已有角色英文名核查、整套换装和打码三视图：`design-character-lookup`；仅微调局部单品或配饰：`partial-wardrobe`。
+- 角色从 0 新建资产（可用照片直接作 1:1 左侧大头照、确需清理仅最小改动 → 全身三视图 → 本地无损合图）与已有角色英文名核查、整套换装和打码三视图：`design-character-lookup`；仅微调局部单品或配饰：`partial-wardrobe`。
 - 写剧本、改剧本、运镜与调度：`camera-movement`；主角或重要角色亮相：`star-entrance`。
 - 撰写或优化 Seedance 2.5 / 通用视频分镜提示词：`sd25-pe`；场景参考图与跨剧空景静帧：`scene-reference`；已有完整母稿拆段与同步修订：`split-video-draft`；逐段续写下一段分镜、自动推荐垫图与已有声纹/音色：`continue-video-prompt`。
 - 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
