@@ -55,8 +55,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "用于短剧灵感讨论、写剧本与改剧本，以及短片与 AI 视频分镜的机位、构图、调度、跟拍、焦点与剪辑衔接设计。",
     },
     "design-character-lookup": {
-        "display_name": "角色设定核查与整套换装",
-        "display_description": "核对角色英文名与受保护原始母设定图，专责整套新造型换装、含大头像三视图生成与按需局部打码归档。",
+        "display_name": "角色从 0 建档与整套换装",
+        "display_description": "支持从 0 新建人物资产（1:1 正面头肩人脸 → 三视图 → 本地 Pillow 无损合图，合图不走生图），以及已有角色母版核查、整套换装三视图与本地打码归档。",
     },
     "edit-from-source": {
         "display_name": "本地高画质与互动短剧剪辑",

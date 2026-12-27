@@ -2,6 +2,13 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 新增从 0 新建人物资产三步流程与本地 Pillow 无损合图工具（0.8.1）
+
+- **完善 `design-character-lookup` 的「从 0 新建人物资产」工作流（`references/create-character-from-scratch.md`）**：
+  - **第一步：1:1 正面头肩人脸资产**——明确 `1:1` 画幅、`0°` 纯正面平视（`85mm` 人像透视）、自然中性基准表情、均匀柔和纯白/极浅灰棚拍光，取景严格包含完整头顶与发型外轮廓（含角色自身头饰或特殊头部特征）、正面五官、颈部、衣领/领饰、双肩上沿斜坡与胸口最上沿（锁骨下约 3–5 cm，不含胸肌中下段与手臂），确认后以 `origin` / `character_portrait` 入库并绑定 `default_portrait_asset_id`；
+  - **第二步：全身三视图**——以第一步 1:1 人脸资产锁脸生成横向 `4:3`/`3:2` 并排等高三视图（正面自然垂臂直立｜正侧面默认朝左 `90°`｜背面 `180°`），头脚齐平且棚拍底色与光线严格统一，确认后以 `origin` / `character_turnaround` 入库；
+  - **第三步：本地无损合图（严禁调用图像生成技能）**——新增纯 Python + Pillow 脚本 **`scripts/compose_character_sheet.py`**，自动对齐中性浅底色差、裁除三视图外侧冗余白边、以头部安全盒保护完整头廓零裁切并支持右缘柔化融底（`--seam feather|clean|exact`、`--aspect 16:9|auto`），确定性拼成无损 PNG 清晰总设定图并输出 `split_x` 几何回执；入库 `origin` / `character_sheet` 并记录双父血缘（`[人脸资产ID, 三视图ID]`），按需衔接本地 `mosaic_turnaround.py` 出打码版。
+
 ## 新增分镜续写技能 `continue-video-prompt` 与下一段垫图/声音参考自动推荐引擎（0.7.0）
 
 - **新增独立通用技能 `continue-video-prompt`（分镜续写与垫图推荐）**：
