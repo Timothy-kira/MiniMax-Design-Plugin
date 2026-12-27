@@ -857,6 +857,19 @@ def bind_prompt_assets(
     except Exception:
         vault_sync = {}
     outdated_assets = vault_sync.get("outdated_assets") or []
+    advisory_notes: list[dict[str, Any]] = []
+    if kind_doc == "prompt" and prompt_exists:
+        try:
+            import prompt_continuity
+
+            audit_res = prompt_continuity.audit_continuation_prompt(
+                prompt_path=str(prompt_md),
+                assets=normalized,
+                project_id=project_id or project_block.get("project_id"),
+            )
+            advisory_notes = audit_res.get("advisory_notes") or []
+        except Exception:
+            advisory_notes = []
     return {
         "status": "bound" if (sync["in_sync"] and not missing_files) else "bound_with_warnings",
         "doc_kind": kind_doc,
@@ -871,6 +884,7 @@ def bind_prompt_assets(
         "missing_files": missing_files,
         "sync_check": sync,
         **({"outdated_assets": outdated_assets} if outdated_assets else {}),
+        **({"advisory_notes": advisory_notes} if advisory_notes else {}),
         **({"superseded": superseded_results} if superseded_results else {}),
         "manifest": doc,
     }
@@ -1389,6 +1403,7 @@ def prompt_asset_bindings(
     assets: list[dict[str, Any]] | None = None,
     project_id: str | None = None,
     project_name: str | None = None,
+    script_id: str | None = None,
     episode: str | None = None,
     notes: str | None = None,
     updated_by: str | None = None,
@@ -1410,6 +1425,14 @@ def prompt_asset_bindings(
     output_path: str | None = None,
     cols: int = 3,
     max_side: int = 1800,
+    prev_prompt_path: str | None = None,
+    next_summary: str | None = None,
+    characters: list[str] | None = None,
+    speaking_characters: list[str] | None = None,
+    keywords: list[str] | None = None,
+    target_model: str = "seedance25",
+    max_image_slots: int | None = None,
+    prompt_text: str | None = None,
 ) -> dict[str, Any]:
     """Unified MCP entry point for cross-agent script/prompt version ledger, sequence chains, diffs & asset bindings."""
     if action == "bind":
@@ -1502,4 +1525,30 @@ def prompt_asset_bindings(
         if not prompt_path:
             raise ValueError("action='pack' requires prompt_path")
         return pack_bound_images(prompt_path, output_path=output_path, cols=cols, max_side=max_side)
-    raise ValueError("action must be one of: bind, snapshot, mark, history, diff, sequence, get, list, pack")
+    if action == "recommend":
+        import prompt_continuity
+
+        return prompt_continuity.recommend_continuation_assets(
+            directory=directory,
+            prev_prompt_path=prev_prompt_path,
+            next_summary=next_summary,
+            characters=characters,
+            speaking_characters=speaking_characters,
+            keywords=keywords,
+            project_id=project_id,
+            script_id=script_id,
+            target_model=target_model,
+            max_image_slots=max_image_slots,
+        )
+    if action == "audit":
+        import prompt_continuity
+
+        return prompt_continuity.audit_continuation_prompt(
+            prompt_path=prompt_path,
+            prompt_text=prompt_text,
+            prev_prompt_path=prev_prompt_path,
+            assets=assets,
+            project_id=project_id,
+            directory=directory,
+        )
+    raise ValueError("action must be one of: bind, snapshot, mark, history, diff, sequence, get, list, pack, recommend, audit")

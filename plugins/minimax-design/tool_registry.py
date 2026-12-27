@@ -529,9 +529,11 @@ expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio
 
 expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings", "editorial"),
        "Manage cross-agent JSON manifests (<name>.assets.json), revision snapshots (.doc-revisions/), "
-       "iteration lifecycle (active/draft/superseded/discarded), fast diffs, and scene/segment sequence chains "
-       "(prompt-sequence.json) for scripts and storyboard prompts. "
-       "action='bind' saves ordered @图片N/@视频N/@音频N local files & Design IDs and snapshots the prompt; "
+       "iteration lifecycle (active/draft/superseded/discarded), fast diffs, scene/segment sequence chains "
+       "(prompt-sequence.json), next-segment anchor/voice recommendations, and advisory continuity self-checks. "
+       "action='bind' saves ordered @图片N/@视频N/@音频N local files & Vault/Design IDs, snapshots the prompt, and returns optional non-blocking advisory_notes; "
+       "action='recommend' automatically recommends next-segment continuity anchors, current-look character sheets, available voice references (voiceprint image primary, audio fallback, plus text voice descriptions; skips assets without voice refs), and matching scene/prop anchors from Studio Vault & local assets; "
+       "action='audit' runs a read-only advisory check for unattached available voice references, cross-segment negative carryover, process/parameter leaks, and reference exclusions; "
        "action='snapshot' records a named version snapshot for a script or prompt with a change summary; "
        "action='mark' updates lifecycle status (e.g. discarded/superseded) without re-sending assets; "
        "action='history' returns the full revision timeline; "
@@ -540,7 +542,7 @@ expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings",
        "action='get' reads bindings with live drift & discarded-version warnings; "
        "action='list' scans a directory (hiding discarded/superseded by default, ordered by scene/segment); "
        "action='pack' builds one <=1800px labeled JPEG contact sheet of bound images.",
-       {"action": {"type": "string", "enum": ["bind", "snapshot", "mark", "history", "diff", "sequence", "get", "list", "pack"]},
+       {"action": {"type": "string", "enum": ["bind", "snapshot", "mark", "history", "diff", "sequence", "get", "list", "pack", "recommend", "audit"]},
         "prompt_path": STR,
         "directory": STR,
         "assets": {"type": "array", "minItems": 1, "items": {
@@ -553,6 +555,10 @@ expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings",
                 "character": STR,
                 "path": STR,
                 "asset_name": STR,
+                "asset_id": STR,
+                "entity_id": STR,
+                "vault_project_id": STR,
+                "script_id": STR,
                 "design_project_id": STR,
                 "design_project_name": STR,
                 "composition_id": STR,
@@ -564,6 +570,7 @@ expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings",
         }},
         "project_id": STR,
         "project_name": STR,
+        "script_id": STR,
         "episode": STR,
         "notes": STR,
         "updated_by": STR,
@@ -603,7 +610,15 @@ expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings",
         "include_discarded": BOOL,
         "output_path": STR,
         "cols": {"type": "integer", "minimum": 1, "maximum": 8},
-        "max_side": {"type": "integer", "minimum": 480, "maximum": 1920}},
+        "max_side": {"type": "integer", "minimum": 480, "maximum": 1920},
+        "prev_prompt_path": STR,
+        "next_summary": STR,
+        "characters": {"type": "array", "items": STR},
+        "speaking_characters": {"type": "array", "items": STR},
+        "keywords": {"type": "array", "items": STR},
+        "target_model": {"type": "string", "enum": ["seedance25", "h3"]},
+        "max_image_slots": {"type": "integer", "minimum": 1, "maximum": 30},
+        "prompt_text": STR},
        ["action"])
 
 

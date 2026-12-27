@@ -3,14 +3,14 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.6.0）
+## 更新日志（0.7.0）
 
-- **常规本地剪辑全面升级 HEVC (`hvc1`) 硬件加速、Smart-Cut 零损裁剪与帕累托多目标选路**：
-  - 全链路剪辑、拼接、字幕烧录与 H3 导出默认升级为全端兼容 **`HEVC (hvc1)`**（覆盖 NVIDIA `hevc_nvenc` / Apple `hevc_videotoolbox` / Intel `hevc_qsv` / Linux `hevc_vaapi` / CPU `libx265 no-sao`，随时支持 `codec="h264"|"auto"`），并引入基于源码率（`bpp`）的 `quality_mode="high"` 自适应档位与音频智能定档，彻底解决低码率 AI 原片剪辑体积暴涨 `4×–9×` 的问题；
-  - 新增一等 MCP 工具 **`assemble_edit_video`** 与 **GOP 边界 Smart-Cut**：纯裁剪、删中段与多段合并自动对未切开完整 GOP 100% 比特无损直拷（`PSNR=∞`、体积 `~1.05×`、云端纯 CPU 与本机均秒级出片），并升级 `concat_edit_videos` 原生支持 HEVC 流复制与 `hevc_mp4toannexb`；
-  - 硬件校准升级 **`SCHEMA = 5` 帕累托多目标选路**（新增 `1.45×` 体积膨胀硬门禁 + 50% 体积 / 30% 阻尼速度 / 20% 画质综合评分）、云端无 GPU 容器 0ms 跳过硬编探测与核数自适应 `libx265`，并修复 FFmpeg 7 未标色域原片静默 BT.601→BT.709 亮度偏色 Bug。
+- **新增独立通用续写技能 `continue-video-prompt` 与下一段垫图/声音参考自动推荐引擎（`prompt_continuity.py`）**：
+  - 新增 `continue-video-prompt` 技能，专注“基于已拍或已写的上一段往后续写下一段”的柔性创作流（与负责整篇母稿拆段的 `split-video-draft` 分工清晰）：区分真实视频延长与独立生成下一段，引导以无跨段记忆视角正面补全未传图物件细节、精简上段无关负面词防止注意力漂移；
+  - `prompt_asset_bindings` 新增只读 **`action="recommend"`**：毫秒级聚合 Studio Vault、`prompt-sequence.json`、上一段 `.assets.json` 与本地 `assets/`，自动推荐并按模型槽位预排最新衔接垫图、锁定当前造型的角色图、延续道具/场景图（附历史排除项洁净度提示），以及**自动带上的已有声音参考**（声纹图优先，无则音频文件兜底，仅有文字声线描述时带出文字描述；无声音参考的资产静默跳过、不强求配齐）；
+  - 新增非阻断柔性体检 **`action="audit"`** 及 `bind` 轻量 `advisory_notes`（双 STDIO Server 同步开放，纯数据驱动前后段比对，零具体项目或题材词硬编码）。
 
-> 查看 0.5.3、0.5.1、0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.6.0、0.5.3、0.5.1、0.5.0、0.4.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 
@@ -40,7 +40,7 @@
 
 ### 豆包工作
 
-在豆包工作选择「本地电脑」。推荐采用 **个人私有插件 ZIP（插件卡片 + 全部 15 项专业技能与总控入口）+ 2 个本机 STDIO 连接器（Studio Vault 素材账本与本地计算）** 的方式接入，不再需要手动查找 `.user_skills` 目录：
+在豆包工作选择「本地电脑」。推荐采用 **个人私有插件 ZIP（插件卡片 + 全部 16 项专业技能与总控入口）+ 2 个本机 STDIO 连接器（Studio Vault 素材账本与本地计算）** 的方式接入，不再需要手动查找 `.user_skills` 目录：
 
 #### 1. 部署本机运行时并生成豆包插件包
 
@@ -53,7 +53,7 @@ python install.py --doubao-work
 安装器会在 `%LOCALAPPDATA%\MiniMaxDesign\installer\`（macOS / Linux 为 `~/.cache/MiniMaxDesign/installer/`）完成三件事：
 
 1. 将固定路径的本地运行脚本同步到 `doubao-work\`；
-2. 自动生成并校验符合豆包官方插件协议的个人插件包 **`minimax-design-doubao-plugin-v<版本>.zip`**（内含 `plugin.json`、`512×512` 图标与全部 16 项技能含总控入口）；
+2. 自动生成并校验符合豆包官方插件协议的个人插件包 **`minimax-design-doubao-plugin-v<版本>.zip`**（内含 `plugin.json`、`512×512` 图标与全部 17 项技能含总控入口）；
 3. 输出连接器配置回执 `doubao-work-connectors.json`（含 `plugin_zip` 路径、SHA-256 及两个 STDIO 连接器参数）。
 
 > 如只需单独生成豆包插件包，可运行 `python install.py --doubao-plugin-zip [输出路径]`；也可直接从 [GitHub Releases](https://github.com/Timothy-kira/MiniMax-Design-Plugin/releases/latest) 下载对应版本的 `minimax-design-doubao-plugin-v<版本>.zip`。
@@ -104,6 +104,7 @@ python install.py --doubao-work
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
 - **`camera-movement`** 支持短剧构思、写剧本和改稿，并把场景中的动作转成具体的机位、构图和运镜提示词。可以只调整指定镜头，按需制作白模预演。
 - **`split-video-draft`** 按试拍时长把分镜拆成可独立使用的提示词，保留跨段动作和台词的衔接。收到试拍反馈后，同步修订母稿与对应片段。
+- **`continue-video-prompt`** 面向逐段续写下一段分镜，先调用 `prompt_asset_bindings(action="recommend")` 自动聚合衔接垫图、当前造型图、延续道具/场景与已有声音参考（声纹图优先、音频兜底、兼容文字声线描述），再以无跨段记忆视角组织干净正文，减少无关负面词带来的注意力漂移。
 - **`edit-from-source`** 视觉无损高画质本地工程剪辑（默认 `quality_mode="high"`、`SCHEMA = 4` SSIM/PSNR 硬件画质门禁、透明 2× 超采样字幕层叠加与 `quality_report`）、**互动式短剧剪辑**（无烧录字幕母带、帧精确门禁切点与闭 GOP 关键帧锁定、HTML 对白 `LINES` JSON、定帧声尾冲突核查，及可选的小红书小工具 `< 10 MB` HEVC/H.264 分发优化与合规审计）、原生 YUV420P 多段帧级组接、开放式剪辑 SFX/BGM 库（`studio_audio`）与类 Git 轻量成片账本（`studio_deliverable`）。
 - **`audio-separation`** 本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨、区间去背景音乐（保留对白与瞬态音效、区间外原声不动）、流式混入新 BGM（支持直传 `new_bgm_asset_id`）与视频零重编码无损回填，支持快/高质量双档分轨持久化缓存、授权断点续传模型、全平台硬件自适应与长音频独立后台作业。
 - **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，先检索 Studio Vault 可跨剧复用的空景母版，再按参考图片设计或复刻场景；逐场交付可复制的静帧提示词。

@@ -48,11 +48,11 @@ description: "原生本地 Studio Vault 素材资产、多对人物/场景关系
 
 - **剧本留痕**：写完或修订剧本 `.md` 后调用 `prompt_asset_bindings(action="snapshot", doc_kind="script", prompt_path=..., summary=...)` 记录轻量修订快照。
 - **分镜提示词有序绑定**：写完或修改带参考槽位的分镜 `.md` 后，立即调用 `prompt_asset_bindings(action="bind", prompt_path=..., assets=[...], summary=...)` 生成同目录 `<提示词>.assets.json` 并双向同步入 Studio Vault。
-- **跨 Agent 续接与废弃防误用**：接手已有稿件前先调 `action="get"`（自动提示 `outdated_assets` 版本漂移或废弃警告）；不再使用的旧稿及时标 `action="mark", lifecycle="discarded"`（或 `superseded`）；对比两版改动用 `action="diff"`；同集多场或多段 15s/30s 串联用 `action="sequence"` 维护 `prompt-sequence.json`。
+- **跨 Agent 续接、下段推荐与柔性体检**：接手已有稿件前先调 `action="get"`（自动提示 `outdated_assets` 版本漂移或废弃警告）；续写下一段前调 `action="recommend"` 自动聚合衔接垫图、当前造型图、延续道具/场景与已有声纹/音色参考（含文字声线描述）；落盘前可按需调只读 `action="audit"` 获取非阻断的连续性与注意力卫生建议；不再使用的旧稿及时标 `action="mark", lifecycle="discarded"`（或 `superseded`）；对比两版改动用 `action="diff"`；同集多场或多段 15s/30s 串联用 `action="sequence"` 维护 `prompt-sequence.json`。
 
 ## 与下游技能的分工边界
 
 - **整套换装 / 打码三视图** → 交由 [design-character-lookup](../design-character-lookup/SKILL.md)；局部单品微调 → [partial-wardrobe](../partial-wardrobe/SKILL.md)。
-- **写 H3 提示词规范与约束自检** → [minimax-h3-design](../minimax-h3-design/SKILL.md)；写 Seedance 2.5 / 通用分镜 → [sd25-pe](../sd25-pe/SKILL.md)。
+- **写 H3 提示词规范与约束自检** → [minimax-h3-design](../minimax-h3-design/SKILL.md)；写 Seedance 2.5 / 通用分镜 → [sd25-pe](../sd25-pe/SKILL.md)；逐段续写下一段并自动推荐垫图与声音参考 → [continue-video-prompt](../continue-video-prompt/SKILL.md)。
 - **把已绑定资产送入 Colab 云端 ComfyUI 生成**（`vault_references` / `from_prompt_binding`）→ [minimax-design-colab](../minimax-design-colab/SKILL.md)。
 - **本地高画质剪辑、互动短剧剪点、音效混音与成片定稿清理** → [edit-from-source](../edit-from-source/SKILL.md)。

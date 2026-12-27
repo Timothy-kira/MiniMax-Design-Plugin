@@ -23,16 +23,17 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 16 项专业技能（独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "短剧与视频全流程创作插件包，内置 17 项专业技能（独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
         "角色换装三视图与局部微调、剧本与运镜、Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、"
-        "截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
+        "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
         "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）。"
         "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 16 workflow skills and native "
+        "MiniMax Design video and short-drama creation plugin bundle with 17 workflow skills and native "
         "Studio Vault knowledge graph, open editing SFX/BGM library, Git-like deliverable ledger, "
-        "visually lossless local & interactive short-drama editing, and Colab ComfyUI compute."
+        "continuation anchor/voice recommender, visually lossless local & interactive short-drama editing, "
+        "and Colab ComfyUI compute."
     ),
 }
 
@@ -108,6 +109,10 @@ SKILL_META: dict[str, dict[str, object]] = {
     "split-video-draft": {
         "display_name": "分镜拆段与同步修订",
         "display_description": "把完整分镜按目标时长拆成独立可生成段落，并根据试拍反馈同步最小修改母稿与分段稿。",
+    },
+    "continue-video-prompt": {
+        "display_name": "分镜续写与垫图推荐",
+        "display_description": "逐段续写下一段视频分镜时，自动推荐衔接垫图、当前造型图、延续道具/场景与已有声纹/音色参考（含文字声线描述），并以无跨段记忆视角保持正文干净。",
     },
     "star-entrance": {
         "display_name": "人物出场运镜设计",

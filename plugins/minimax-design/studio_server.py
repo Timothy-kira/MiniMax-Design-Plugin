@@ -48,7 +48,7 @@ READ_ACTIONS: dict[str, set[str] | None] = {
     "studio_audio": {"search", "check_reuse"},
     "studio_collection": {"get", "list"},
     "studio_deliverable": {"log", "diff", "pending", "list_finals"},
-    "prompt_asset_bindings": {"get", "list", "history", "diff"},
+    "prompt_asset_bindings": {"get", "list", "history", "diff", "recommend", "audit"},
 }
 
 
@@ -426,15 +426,18 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
         {
             "name": "prompt_asset_bindings",
             "description": (
-                "Bind, inspect, version-track and sync storyboard/script Markdown files with sibling .assets.json "
-                "manifests and Studio Vault versions (including outdated_assets warnings)."
+                "Bind, inspect, version-track, recommend next-segment anchors/voice references (action='recommend'), "
+                "and run non-blocking continuity self-checks (action='audit') on storyboard/script Markdown files "
+                "and Studio Vault assets."
             ),
             "inputSchema": _obj({
                 "action": {"type": "string", "enum": ["bind", "snapshot", "mark", "history", "diff",
-                                                      "sequence", "get", "list", "pack"]},
+                                                      "sequence", "get", "list", "pack", "recommend", "audit"]},
                 "prompt_path": {"type": "string"},
                 "directory": {"type": "string"},
                 "assets": {"type": "array"},
+                "project_id": {"type": "string"},
+                "script_id": {"type": "string"},
                 "notes": {"type": "string"},
                 "doc_kind": {"type": "string"},
                 "lifecycle": {"type": "string"},
@@ -444,6 +447,14 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
                 "scenes": {"type": "array"},
                 "verify_hash": {"type": "boolean"},
                 "output_path": {"type": "string"},
+                "prev_prompt_path": {"type": "string"},
+                "next_summary": {"type": "string"},
+                "characters": {"type": "array", "items": {"type": "string"}},
+                "speaking_characters": {"type": "array", "items": {"type": "string"}},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+                "target_model": {"type": "string", "enum": ["seedance25", "h3"]},
+                "max_image_slots": {"type": "integer"},
+                "prompt_text": {"type": "string"},
             }, ["action"]),
         },
     ),
