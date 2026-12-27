@@ -641,6 +641,108 @@ def doubao_active_profile_warning(doubao_skills):
     return None
 
 
+def doubao_active_workspace():
+    """Locate Doubao Desktop's active profile agent workspace, if present."""
+    candidates = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Doubao/User Data")
+    if sys.platform == "darwin":
+        candidates.append(Path.home() / "Library/Application Support/Doubao/User Data")
+    elif sys.platform != "win32":
+        candidates.append(Path.home() / ".config/Doubao/User Data")
+    for user_data in candidates:
+        if not user_data.is_dir():
+            continue
+        profile_name = "Default"
+        local_state = user_data / "Local State"
+        if local_state.is_file():
+            try:
+                data = json.loads(local_state.read_text(encoding="utf-8", errors="replace"))
+                last_used = data.get("profile", {}).get("last_used")
+                if isinstance(last_used, str) and last_used.strip():
+                    profile_name = last_used.strip()
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        workspace = user_data / profile_name / ".doubao/agent_mode/workspace"
+        if workspace.is_dir():
+            return workspace
+    return None
+
+
+def detect_doubao_managed_skills_dir(workspace, release):
+    """Return active .user_skills when it already hosts any minimax-design skill."""
+    if workspace is None:
+        return None
+    skills_dir = workspace / ".user_skills"
+    if not skills_dir.is_dir():
+        return None
+    managed = {"minimax-design"} | {
+        PurePosixPath(name.removeprefix("skills/")).parts[0]
+        for name in release
+        if name.startswith("skills/")
+    }
+    for skill in managed:
+        skill_md = read_file(skills_dir / skill / "SKILL.md")
+        if skill_md is not None and skill_frontmatter_name(skill_md) == skill:
+            return skills_dir
+    return None
+
+
+def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_path):
+    """Read-only check for stale personal plugin packages named minimax-design in Doubao Work."""
+    if workspace is None or not doubao_zip_payload:
+        return []
+    plugins_root = workspace / "plugins"
+    if not plugins_root.is_dir():
+        return []
+    expected = unzip(doubao_zip_payload)
+    expected_skills = sorted({
+        PurePosixPath(name).parts[1]
+        for name in expected
+        if name.startswith("skills/") and len(PurePosixPath(name).parts) >= 3
+    })
+    stale = []
+    for plugin_dir in sorted(plugins_root.iterdir()):
+        if not plugin_dir.is_dir():
+            continue
+        manifest_bytes = read_file(plugin_dir / "plugin.json")
+        if manifest_bytes is None:
+            continue
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if manifest.get("name") != "minimax-design":
+            continue
+        installed = read_package(plugin_dir)
+        installed_skills = {
+            PurePosixPath(name).parts[1]
+            for name in installed
+            if name.startswith("skills/") and len(PurePosixPath(name).parts) >= 3
+        }
+        missing_skills = [skill for skill in expected_skills if skill not in installed_skills]
+        outdated_files = []
+        for rel, exp_bytes in expected.items():
+            cur_bytes = installed.get(rel)
+            if cur_bytes is None:
+                outdated_files.append(rel)
+            elif cur_bytes != exp_bytes and cur_bytes.replace(b"\r\n", b"\n") != exp_bytes.replace(b"\r\n", b"\n"):
+                outdated_files.append(rel)
+        if missing_skills or outdated_files:
+            stale.append({
+                "plugin_id": plugin_dir.name,
+                "path": str(plugin_dir),
+                "missing_skills": missing_skills,
+                "outdated_files": len(outdated_files),
+                "action_required": (
+                    f"Re-import {doubao_zip_path} in Doubao Work Plugin Manager "
+                    f"to update installed plugin {plugin_dir.name}."
+                ),
+            })
+    return stale
+
+
 def doubao_connectors(plugin):
     def connector(name, script, **env):
         return {"name": name, "command": str(Path(sys.executable).resolve()),
@@ -715,9 +817,11 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     saved_skills = read_file(doubao_preference)
     saved_doubao_mode = read_file(doubao_mode_file)
     explicit_doubao = doubao_skills is not None
+    auto_detected_doubao_skills = False
     skipped_doubao = None
     if doubao_skills is None and saved_skills:
         doubao_skills = Path(saved_skills.decode("utf-8").strip())
+    active_doubao_ws = doubao_active_workspace()
     doubao_plugin = storage / "doubao-work"
     doubao_enabled = False
     if doubao_skills is not None:
@@ -733,6 +837,11 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             skipped_doubao, doubao_skills = doubao_skills, None
     elif doubao_only or saved_doubao_mode:
         doubao_enabled = True
+    if doubao_enabled and doubao_skills is None:
+        detected_skills = detect_doubao_managed_skills_dir(active_doubao_ws, release)
+        if detected_skills is not None:
+            doubao_skills = detected_skills.resolve()
+            auto_detected_doubao_skills = True
     if doubao_enabled:
         targets["Doubao Work"] = doubao_plugin
     planned = {}
@@ -770,8 +879,10 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
                 same_profile = skills_path == saved_skills
                 baseline = (release if previous is None else previous) if same_profile else {}
                 planned["Doubao Work skills"] = (
-                    doubao_skill_changes(doubao_skills, release, baseline,
-                                         adopt_existing=explicit_doubao and not same_profile)
+                    doubao_skill_changes(
+                        doubao_skills, release, baseline,
+                        adopt_existing=(explicit_doubao or auto_detected_doubao_skills) and not same_profile,
+                    )
                     + doubao_entry_skill_changes(root, doubao_skills)
                 )
     parallel_pin = (plan_parallel_pin(parallel, planned["MiniMax Parallel"])
@@ -789,9 +900,19 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         }
         if doubao_skills is not None:
             doubao_receipt["skills_dir"] = str(doubao_skills)
+            if auto_detected_doubao_skills:
+                doubao_receipt["auto_detected_skills_dir"] = True
             profile_warning = doubao_active_profile_warning(doubao_skills)
             if profile_warning is not None:
                 doubao_receipt["active_profile_warning"] = profile_warning
+        inspect_ws = (
+            doubao_skills.parent
+            if (doubao_skills is not None and doubao_skills.name == ".user_skills")
+            else active_doubao_ws
+        )
+        stale_plugins = inspect_doubao_installed_plugins(inspect_ws, doubao_zip_payload, doubao_zip_path)
+        if stale_plugins:
+            doubao_receipt["stale_installed_plugins"] = stale_plugins
         receipt["doubao_work"] = doubao_receipt
     elif skipped_doubao is not None:
         receipt["doubao_work"] = {"status": "skills_directory_missing", "skills_dir": str(skipped_doubao)}

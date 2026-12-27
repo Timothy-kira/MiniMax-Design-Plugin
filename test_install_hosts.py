@@ -436,6 +436,53 @@ class HostInstallTests(unittest.TestCase):
         self.assertTrue((self.targets[2] / skill_md).is_file())
         self.assertTrue((self.targets[2] / skill_ref).is_file())
 
+    def test_doubao_plugin_zip_mode_auto_syncs_active_user_skills_and_flags_stale_plugin(self):
+        user_data = self.storage / "Doubao/User Data"
+        ws = user_data / "Default/.doubao/agent_mode/workspace"
+        user_skills = ws / ".user_skills"
+        stale_plugin = ws / "plugins/495579668738"
+        user_data.mkdir(parents=True)
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n",
+        )
+        dcl = self.release / installers.PLUGIN / "skills/design-character-lookup/SKILL.md"
+        dcl.parent.mkdir(parents=True, exist_ok=True)
+        dcl.write_text("---\nname: design-character-lookup\ndescription: v2\n---\nFrom zero workflow\n", encoding="utf-8")
+        entry_source = self.release / "integrations/doubao/minimax-design/SKILL.md"
+        entry_source.parent.mkdir(parents=True, exist_ok=True)
+        entry_source.write_text("---\nname: minimax-design\ndescription: Entry v2\n---\nUpdated entry v2\n", encoding="utf-8")
+
+        # Existing stale .user_skills in active Default profile (even though doubao-skills.txt is absent)
+        old_cam = user_skills / "camera-movement/SKILL.md"
+        old_cam.parent.mkdir(parents=True, exist_ok=True)
+        old_cam.write_text("---\nname: camera-movement\ndescription: Old\n---\nOld camera\n", encoding="utf-8")
+        old_entry = user_skills / "minimax-design/SKILL.md"
+        old_entry.parent.mkdir(parents=True, exist_ok=True)
+        old_entry.write_text("---\nname: minimax-design\ndescription: Old\n---\nOld entry\n", encoding="utf-8")
+        # Stale cloud-imported personal plugin in plugins/495579668738 missing design-character-lookup
+        (stale_plugin / "skills/camera-movement").mkdir(parents=True, exist_ok=True)
+        (stale_plugin / "plugin.json").write_text(json.dumps({"name": "minimax-design"}), encoding="utf-8")
+        (stale_plugin / "skills/camera-movement/SKILL.md").write_text("stale\n", encoding="utf-8")
+
+        result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=None, doubao_only=True)
+        dw = result["doubao_work"]
+        self.assertEqual(dw["mode"], "plugin_zip_and_legacy_skills")
+        self.assertTrue(dw["auto_detected_skills_dir"])
+        self.assertEqual(dw["skills_dir"], str(user_skills.resolve()))
+        self.assertEqual(old_cam.read_text(encoding="utf-8"),
+                         "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n")
+        self.assertEqual((user_skills / "design-character-lookup/SKILL.md").read_text(encoding="utf-8"),
+                         "---\nname: design-character-lookup\ndescription: v2\n---\nFrom zero workflow\n")
+        self.assertEqual(old_entry.read_text(encoding="utf-8"),
+                         "---\nname: minimax-design\ndescription: Entry v2\n---\nUpdated entry v2\n")
+        stale_list = dw["stale_installed_plugins"]
+        self.assertEqual(len(stale_list), 1)
+        self.assertEqual(stale_list[0]["plugin_id"], "495579668738")
+        self.assertIn("design-character-lookup", stale_list[0]["missing_skills"])
+        self.assertIn("minimax-design-doubao-plugin-v0.1.46.zip", stale_list[0]["action_required"])
+
     def test_repo_package_passes_minimax_v1_validation(self):
         repo_root = Path(__file__).resolve().parent
         files = installers.read_package(repo_root / installers.PLUGIN)

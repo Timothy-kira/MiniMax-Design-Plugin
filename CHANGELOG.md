@@ -2,6 +2,15 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 强化人脸复刻保真规范并修复豆包工作技能同步与旧插件告警（0.8.2）
+
+- **沉淀参考图复刻人脸与肤色保真红线（`design-character-lookup/references/create-character-from-scratch.md` & `SKILL.md`）**：
+  - 明确 1:1 人脸与三视图强制使用 **5500K 中性白光 + 高明度纯白/极浅中性冷白底（`RGB ≥ 242`）**，禁用「浅米灰/暖米灰」等暖暗灰底，避免拉偏生图模型全局白平衡导致肤色暗沉发黄；
+  - 明确参考照片复刻人脸时**禁止用「浓眉、清晰下颌线」等泛化骨相模板词覆盖原图**，显式锁死原图五官比例、年龄感、肤色明度冷暖与固有小痣等微特征，严格保留头顶 2%–5% 呼吸边不裁切，并对单张大倾角/遮挡自拍优先提醒补充正面/半侧照；重申严禁跳过本地 Pillow 合图直接一次生出整张 `16:9` 设定图。
+- **修复豆包工作升级同步盲区与旧插件告警（`install_hosts.py` / `test_install_hosts.py`）**：
+  - `plugin-zip` 模式下运行 `install.py --all-hosts` / `--doubao-work` 时，自动探测豆包工作当前活跃 Profile（对照 `Local State` 的 `last_used`）的 `.user_skills/`：若已存在本插件管理的技能目录，自动同步升级全部技能与总控入口（不再只生成 ZIP 而把本地 `.user_skills` 留在旧版）；
+  - 新增只读旧插件体检（`stale_installed_plugins`）：扫描活跃 Profile 的 `plugins/*/plugin.json` 中已导入的旧版 `minimax-design` 私有插件包，对比缺失技能与过期文件数并在回执中给出明确的重导入路径提示。
+
 ## 新增从 0 新建人物资产三步流程与本地 Pillow 无损合图工具（0.8.1）
 
 - **完善 `design-character-lookup` 的「从 0 新建人物资产」工作流（`references/create-character-from-scratch.md`）**：
