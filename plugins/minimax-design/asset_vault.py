@@ -1471,8 +1471,8 @@ def pack_assets(refs: list[str], output: str | None, *, columns: int = 4, thumb_
     images = [it["path"] for it in items if it["kind"] == "image" and it["path"]]
     if output and images:
         out = Path(output)
-        if not out.is_absolute() or out.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-            raise ValueError("output must be an absolute .png/.jpg path")
+        if not out.is_absolute() or out.suffix.lower() not in (".webp", ".png", ".jpg", ".jpeg"):
+            raise ValueError("output must be an absolute .webp/.jpg/.png path")
         if out.exists():
             raise ValueError("output already exists")
         try:
@@ -1500,8 +1500,14 @@ def pack_assets(refs: list[str], output: str | None, *, columns: int = 4, thumb_
         else:
             graph = ";".join(chains) + ";" + "".join(f"[t{i}]" for i in range(len(images))) + \
                 f"xstack=inputs={len(images)}:layout={layout}:fill=black[out]"
+        codec_args: list[str] = []
+        ext = out.suffix.lower()
+        if ext == ".webp":
+            codec_args = ["-quality", "92"]
+        elif ext in (".jpg", ".jpeg"):
+            codec_args = ["-q:v", "2"]
         proc = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *inputs,
-                               "-filter_complex", graph, "-map", "[out]", "-frames:v", "1", str(out)],
+                               "-filter_complex", graph, "-map", "[out]", "-frames:v", "1", *codec_args, str(out)],
                               capture_output=True, timeout=60)
         if proc.returncode == 0:
             result.update(contact_sheet=str(out), columns=cols, rows=rows)

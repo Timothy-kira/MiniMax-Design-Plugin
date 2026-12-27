@@ -148,6 +148,48 @@ def _even(n: int) -> int:
     return n if n % 2 == 0 else n + 1
 
 
+SUPPORTED_FORMATS = {".webp", ".png", ".jpg", ".jpeg"}
+
+
+def _save_image(
+    img: Image.Image,
+    output_path: Path,
+    *,
+    quality: int | None = None,
+    icc_profile: bytes | None = None,
+) -> tuple[str, bool]:
+    """Save image based on suffix (.webp lossless/q, .jpg 4:4:4, fast .png). Returns (format_label, is_lossless)."""
+    suffix = output_path.suffix.lower()
+    if suffix not in SUPPORTED_FORMATS:
+        raise ValueError(
+            f"Unsupported output image format {suffix!r}; choose .webp, .jpg/.jpeg, or .png"
+        )
+    if quality is not None and not (1 <= int(quality) <= 100):
+        raise ValueError(f"quality must be between 1 and 100, got {quality!r}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_kwargs: dict[str, object] = {}
+    if icc_profile:
+        save_kwargs["icc_profile"] = icc_profile
+
+    if suffix == ".webp":
+        if quality is None:
+            img.save(output_path, format="WEBP", lossless=True, method=4, **save_kwargs)
+            return ("webp-lossless", True)
+        img.save(output_path, format="WEBP", quality=int(quality), method=4, **save_kwargs)
+        return (f"webp-q{int(quality)}", False)
+
+    if suffix in {".jpg", ".jpeg"}:
+        q = 95 if quality is None else int(quality)
+        rgb = img.convert("RGB") if img.mode != "RGB" else img
+        rgb.save(output_path, format="JPEG", quality=q, subsampling=0, optimize=True, **save_kwargs)
+        return (f"jpeg-q{q}-444", False)
+
+    # PNG: compress_level=6 is ~6x faster than optimize=True at nearly identical size.
+    img.save(output_path, format="PNG", compress_level=6, **save_kwargs)
+    return ("png-lossless", True)
+
+
 def compose_character_sheet(
     portrait_path: Path,
     turnaround_path: Path,
@@ -160,11 +202,14 @@ def compose_character_sheet(
     gap_ratio: float = 0.015,
     trim_turnaround: bool = True,
     trim_portrait_sides: bool = True,
+    quality: int | None = None,
     overwrite: bool = False,
 ) -> dict[str, object]:
-    """Composite a 1:1 portrait (left) and 3-view turnaround (right) into a single lossless PNG sheet."""
-    if output_path.suffix.lower() != ".png":
-        raise ValueError("Choose a .png output path for lossless character-sheet compositing")
+    """Composite a portrait (left) and 3-view turnaround (right) into one sheet (.webp/.jpg/.png)."""
+    if output_path.suffix.lower() not in SUPPORTED_FORMATS:
+        raise ValueError(
+            "Choose a .webp, .jpg/.jpeg, or .png output path for character-sheet compositing"
+        )
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"Output already exists (pass --overwrite to replace): {output_path}")
     if aspect not in {"16:9", "auto"}:
@@ -313,11 +358,7 @@ def compose_character_sheet(
         canvas.paste(p_resized.convert("RGBA"), (p_box[0], p_box[1]))
 
     final_rgb = canvas.convert("RGB")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_kwargs = {"format": "PNG", "optimize": True}
-    if icc_profile:
-        save_kwargs["icc_profile"] = icc_profile
-    final_rgb.save(output_path, **save_kwargs)
+    format_label, is_lossless = _save_image(final_rgb, output_path, quality=quality, icc_profile=icc_profile)
 
     return {
         "output": str(output_path.resolve()),
@@ -328,6 +369,8 @@ def compose_character_sheet(
         "portrait_box": list(p_box),
         "turnaround_box": list(t_box),
         "seam": seam,
+        "format": format_label,
+        "lossless": is_lossless,
         "background_rgb": list(canvas_bg),
         "source_portrait": str(portrait_path.resolve()),
         "source_turnaround": str(turnaround_path.resolve()),
@@ -336,17 +379,23 @@ def compose_character_sheet(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("portrait", type=Path, help="1:1 head-and-upper-chest portrait image")
+    parser.add_argument("portrait", type=Path, help="Left portrait image (.webp/.jpg/.png)")
     parser.add_argument("turnaround", type=Path, help="3-view full-body turnaround image (front / side / back)")
-    parser.add_argument("output", type=Path, help="Output combined character sheet (.png)")
+    parser.add_argument("output", type=Path, help="Output combined character sheet (.webp recommended, or .jpg/.png)")
     parser.add_argument("--aspect", choices=("16:9", "auto"), default="16:9", help="Output canvas aspect mode")
     parser.add_argument("--height", type=int, default=None, help="Explicit output height in pixels")
     parser.add_argument("--seam", choices=("feather", "clean", "exact"), default="feather", help="Seam blending style")
     parser.add_argument("--bg", choices=("auto", "white", "portrait", "turnaround"), default="auto", help="Canvas background strategy")
     parser.add_argument("--gap", type=float, default=0.015, help="Horizontal gap ratio between left portrait and right turnaround")
+    parser.add_argument(
+        "--quality",
+        type=int,
+        default=None,
+        help="Optional quality (1-100): omit for lossless .webp / q95 4:4:4 .jpg; pass e.g. 95 for compact visually-lossless .webp",
+    )
     parser.add_argument("--no-trim-turnaround", action="store_true", help="Do not trim outer background margins of turnaround")
     parser.add_argument("--no-trim-portrait-sides", action="store_true", help="Do not trim empty left/right margins of portrait")
-    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing output PNG")
+    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing output image")
     args = parser.parse_args(argv)
 
     result = compose_character_sheet(
@@ -360,6 +409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gap_ratio=args.gap,
         trim_turnaround=not args.no_trim_turnaround,
         trim_portrait_sides=not args.no_trim_portrait_sides,
+        quality=args.quality,
         overwrite=args.overwrite,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))

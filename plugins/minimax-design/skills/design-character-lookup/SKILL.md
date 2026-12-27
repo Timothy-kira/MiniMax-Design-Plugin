@@ -16,7 +16,7 @@ description: 覆盖角色从 0 新建资产（先定左侧 1:1 人脸资产—�
    - **确有硬伤才做最小改动**：仅去遮挡/贴纸/水印、轻微转正或补齐被切头顶，**原图已干净的背景色、光线、肤色与衣领一律原样保留**——严禁为了套模板强行改成浅灰/浅米灰底或白衬衫，也严禁堆砌「浓眉、清晰下颌线」等泛化骨相词覆盖原图；
    - **无参考照才纯新建**：按 `1:1` 正面头肩平视、头顶留 2%–5% 呼吸边、清爽素色底（默认明亮纯白或贴合肤色的自然浅底，不强求浅灰）生成。确认后以 `asset_tier="origin"`、`category="character_portrait"` 入库并绑定 `default_portrait_asset_id`。
 2. **以第一步人脸资产锁脸生成全身三视图**：推荐 `4:3` 或 `3:2` 横版，从左到右严格并排等高的「正面全身（自然垂臂直立）｜正侧面全身（默认朝左 `90°`）｜背面全身（`180°`）」，头脚齐平；背景与光感灵活贴合第一步实际底色（或清爽纯白底，不强行指定浅灰/浅米灰）。**严禁跳过本步和第三步直接让生图模型一次重画整张「左大头像 + 右三视图」**。确认后以 `asset_tier="origin"`、`category="character_turnaround"`、`parents=[人脸资产ID]` 入库。
-3. **本地 Pillow 无损合图（严禁调用图像生成技能）**：运行随包脚本 `python scripts/compose_character_sheet.py <1:1人脸.png> <三视图.png> <清晰总设定.png>`，纯本地像素合成左大头像 + 右三视图的完整清晰角色母设定图（不二次重绘、零脸型肤色漂移；左侧为实拍自然底原图时可选 `--seam clean` 或 `--seam feather`）。核对后以 `asset_tier="origin"`、`category="character_sheet"`、`parents=[人脸资产ID, 三视图ID]` 入库并绑定 `default_turnaround_asset_id`；如需正侧面打码交付版，再用本地 `scripts/mosaic_turnaround.py` 打码并另存 `variant`。
+3. **本地 Pillow 无损合图（严禁调用图像生成技能）**：运行随包脚本 `python scripts/compose_character_sheet.py <1:1人脸> <三视图> <清晰总设定.webp|.jpg|.png>`，纯本地像素合成左大头像 + 右三视图的完整清晰角色母设定图（不二次重绘、零脸型肤色漂移；不强制转 `.png`，推荐 `.webp` 默认真无损或 `--quality 95`、也支持 `.jpg` `4:4:4` 与 `.png`；左侧为实拍自然底原图时可选 `--seam clean` 或 `--seam feather`）。核对后以 `asset_tier="origin"`、`category="character_sheet"`、`parents=[人脸资产ID, 三视图ID]` 入库并绑定 `default_turnaround_asset_id`；如需正侧面打码交付版，再用本地 `scripts/mosaic_turnaround.py` 打码（同样支持 `.webp`/`.jpg`/`.png`）并另存 `variant`。
 
 ## 路线 B：已有角色的设定核查与整套换装三视图
 

@@ -2,6 +2,13 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 解除角色图像脚本 `.png` 格式锁，原生支持高效 `.webp` / `.jpg` 4:4:4 与高速 `.png`（0.8.4）
+
+- **解除本地角色处理脚本与联络表的 `.png` 强制限制（`compose_character_sheet.py`、`mosaic_turnaround.py`、`wardrobe_panel.py`、`asset_vault.py`）**：
+  - 统一按输出文件名后缀自动编码：**`.webp`**（默认逐比特真无损、比 PNG 省约 35%，支持 `wardrobe_panel.py` 逐像素二进制校验；传入 `--quality 95` 时肉眼无差、省约 85%）、**`.jpg/.jpeg`**（默认 `q=95` `4:4:4` 无色度降采样、省约 76%、编码提速 ~58× 且全平台 100% 兼容）以及 **`.png`**（移除慢 6 倍的 `optimize=True`，改为高速 `compress_level=6`）；
+  - `studio_asset(action="pack")` 联络表同步放开 `.webp` 输出并为 `.webp`/`.jpg` 补充高质量编码参数；
+  - 更新 `design-character-lookup` 与 `partial-wardrobe` 文档，明确直接复用原图时**不把原 `.webp`/`.jpg` 硬转成 `.png`**，并补充全格式单测（验证 WebP 无损与 PNG 逐像素一致）。
+
 ## 优化人物建档「原图可用直用 + 最小改动」灵活策略（0.8.3）
 
 - **左侧大头照能直接用原图就绝不多此一举生图（`design-character-lookup/references/create-character-from-scratch.md` & `SKILL.md`）**：

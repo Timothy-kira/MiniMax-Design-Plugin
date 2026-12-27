@@ -11,7 +11,7 @@
 ### 先做三级分流判断（减少一切非必要修改）
 
 1. **情况 A：用户给的照片本身就能当大头照 → 直接用原图（零生图，最推荐）**
-   - 只要参考照片满足：**五官清晰、正面或接近正面、画质够用、没有严重挡脸的遮挡物或大片水印/贴纸**，就直接采用原图（若长宽比不是 `1:1`，最多在本地无损裁成 `1:1` 或直接保留可用构图），**完全不要再送进图像生成/编辑模型重画一遍**。
+   - 只要参考照片满足：**五官清晰、正面或接近正面、画质够用、没有严重挡脸的遮挡物或大片水印/贴纸**，就直接采用原图（若长宽比不是 `1:1`，最多在本地无损裁成 `1:1` 或直接保留可用构图），**完全不要再送进图像生成/编辑模型重画一遍，也不要多此一举把原图 `.webp`/`.jpg` 硬转成 `.png`**（Studio Vault 原生零拷贝支持 `.webp`/`.jpg`/`.png`/`.heic`/`.avif`）。
    - 这样能 100% 零损保留原始五官、肤色明度、冷暖底调与神态质感，后续直接进入第二步和第三步合图即可。
 2. **情况 B：参考照片大致可用，但有明确局部硬伤 → 仅做「最小改动」编辑（能不动就不动）**
    - 仅在存在**明确影响使用的硬伤**时才调用图像编辑工具：例如手/贴纸/耳机挡脸、大面积文字水印、极端歪斜或大幅俯仰角、头顶被严重切掉、或背景极度杂乱导致主体难以辨认。
@@ -68,22 +68,23 @@
 - 脚本原生兼容两类左侧头像：
   - 若两侧均为干净浅底（纯白或清爽浅色），默认自动对齐轻微底色差并以 `--seam feather` 柔化融底；
   - 若左侧是直接复用的实拍自然背景原图，脚本不会误伤原图背景像素，可按视觉观感选用 `--seam clean`（利落分隔边缘）或 `--seam feather`（边缘柔和过渡），也支持 `--bg auto|white|portrait|turnaround` 与 `--aspect 16:9|auto`；
-- 脚本同时自动裁掉三视图外侧冗余留白（不裁人物）、以头部安全盒保护头廓零裁切，输出无损 PNG 与精确 `split_x` 坐标回执。
+- 脚本同时自动裁掉三视图外侧冗余留白（不裁人物）、以头部安全盒保护头廓零裁切，并**按输出文件名后缀自由保存为 `.webp`（默认真无损、比 PNG 省约 35%，传 `--quality 95` 可省约 85%）、`.jpg`（默认 `q=95` `4:4:4` 无色度降采样、省约 76% 且 50ms 瞬出、全平台通吃）或 `.png`（高速无损）**，同时输出精确 `split_x` 坐标回执。
 
 ### 本地合图命令
 
 ```text
-python scripts/compose_character_sheet.py portrait-1x1.png turnaround-3view.png character-sheet-clear.png
+python scripts/compose_character_sheet.py portrait-1x1.webp turnaround-3view.webp character-sheet-clear.webp
 ```
 
 常用可选参数：
+- **输出格式按后缀自动选**：`.webp`（推荐，默认逐比特无损；加 `--quality 95` 肉眼无差且仅约 1/6 体积）、`.jpg`（默认 `q=95` `4:4:4`，全平台 100% 兼容且极快）或 `.png`；
 - `--aspect 16:9`（默认，输出与标准横版总设定图一致的 `16:9` 构图）或 `--aspect auto`（按原高完全保留原宽无裁边并排）；
 - `--seam feather`（默认，头像右缘柔化融底） / `clean`（干净留白分隔，适合左侧直接复用带自然背景的实拍原图） / `exact`（完全不动底色逐像素直拼）；
-- `--bg auto|white|portrait|turnaround`、`--height <像素高度>`、`--overwrite`。
+- `--bg auto|white|portrait|turnaround`、`--height <像素高度>`、`--quality <1-100>`、`--overwrite`。
 
 ### 验收、归档与按需打码
 
-1. 打开生成的 `character-sheet-clear.png` 核对整体比例、拼缝过渡、头像头顶轮廓与三视图头脚完整无裁切；
+1. 打开生成的 `character-sheet-clear.webp`（或 `.jpg`/`.png`）核对整体比例、拼缝过渡、头像头顶轮廓与三视图头脚完整无裁切；
 2. 将合图成品作为角色总设定母版登记入库并绑定完整血缘：
    - `studio_asset(action="register", path=<总设定清晰图路径>, asset_tier="origin", kind="image", category="character_sheet", reuse_scope="universe", entity=<角色英文名>, parents=[<1:1人脸资产ID>, <三视图资产ID>])`
    - 通过 `studio_entity(action="upsert", ..., default_turnaround_asset_id=<总设定清晰图ID>)` 绑定为默认设定图，同时保留独立的 1:1 人脸资产与三视图母版不删除；

@@ -114,6 +114,75 @@ class ComposeCharacterSheetTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             compositor.compose_character_sheet(portrait, turnaround, out)
 
+    def test_multi_format_outputs_webp_lossless_webp_q95_and_jpeg_444(self):
+        portrait = _make_mock_portrait(self.root / "p.png", size=512, bg=(250, 250, 250))
+        turnaround = _make_mock_turnaround(self.root / "t.png", size=(720, 540), bg=(242, 242, 242))
+
+        out_png = self.root / "sheet.png"
+        out_webp_ll = self.root / "sheet_ll.webp"
+        out_webp_q = self.root / "sheet_q95.webp"
+        out_jpg = self.root / "sheet.jpg"
+
+        info_png = compositor.compose_character_sheet(portrait, turnaround, out_png, aspect="16:9")
+        info_ll = compositor.compose_character_sheet(portrait, turnaround, out_webp_ll, aspect="16:9")
+        info_q = compositor.compose_character_sheet(portrait, turnaround, out_webp_q, aspect="16:9", quality=95)
+        info_jpg = compositor.compose_character_sheet(portrait, turnaround, out_jpg, aspect="16:9")
+
+        self.assertEqual(info_png["format"], "png-lossless")
+        self.assertTrue(info_png["lossless"])
+        self.assertEqual(info_ll["format"], "webp-lossless")
+        self.assertTrue(info_ll["lossless"])
+        self.assertEqual(info_q["format"], "webp-q95")
+        self.assertFalse(info_q["lossless"])
+        self.assertEqual(info_jpg["format"], "jpeg-q95-444")
+        self.assertFalse(info_jpg["lossless"])
+
+        # Lossless WebP is bit-exact identical to PNG and even more compact on flat graphics
+        with Image.open(out_png) as im_png, Image.open(out_webp_ll) as im_ll, Image.open(out_webp_q) as im_q, Image.open(out_jpg) as im_jpg:
+            self.assertEqual(im_png.format, "PNG")
+            self.assertEqual(im_ll.format, "WEBP")
+            self.assertEqual(im_q.format, "WEBP")
+            self.assertEqual(im_jpg.format, "JPEG")
+            self.assertEqual(im_png.tobytes(), im_ll.tobytes())
+            self.assertEqual(im_q.size, im_png.size)
+            self.assertEqual(im_jpg.size, im_png.size)
+        self.assertLess(out_webp_ll.stat().st_size, out_png.stat().st_size)
+        self.assertLess(out_webp_q.stat().st_size, out_png.stat().st_size)
+
+    def test_mosaic_turnaround_and_wardrobe_panel_support_webp_and_jpg(self):
+        portrait = _make_mock_portrait(self.root / "p.png", size=512)
+        turnaround = _make_mock_turnaround(self.root / "t.png", size=(720, 540))
+        sheet = self.root / "base.webp"
+        info = compositor.compose_character_sheet(portrait, turnaround, sheet, aspect="16:9")
+
+        mosaic_script = SCRIPT.parent / "mosaic_turnaround.py"
+        masked_webp = self.root / "masked.webp"
+        masked_jpg = self.root / "masked.jpg"
+        for out_file in (masked_webp, masked_jpg):
+            subprocess.run(
+                [sys.executable, str(mosaic_script), str(sheet), str(out_file),
+                 "--front", "420", "20", "480", "100", "--side", "540", "20", "600", "100"],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertTrue(out_file.is_file())
+
+        wardrobe_script = SCRIPT.parents[2] / "partial-wardrobe/scripts/wardrobe_panel.py"
+        split_x = str(info["split_x"])
+        cropped = self.root / "right.webp"
+        rejoined_webp = self.root / "rejoined.webp"
+        rejoined_jpg = self.root / "rejoined.jpg"
+        subprocess.run(
+            [sys.executable, str(wardrobe_script), "crop", str(sheet), split_x, str(cropped)],
+            check=True, capture_output=True, text=True,
+        )
+        for out_file in (rejoined_webp, rejoined_jpg):
+            proc = subprocess.run(
+                [sys.executable, str(wardrobe_script), "join", str(sheet), split_x, str(cropped), str(out_file)],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertIn("Verified unchanged portrait", proc.stdout)
+            self.assertTrue(out_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
