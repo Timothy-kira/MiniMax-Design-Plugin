@@ -25,13 +25,15 @@ description: 视觉无损高画质本地工程剪辑（零波形图纯结构化�
 
 ## 标准剪辑与声音检视操作流
 
-1. **看画面 + 听声音（并发 1 回合摸清全貌）**：
-   - `inspect_edit_media(source=..., view="shots")`：返回 `<40 行` 硬切镜头表与 `≤1536×1152`（`≥22px` 粗体帧码角标、0 散装 PNG）故事板；
+1. **看画面 + 听声音 + 自动持久化分镜切点（并发 1 回合摸清全貌）**：
+   - `inspect_edit_media(source=..., view="shots")`：返回 `<40 行` 硬切镜头表与 `≤1536×1152`（`≥22px` 粗体帧码角标、0 散装 PNG）故事板，并**按视频内容指纹将 `cut_frames` 与 `shots` 自动持久化至 `~/.minimax-design/cache/edit/shot_index/`**（后续重查、跨会话或复制改名均 `<2ms` 直接复用，绝不重复解全片帧差；若需固化人工/VLM 精修切点，传 `cut_frames=[...], save_cuts=True` 即可永久覆盖复用，且 `probe_edit_media` 会直接附带 `cached_shots`）；
    - `inspect_edit_audio(source=...)`（加 `transcribe=True` 可同步附带逐词时间戳，加 `trim_silences=True` 可直出 `suggested_keep_clips`）：`<0.15s` 返回全片人声段、气口/瞬态音效与静音下刀帧。
 2. **局部精修动作与表情切点**：
    - `inspect_edit_media(source=..., view="range", start_frame=..., end_frame=..., crop=[x0, y0, x1, y1])`：局部放大脸部/手部并同时返回该窗口的 `motion_summary.settled_spans` 与 10ms `audio_summary`。
 3. **单次无损/视觉无损合片（`assemble_edit_video`）**：
-   - 默认保留同步原声（`audio_mode="source"`，接缝 `5ms` 余弦微淡变防爆音），支持单帧定格（`{"source": ..., "freeze_frame": 36, "duration_s": 1.0}`）、变速（`"speed": 0.5..4.0`）、异分辨率自动适配（`fit="auto"`）及 `audio_events` 一步混入 SFX/BGM（设 `"duck_db": -6.0` 自动在对白处平滑压低配乐）。
+   - **按镜号直接复用分镜切点**：`clips` 中除 `start_frame`/`end_frame` 外，可直接写 `{"source": ..., "shot": 0}` 或 `{"source": ..., "shots": [0, 3]}`（如一键剔除中段分镜 1、2，可选配 `trim_head_frames`/`trim_tail_frames` 微修首尾），底层直接读取已缓存的分镜切点表（CLI 支持 `--clip "a.mp4:shots0,3"`）。
+   - **原生单次平滑遮幅/上下黑边动画（`letterbox`）**：需要静态电影黑边或按帧平滑推入/退出黑边 + 画面零缩放上下移位时，直接在顶层或单段 `clip` 传 `letterbox={"bar_px": 138, "shift_y_px": 138, "in_s": [4.67, 5.42], "out_s": [11.42, 12.17], "easing": "cosine"}`（或静态 `letterbox=138` / `{"ratio": "2.39:1"}`）。**严禁**手搓 FFmpeg 动态高度 `crop`、按帧 `drawbox`（FFmpeg 7 中二者宽高坐标仅在初始化 `t=NAN` 求值一次）或把视频切成几十个单帧片段。
+   - 默认保留同步原声（`audio_mode="source"`，接缝 `5ms` 余弦微淡变防爆音），支持单帧定格（`{"source": ..., "freeze_frame": 36, "duration_s": 1.0}`）、变速（`"speed": 0.5..4.0`）、异分辨率自动适配（`fit="auto"`）及 `audio_events` 一步混入 SFX/BGM（设 `"duck_db": -6.0` 自动在对白处平滑压低配乐）。局部区间去 BGM/杂音用 `process_audio_bgm(mode="remove_bgm"|"remove_vocals", start=..., end=...)`，**绝不用整段分离/增强人声轨替换原本无配乐或静音的原声区间**。
    - **混合编码 GOP Smart-Cut + 嵌套配方自动展平 + 单段缓存**：同画幅时间线（即使混有 H.264 与 HEVC 素材）自动按主导编码执行关键帧 GOP `-c:v copy` **零损直拷**，仅编码非关键帧切口与少数异编码片段；若误传入上一轮预览 MP4，底层自动通过配方缓存展平回原始母片防止多代压损；微调 1 处切点时未改动段自动命中单段缓存 `0` 重编复用。
    - **全设备画质优先校准（`SCHEMA = 6`）**：覆盖 NVIDIA NVENC、Apple Silicon VideoToolbox、Intel QSV、AMD AMF、Linux VAAPI 与多核 CPU `libx265`/`libx264`，在 `1.45×` 防膨胀门禁内按**画质优先（55% PSNR/SSIM）**选路，并以时间线内**最高码率母片**锚定画质档位（防止低码率插片拉低全片清晰度）。
 4. **交付前接缝验收**：

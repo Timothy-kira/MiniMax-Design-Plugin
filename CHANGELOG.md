@@ -2,6 +2,18 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 区间音频分离 100% 原声直通、原生单次平滑遮幅动画 `letterbox` 与视频分镜 Cut 点跨会话持久化复用（0.9.1）
+
+- **区间音频分离回拼修复与无配乐/静音段 100% 原声自动直通保护（`audio_separation.py` / `separate_audio.py` / `cloud_cinematic_sep.py`）**：
+  - 将高质量模式（`quality="high"`）`mix_cinematic_stems` 默认 `speech_gain_db` 与 `sfx_gain_db` 归零为 **`0.0 dB`**（消除未经授权的 `+6.5 dB` 全轨增强人声污染），补齐 `[start, end]` 精确交叉淡化回拼至区间外 100% 原声及 PyAV 零重编码视频回填；
+  - `fast` 与 `high` 双档默认开启 **`preserve_clean_intervals=true`**：以 50ms 窗口自动识别原声静音或无配乐能量区间，即使未显式传 `start`/`end`（如 15s 视频仅前 2s 有音乐、后 13s 无配乐/静音），后 13s 也自动平滑直通 **100% 逐采样原始音轨**（24-bit PCM 零重采样/神经网络底噪）。
+- **原生单次平滑电影遮幅/上下黑边推入退出动画与零缩放画面移位（`fast_media.py` `letterbox`）**：
+  - `assemble_edit_video` 顶层与单段 `clip`（及 `edit_cli.py assemble --letterbox`）原生支持 `letterbox`（像素高度如 `138`、画幅比如 `{"ratio": "2.39:1"}`，或动态缓动 `{"bar_px": 138, "shift_y_px": 138, "in_s": [4.67, 5.42], "out_s": [11.42, 12.17], "easing": "cosine"}`）；
+  - 底层自动编译为同源 `split + overlay:eval=frame` 与 `pad + crop` 逐帧 `y` 位移（规避 FFmpeg 7 中 `crop` 宽高与 `drawbox` 仅在初始化 `t=NAN` 求值一次、`overlay` 默认 `eval=init` 的报错陷阱，杜绝将视频拆成数十个单帧片段）；未进入黑边动画区间的相邻片段自动跳过滤镜并保持 0% 损耗 GOP Smart-Cut 直拷。
+- **视频分镜 Cut 点内容指纹级跨会话持久化与按镜号直接剪辑复用（`inspect_media.py` / `fast_media.py` / `edit_cli.py`）**：
+  - `inspect_edit_media` 首次扫描后自动以 `< 0.5ms` 内容指纹（体积 + 首/中/尾 256KB SHA-256）将 `cut_frames`、`shots` 与帧差曲线持久化至 `~/.minimax-design/cache/edit/shot_index/`——文件移动、复制改名或跨宿主会话重查均 `< 2ms` 秒级命中（`shot_cache_hit: true`），支持 `cut_frames=[...], save_cuts=True` 固化精修切点，且 `probe_edit_media` 自动附带 `cached_shots`；
+  - `assemble_edit_video` 直接支持 `{"source": ..., "shot": 0}` 或 `{"shots": [0, 3]}`（含负索引与 `trim_head_frames`/`trim_tail_frames`，CLI 支持 `--clip "a.mp4:shots0,3"`）按镜号抽选拼接；同时将 `install.py` 的 Windows/Linux NVIDIA CUDA 12 动态库补齐改为非阻塞后台静默进程，确保全宿主同步秒级完成。
+
 ## Agent 原生结构化一维声音感知、零配置硬件加速 Whisper、VLM 画面检视、全平台画质优先剪辑与双语字幕光学居中（0.9.0）
 
 - **新增零波形图纯结构化一维声音感知工具 `inspect_edit_audio`（`inspect_audio.py` / `edit_cli.py audio`）**：

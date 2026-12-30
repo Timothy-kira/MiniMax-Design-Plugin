@@ -20,7 +20,7 @@ description: 本地离线人声/特效声(SFX)/纯背景音乐无损分轨、区
 3. **`process_audio_bgm`**（统一音频分离 / 去音乐 / 换 BGM / 视频回填入口）
    - 通过 `mode` 串联全部常见场景，按区间时长**自动决策同步直出还是后台脱离执行**（需要 UVR 分离且区间 > 50 秒自动转后台独立进程，避免撞 120 秒 MCP 超时；也可用 `execution="sync" | "background"` 显式指定）：
      - `mode="separate"`：默认执行**四轨无损分轨**（`separate_sfx=true`）—— 一次流式推理同时拆出**人声（`vocals`）**、**独立特效声/瞬态音效（`sfx`）**、**纯背景音乐（`bgm`）**及**完整伴奏（`accompaniment`）**，满足 `vocals + sfx + bgm == 原音频`，便于剪辑时完整保留或单独精调特效声、只消掉纯 BGM；若只需要传统人声/伴奏两轨，传 `separate_sfx=false`。默认全片，也可传 `start` / `end` 仅处理目标区间。
-     - `mode="remove_bgm"`：仅对 `[start, end]` 区间做 UVR 分离 + 频谱中值掩码压掉持续音乐、**保留对白与瞬态特效声**，边界以 `0.1s` 线性交叉淡化接回**区间外逐采样不动的原声**；可选同时传 `sfx_output` / `bgm_output` / `vocals_output` 顺带留存独立特效声与分轨，或直接传 `output_video` 流拷贝视频轨无损回填新视频（零画面重编码）。
+     - `mode="remove_bgm"`：仅对 `[start, end]` 区间做分离压掉持续音乐、**保留对白与瞬态特效声**（`fast` 与 `high` 双档均默认零未经授权人声增益，边界以 `0.1s` 交叉淡化接回**区间外 100% 逐采样不动的原声**；即便未传 `start`/`end`，默认 `preserve_clean_intervals=true` 也会自动识别无 BGM 或静音子区间并直通 100% 原声，**绝不用整段分离/增强人声轨覆盖原本干净的后半段原声**）；可选同时传 `sfx_output` / `bgm_output` / `vocals_output` 留存分轨，或直接传 `output_video` 流拷贝视频轨无损回填新视频（零画面重编码）。
      - `mode="remove_vocals"`：与 `remove_bgm` 对称——仅对 `[start, end]` 秒区间分离并**剔除杂音人声/语气词/咳嗽/画外音**，完整保留该区间内的环境底噪、动作音效与背景音乐，边界平滑交叉淡化接回**区间外逐采样不动的原声**，并支持传 `output_video` 一步视频流零重编码回填（`source` 同样支持本地路径或 `https://` 附件链接）。
      - `mode="replace_bgm"`：**一条龙流式换 BGM** —— 去除旧背景音乐（可选通过 `clean_audio` 保存无损干净底轨；若 `clean_audio` 已存在则自动跳过 UVR 分离直接复用），按增益、偏移、淡入淡出与循环流式混入 `new_bgm_path`（也可直接传 Studio Vault 中的 **`new_bgm_asset_id`**，自动取用完整无损原文件并在传 `script_id` 时记入跨剧用曲记录），并可选直拷画面流回填 `output_video`。注意：本工具产出的分轨属于单次剪辑临时底轨，**与 `studio_audio` 管理的长期剪辑 SFX/BGM 素材库严格隔离**。
      - `mode="mix_bgm"`：跳过模型分离，直接把现有音轨（或上一步保存的 `clean_audio`）与 `new_bgm_path` 高速流式混音并可选回填视频；适合调整 BGM 音量或换歌时半秒重出。
@@ -45,7 +45,8 @@ description: 本地离线人声/特效声(SFX)/纯背景音乐无损分轨、区
 | `sfx_gain` | `1.2` | 去背景音乐时保留瞬态音效的叠加系数（`processed = vocals + fx * sfx_gain`） |
 | `harmonic_weight` | `1.25` | 持续音乐压制权重（时间中值 97 帧、频率中值 41 频点、高斯平滑 σ=0.5，512 采样对齐分块与整段逐字节一致） |
 | `crossfade_seconds` | `0.1` | 区间去音乐边界接回原声的线性交叉淡化时长（秒） |
-| `bgm_gain_db` / `voice_gain_db` | `-12.0` / `0.0` | 换/混 BGM 时新配乐与原声底轨增益（dB） |
+| `bgm_gain_db` / `voice_gain_db` | `-12.0` / `0.0` | 换/混 BGM 时新配乐与原声底轨增益（dB，双档默认 `voice_gain_db=0.0` 不擅自放大或染色人声） |
+| `preserve_clean_intervals` | `true` | `remove_bgm` / `remove_vocals` / `replace_bgm` 下自动对无配乐/无目标杂音或静音子区间直通 **100% 原始采样**（例如 15s 视频仅前 2s 有音乐、后 13s 无音乐/静音时，后 13s 自动保持 100% 原声，绝不混入神经网络全轨底噪或增益） |
 | `bgm_start` / `bgm_fade_in` / `bgm_fade_out` / `bgm_loop` | `0.0` / `0.5` / `1.0` / `true` | 新 BGM 切入偏移、淡入/淡出时长及不足时长自动循环 |
 | `video_audio_codec` | `"auto"` | 视频零重编码回填时的音轨编码：`.mp4` 默认 `aac`（256 kbps + `faststart`）、`.mov` 默认无损 `pcm_s24le`、`.mkv` 默认无损 `flac` |
 | `use_stem_cache` | `true` | 开启跨任务持久化分轨缓存（`~/.minimax-design/audio-separation/stem-cache/{fast,high}`，LRU 上限防膨）：对同一源文件跑过全片或覆盖区间分轨后，后续任何子区间去音乐（如去除 `xx s` 到 `yy s`）、改增益或换 BGM 均按精确采样切片秒级复用，**零重复 ML 推理** |

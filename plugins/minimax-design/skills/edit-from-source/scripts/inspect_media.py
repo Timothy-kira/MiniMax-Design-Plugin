@@ -15,10 +15,12 @@ from __future__ import annotations
 
 from fractions import Fraction
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -358,6 +360,228 @@ def _render_vlm_sheets(
     return written
 
 
+def _media_content_fingerprint(src_path: Path) -> str:
+    """Fast (<0.5ms) content-addressed fingerprint (size + head/mid/tail 256KB SHA-256) so moved/copied/cached videos share cut points."""
+    st = src_path.stat()
+    size = int(st.st_size)
+    chunk = 262144
+    h = hashlib.sha256()
+    h.update(f"v1|{size}|".encode("utf-8"))
+    with src_path.open("rb") as fh:
+        if size <= chunk * 3:
+            h.update(fh.read())
+        else:
+            h.update(fh.read(chunk))
+            fh.seek(max(0, (size // 2) - (chunk // 2)))
+            h.update(fh.read(chunk))
+            fh.seek(max(0, size - chunk))
+            h.update(fh.read(chunk))
+    return h.hexdigest()[:28]
+
+
+def _shot_index_cache_file(src_path: Path) -> Path:
+    return edit_cache_subdir("shot_index") / f"{_media_content_fingerprint(src_path)}.json"
+
+
+def _build_shots_list(
+    boundaries: list[int],
+    rel_pts: list[float],
+    fps: float,
+    win_db: list[float] | None = None,
+    win_s: float = 0.02,
+) -> list[dict[str, Any]]:
+    shots: list[dict[str, Any]] = []
+    for s_idx in range(len(boundaries) - 1):
+        sf0, sf1 = int(boundaries[s_idx]), int(boundaries[s_idx + 1])
+        if sf1 <= sf0:
+            continue
+        t0 = round(rel_pts[sf0], 3) if sf0 < len(rel_pts) else round(sf0 / fps, 3)
+        t1 = (
+            round(rel_pts[sf1 - 1] + (1.0 / fps), 3)
+            if (sf1 - 1) < len(rel_pts)
+            else round(sf1 / fps, 3)
+        )
+        mean_db = None
+        peak_db = None
+        if win_db:
+            w0 = max(0, min(len(win_db) - 1, int(t0 / win_s)))
+            w1 = max(w0 + 1, min(len(win_db), int(math.ceil(t1 / win_s))))
+            seg_db = win_db[w0:w1]
+            if seg_db:
+                mean_db = round(sum(seg_db) / len(seg_db), 1)
+                peak_db = round(max(seg_db), 1)
+        shots.append({
+            "shot": len(shots),
+            "start_frame": sf0,
+            "end_frame": sf1,
+            "frames": sf1 - sf0,
+            "start_s": t0,
+            "end_s": t1,
+            "duration_s": round(t1 - t0, 3),
+            **({"mean_db": mean_db, "peak_db": peak_db} if mean_db is not None else {}),
+        })
+    return shots
+
+
+def load_cached_shot_index(src_path: Path | str) -> dict[str, Any] | None:
+    """Read persisted shot cut-point index in <0.5ms without decoding video frames (None if not yet indexed)."""
+    p = Path(src_path).expanduser().resolve()
+    if not p.is_file():
+        return None
+    cfile = _shot_index_cache_file(p)
+    if not cfile.is_file():
+        return None
+    try:
+        doc = json.loads(cfile.read_text(encoding="utf-8"))
+        if doc.get("schema") != 1 or not doc.get("pts_s"):
+            return None
+        total_frames = int(doc["total_frames"])
+        fps = float(doc["fps"])
+        pts_s = [float(x) for x in doc["pts_s"]]
+        first_pts_s = pts_s[0]
+        rel_pts = [max(0.0, t - first_pts_s) for t in pts_s]
+        saved = doc.get("saved_cuts")
+        auto_cuts = [int(c) for c in (doc.get("auto_cuts") or []) if 0 < int(c) < total_frames]
+        if isinstance(saved, list):
+            eff_cuts = sorted({int(c) for c in saved if 0 < int(c) < total_frames})
+            cut_source = "saved"
+        else:
+            eff_cuts = auto_cuts
+            cut_source = "auto"
+        shots = _build_shots_list([0, *eff_cuts, total_frames], rel_pts, fps)
+        return {
+            **doc,
+            "cache_file": str(cfile),
+            "effective_cuts": eff_cuts,
+            "cut_source": cut_source,
+            "shots": shots,
+        }
+    except Exception:
+        return None
+
+
+def get_or_build_shot_index(
+    src_path: Path | str,
+    *,
+    override_cuts: list[int] | None = None,
+    save_cuts: bool = False,
+    reset_cuts: bool = False,
+    refresh: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Return (shot_index_doc, cache_hit), persisting auto & user/agent-refined cut points across sessions."""
+    import av
+
+    p = resolve_media_input(str(src_path), label="source") if isinstance(src_path, str) else src_path.resolve()
+    cfile = _shot_index_cache_file(p)
+    doc = None if refresh else load_cached_shot_index(p)
+    cache_hit = doc is not None
+
+    if doc is None:
+        with av.open(str(p)) as container:
+            if not container.streams.video:
+                raise ValueError(f"No video stream found in {p}")
+            vstream = container.streams.video[0]
+            width = int(vstream.codec_context.width)
+            height = int(vstream.codec_context.height)
+            v_codec = vstream.codec_context.name
+            rate = vstream.average_rate or vstream.base_rate or Fraction(24, 1)
+            fps = float(rate)
+            if not math.isfinite(fps) or fps <= 0 or fps > 240:
+                fps = 24.0
+            vstream.codec_context.thread_type = "AUTO"
+            vstream.codec_context.thread_count = polite_threads()
+            tb = float(vstream.time_base) if vstream.time_base else (1.0 / fps)
+            stream_start_s = float(vstream.start_time) * tb if vstream.start_time is not None else 0.0
+
+            pts_s: list[float] = []
+            diffs: list[float] = []
+            mean_lumas: list[float] = []
+            prev_luma = None
+            for idx, frame in enumerate(container.decode(vstream)):
+                t_s = float(frame.pts * tb) if frame.pts is not None else (idx / fps)
+                pts_s.append(round(t_s, 6))
+                cur_luma = _extract_luma_grid(frame)
+                mean_lumas.append(round(float(cur_luma.mean()), 3))
+                if prev_luma is not None:
+                    diffs.append(round(float(abs(cur_luma - prev_luma).mean()), 4))
+                prev_luma = cur_luma
+
+        total_frames = len(pts_s)
+        if total_frames == 0:
+            raise ValueError(f"Decoded 0 video frames from {p}")
+        auto_cuts = _detect_shot_cuts(diffs)
+        # Preserve previously saved custom cuts across refresh unless reset_cuts=True
+        prev_saved = None
+        if not reset_cuts and cfile.is_file():
+            try:
+                old_doc = json.loads(cfile.read_text(encoding="utf-8"))
+                if isinstance(old_doc.get("saved_cuts"), list):
+                    prev_saved = [int(c) for c in old_doc["saved_cuts"] if 0 < int(c) < total_frames]
+            except Exception:
+                prev_saved = None
+        doc = {
+            "schema": 1,
+            "width": width,
+            "height": height,
+            "video_codec": v_codec,
+            "fps": fps,
+            "total_frames": total_frames,
+            "stream_start_s": stream_start_s,
+            "pts_s": pts_s,
+            "diffs": diffs,
+            "mean_lumas": mean_lumas,
+            "auto_cuts": auto_cuts,
+            "saved_cuts": prev_saved,
+            "updated_at": round(time.time(), 3),
+        }
+
+    total_frames = int(doc["total_frames"])
+    mutated = not cache_hit
+    if reset_cuts and doc.get("saved_cuts") is not None:
+        doc["saved_cuts"] = None
+        mutated = True
+    if save_cuts and override_cuts is not None:
+        cleaned = sorted({int(c) for c in override_cuts if 0 < int(c) < total_frames})
+        doc["saved_cuts"] = cleaned
+        mutated = True
+
+    if mutated:
+        doc["updated_at"] = round(time.time(), 3)
+        to_save = {
+            k: doc[k]
+            for k in (
+                "schema", "width", "height", "video_codec", "fps", "total_frames",
+                "stream_start_s", "pts_s", "diffs", "mean_lumas", "auto_cuts", "saved_cuts", "updated_at",
+            )
+        }
+        tmp_f = cfile.with_name(f".{cfile.name}.{os.getpid()}.tmp")
+        try:
+            tmp_f.write_text(json.dumps(to_save, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_f, cfile)
+        except OSError:
+            if tmp_f.exists():
+                tmp_f.unlink(missing_ok=True)
+
+    pts_s = [float(x) for x in doc["pts_s"]]
+    rel_pts = [max(0.0, t - pts_s[0]) for t in pts_s]
+    fps = float(doc["fps"])
+    if override_cuts is not None and not reset_cuts:
+        eff_cuts = sorted({int(c) for c in override_cuts if 0 < int(c) < total_frames})
+        cut_source = "saved" if save_cuts else "explicit"
+    elif isinstance(doc.get("saved_cuts"), list):
+        eff_cuts = sorted({int(c) for c in doc["saved_cuts"] if 0 < int(c) < total_frames})
+        cut_source = "saved"
+    else:
+        eff_cuts = [int(c) for c in (doc.get("auto_cuts") or []) if 0 < int(c) < total_frames]
+        cut_source = "auto"
+
+    doc["cache_file"] = str(cfile)
+    doc["effective_cuts"] = eff_cuts
+    doc["cut_source"] = cut_source
+    doc["shots"] = _build_shots_list([0, *eff_cuts, total_frames], rel_pts, fps)
+    return doc, cache_hit
+
+
 def _inspect_out_dir(src_path: Path, view: str, key_obj: Any, explicit_dir: str | None) -> Path:
     if explicit_dir:
         p = Path(explicit_dir).expanduser().resolve()
@@ -384,6 +608,9 @@ def inspect_edit_media(
     frames: list[int] | None = None,
     crop: list[float] | None = None,
     cut_frames: list[int] | None = None,
+    save_cuts: bool = False,
+    reset_cuts: bool = False,
+    refresh_cuts: bool = False,
     expected_frames: int | None = None,
     max_pages: int = 2,
     output_dir: str | None = None,
@@ -594,41 +821,29 @@ def inspect_edit_media(
             ],
         }
 
-    # ---------------- FULL SINGLE-PASS SCAN FOR "shots" AND "seams" ----------------
-    pts_s: list[float] = []
-    diffs: list[float] = []
-    mean_lumas: list[float] = []
-    prev_luma = None
-    stream_start_s = 0.0
-
-    with av.open(str(src_path)) as container:
-        vstream = container.streams.video[0]
-        vstream.codec_context.thread_type = "AUTO"
-        vstream.codec_context.thread_count = polite_threads()
-        tb = float(vstream.time_base) if vstream.time_base else (1.0 / fps)
-        if vstream.start_time is not None:
-            stream_start_s = float(vstream.start_time) * tb
-        for idx, frame in enumerate(container.decode(vstream)):
-            t_s = float(frame.pts * tb) if frame.pts is not None else (idx / fps)
-            pts_s.append(t_s)
-            cur_luma = _extract_luma_grid(frame)
-            mean_lumas.append(float(np.mean(cur_luma)))
-            if prev_luma is not None:
-                diffs.append(float(np.mean(np.abs(cur_luma - prev_luma))))
-            prev_luma = cur_luma
-
-    total_frames = len(pts_s)
-    if total_frames == 0:
-        raise ValueError(f"Decoded 0 video frames from {src_path}")
-
+    # ---------------- PERSISTENT CONTENT-ADDRESSED SHOT INDEX FOR "shots" AND "seams" ----------------
+    idx_doc, shot_cache_hit = get_or_build_shot_index(
+        src_path,
+        override_cuts=cut_frames,
+        save_cuts=bool(save_cuts),
+        reset_cuts=bool(reset_cuts),
+        refresh=bool(refresh_cuts),
+    )
+    pts_s = [float(x) for x in idx_doc["pts_s"]]
+    diffs = [float(x) for x in idx_doc["diffs"]]
+    mean_lumas = [float(x) for x in idx_doc["mean_lumas"]]
+    stream_start_s = float(idx_doc.get("stream_start_s") or 0.0)
+    total_frames = int(idx_doc["total_frames"])
     first_pts_s = pts_s[0]
     rel_pts = [max(0.0, t - first_pts_s) for t in pts_s]
     video_dur_s = rel_pts[-1] + (1.0 / fps)
-    auto_cuts = _detect_shot_cuts(diffs)
+    auto_cuts = [int(c) for c in (idx_doc.get("auto_cuts") or [])]
+    effective_cuts = [int(c) for c in (idx_doc.get("effective_cuts") or [])]
+    cut_source = str(idx_doc.get("cut_source") or "auto")
 
     # ---------------- VIEW 3: SEAMS (post-render quality & seam verification) ----------------
     if view == "seams":
-        seams = sorted({int(c) for c in (cut_frames if cut_frames is not None else auto_cuts) if 0 < int(c) < total_frames})
+        seams = effective_cuts
         audio_info = _decode_audio_envelope(src_path, fps=fps, check_seam_frames=seams)
         issues: list[str] = []
 
@@ -738,6 +953,9 @@ def inspect_edit_media(
             "audio_duration_s": audio_info["duration_s"] if audio_info["has_audio"] else None,
             "av_drift_s": av_drift_s,
             "checked_seams": shown_seams,
+            "cut_frames": seams,
+            "cut_source": cut_source,
+            "shot_cache_hit": shot_cache_hit,
             "total_detected_cuts": len(seams),
             "sheets": sheets,
         }
@@ -747,32 +965,8 @@ def inspect_edit_media(
     win_db = audio_info["win_db"]
     win_s = audio_info["win_s"]
 
-    boundaries = [0, *auto_cuts, total_frames]
-    shots: list[dict[str, Any]] = []
-    for s_idx in range(len(boundaries) - 1):
-        sf0, sf1 = boundaries[s_idx], boundaries[s_idx + 1]
-        t0 = round(rel_pts[sf0], 3)
-        t1 = round(rel_pts[sf1 - 1] + (1.0 / fps), 3)
-        mean_db = None
-        peak_db = None
-        if win_db:
-            w0 = max(0, min(len(win_db) - 1, int(t0 / win_s)))
-            w1 = max(w0 + 1, min(len(win_db), int(math.ceil(t1 / win_s))))
-            seg_db = win_db[w0:w1]
-            if seg_db:
-                mean_db = round(sum(seg_db) / len(seg_db), 1)
-                peak_db = round(max(seg_db), 1)
-        shots.append({
-            "shot": s_idx,
-            "start_frame": sf0,
-            "end_frame": sf1,
-            "frames": sf1 - sf0,
-            "start_s": t0,
-            "end_s": t1,
-            "duration_s": round(t1 - t0, 3),
-            "mean_db": mean_db,
-            "peak_db": peak_db,
-        })
+    boundaries = [0, *effective_cuts, total_frames]
+    shots = _build_shots_list(boundaries, rel_pts, fps, win_db=win_db, win_s=win_s)
 
     # Choose representative frames per shot to fit cleanly within max_pages * 12 tiles
     tile_plan_shots: list[tuple[int, str, bool]] = []
@@ -803,38 +997,43 @@ def inspect_edit_media(
             mid = (sh["start_frame"] + sh["end_frame"] - 1) // 2
             tile_plan_shots.append((mid, f"S{sh['shot']}", sh["shot"] > 0))
 
-    wanted_shot_frames = {fi for fi, _, _ in tile_plan_shots}
-    shot_images: dict[int, Any] = {}
-    with av.open(str(src_path)) as container:
-        vstream = container.streams.video[0]
-        vstream.codec_context.thread_type = "AUTO"
-        vstream.codec_context.thread_count = polite_threads()
-        for idx, frame in enumerate(container.decode(vstream)):
-            if idx in wanted_shot_frames:
-                im = frame.to_image()
-                if crop_box is not None:
-                    im = im.crop(crop_box)
-                shot_images[idx] = im
-            if idx >= max(wanted_shot_frames):
-                break
+    out_dir = _inspect_out_dir(src_path, "shots", (tuple(effective_cuts), max_pages, crop_box), output_dir)
+    expected_pages = max(1, math.ceil(len(tile_plan_shots) / float(tiles_per_page))) if tile_plan_shots else 0
+    cached_sheets = [out_dir / f"shots_page_{i + 1:02d}.jpg" for i in range(expected_pages)]
+    if shot_cache_hit and cached_sheets and all(p.is_file() and p.stat().st_size > 0 for p in cached_sheets):
+        sheets = [str(p) for p in cached_sheets]
+    else:
+        wanted_shot_frames = {fi for fi, _, _ in tile_plan_shots}
+        shot_images: dict[int, Any] = {}
+        with av.open(str(src_path)) as container:
+            vstream = container.streams.video[0]
+            vstream.codec_context.thread_type = "AUTO"
+            vstream.codec_context.thread_count = polite_threads()
+            for idx, frame in enumerate(container.decode(vstream)):
+                if idx in wanted_shot_frames:
+                    im = frame.to_image()
+                    if crop_box is not None:
+                        im = im.crop(crop_box)
+                    shot_images[idx] = im
+                if idx >= max(wanted_shot_frames):
+                    break
 
-    shot_tiles = [
-        {
-            "frame": fi,
-            "time_s": round(rel_pts[fi], 3),
-            "tag": tag,
-            "highlight_cut": is_cut,
-            "image": shot_images[fi],
-        }
-        for fi, tag, is_cut in tile_plan_shots
-        if fi in shot_images
-    ]
-    out_dir = _inspect_out_dir(src_path, "shots", (len(shots), max_pages, crop_box), output_dir)
-    sheets = _render_vlm_sheets(shot_tiles, out_dir, prefix="shots_page")
-    try:
-        prune_edit_cache()
-    except OSError:
-        pass
+        shot_tiles = [
+            {
+                "frame": fi,
+                "time_s": round(rel_pts[fi], 3),
+                "tag": tag,
+                "highlight_cut": is_cut,
+                "image": shot_images[fi],
+            }
+            for fi, tag, is_cut in tile_plan_shots
+            if fi in shot_images
+        ]
+        sheets = _render_vlm_sheets(shot_tiles, out_dir, prefix="shots_page")
+        try:
+            prune_edit_cache()
+        except OSError:
+            pass
 
     return {
         "view": "shots",
@@ -851,6 +1050,9 @@ def inspect_edit_media(
             "sample_rate": audio_info["sample_rate"],
             "channels": audio_info["channels"],
         },
+        "cut_frames": effective_cuts,
+        "cut_source": cut_source,
+        "shot_cache_hit": shot_cache_hit,
         "shot_count": len(shots),
         "shots": shots,
         "audio_spans": audio_info["spans"],

@@ -289,9 +289,10 @@ expose("list_task_handoffs", lazy("handoffs", "list_handoffs", "colab"),
        "Find recent local Colab jobs from any MCP client using the same local state directory.",
        {"limit": INT})
 expose("probe_edit_media", lazy("media_tools", "probe_edit_media", "edit"),
-       "【媒体元数据探测 | Probe duration, codecs, dimensions, FPS & audio streams】"
+       "【媒体元数据探测/复用已缓存分镜切点 | Probe duration, codecs, dimensions, FPS, audio streams & cached_shots】"
        "Read a media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
-       "without modifying it. Accepts a local absolute path, file:// URI, https:// URL (cached), or Studio Vault ast-... ID.",
+       "(plus `cached_shots` cut points in <1ms if the video was previously inspected) without modifying it. "
+       "Accepts a local absolute path, file:// URI, https:// URL (cached), or Studio Vault ast-... ID.",
        {"source": STR}, ["source"])
 expose("inspect_edit_audio", lazy("media_tools", "inspect_edit_audio", "edit"),
        "【声音检测/人声VAD/气口呼吸声/静音停顿切点/动作音效检测 | Structured 1D audio, speech VAD, breath/mouth noise, transient SFX & silence cut points (zero waveform images)】"
@@ -316,9 +317,12 @@ expose("inspect_edit_audio", lazy("media_tools", "inspect_edit_audio", "edit"),
         "keep_pad_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
        ["source"])
 expose("inspect_edit_media", lazy("media_tools", "inspect_edit_media", "edit"),
-       "【视频镜头切点检视/画面细节局部放大/接缝帧级验收 | VLM-native shot detection, ROI crop zoom, settled motion spans & post-edit seam check】"
+       "【视频镜头切点检视与持久化复用/画面细节局部放大/接缝帧级验收 | VLM-native shot detection, persistent cut-point cache, ROI crop zoom & seam check】"
        "VLM-native video inspection producing bounded <=1536x1152 JPEG contact sheets (bold >=22px frame+time labels, "
-       "zero loose PNG clutter) and compact <40-line tables. Accepts local path, https:// URL (cached), or Studio Vault ast-... ID. "
+       "zero loose PNG clutter) and compact <40-line tables, while automatically caching shot `cut_frames` and `shots` by content "
+       "fingerprint in `~/.minimax-design/cache/edit/shot_index/` for <2ms reuse across edits, renamed copies, and sessions "
+       "(pass `cut_frames=[...], save_cuts=true` to persist refined cut points for reuse in `assemble_edit_video` `shot`/`shots`). "
+       "Accepts local path, https:// URL (cached), or Studio Vault ast-... ID. "
        "view='shots' (default): single-pass shot cut table + breath-preserving active/quiet audio spans + [start, mid, end] storyboard per shot; "
        "view='range': dense frame grid over [start_frame, end_frame] or [start_s, end_s] (or explicit frames), optional crop=[x0,y0,x1,y1] "
        "(0..1 normalized or pixels) for face/hand/ear detail zoom, plus motion peak, settled_spans & range audio_summary; "
@@ -334,6 +338,9 @@ expose("inspect_edit_media", lazy("media_tools", "inspect_edit_media", "edit"),
         "frames": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
         "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": NUM},
         "cut_frames": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+        "save_cuts": BOOL,
+        "reset_cuts": BOOL,
+        "refresh_cuts": BOOL,
         "expected_frames": {"type": "integer", "minimum": 1},
         "max_pages": {"type": "integer", "minimum": 1, "maximum": 8},
         "output_dir": STR},
@@ -382,20 +389,22 @@ expose("render_edit_segment", lazy("media_tools", "render_edit_segment", "edit")
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
         "fingerprint": FINGERPRINT}, ["source", "output"])
 expose("assemble_edit_video", lazy("media_tools", "assemble_edit_video", "edit"),
-       "【视频剪辑拼接/帧精确裁剪去气口/零损Smart-Cut/原声同步混音/定格变速/一步烧录字幕 | 1-call zero-cascade video cut, trim, concat, synced audio, BGM ducking & ASS subtitles】"
+       "【视频剪辑拼接/按镜号复用分镜切点/电影遮幅动态黑边/零损Smart-Cut/原声同步混音/一步烧录字幕 | 1-call video cut, shot-index reuse, animated letterbox, synced audio & ASS subtitles】"
        "Single-pass frame-exact assembly directly from original source intervals (auto-flattens nested preview MP4s back to original "
        "masters to prevent multi-generation quality loss, and uses mixed-codec GOP Smart-Cut `-c:v copy` for 0% loss on untouched GOPs). "
-       "Each clip in `clips` accepts `{source (path/https:// URL/ast-ID), start_frame & end_frame (or start_s & end_s), "
-       "or freeze_frame & duration_s for single-frame holds, optional speed (0.25..4.0), mute, volume_db, vf, af}`. "
+       "Each clip in `clips` accepts `{source (path/https:// URL/ast-ID), start_frame & end_frame (or start_s & end_s, OR cached shot "
+       "addressing `shot: 0` / `shots: [0, 3]` with optional `trim_head_frames`/`trim_tail_frames`), or freeze_frame & duration_s, "
+       "optional speed (0.25..4.0), mute, volume_db, letterbox, vf, af}`. "
+       "Pass top-level or per-clip `letterbox` (pixel height e.g. `138` or `{bar_px: 138, shift_y_px: 138, in_s: [4.67, 5.42], out_s: [11.42, 12.17], easing: 'cosine'}`) "
+       "for single-pass smooth per-frame animated top/bottom black bars + zero-scale vertical framing shift (NEVER chop into 1-frame clips!). "
        "By default keeps synchronized source audio (`audio_mode='source'`) with 5ms anti-click seam fades, auto-fits mixed "
-       "resolutions/aspect ratios (`fit='auto'`), supports optional `audio_events` (`[{source, at_s or clip_index+offset_s, "
-       "volume_db, duck_db (auto sidechain dialogue ducking), ...}]`) "
-       "for SFX/BGM mixing, uses GOP Smart-Cut stream copy when eligible, and caches per-clip normalized segments so changing 1 cut "
-       "skips re-encoding untouched clips.",
+       "resolutions (`fit='auto'`), supports `audio_events` (`[{source, at_s or clip_index+offset_s, volume_db, duck_db, ...}]`), "
+       "and caches per-clip normalized segments.",
        {"output": STR, "clips": OBJECT_LIST, "plan": STR, "audio": STR,
         "audio_mode": {"type": "string", "enum": ["source", "none", "external"]},
         "audio_events": OBJECT_LIST,
         "ass": STR,
+        "letterbox": {"oneOf": [NUM, DICT]},
         "fit": {"type": "string", "enum": ["auto", "cover", "contain", "stretch", "strict"]},
         "width": {"type": "integer", "minimum": 16},
         "height": {"type": "integer", "minimum": 16},
@@ -592,6 +601,7 @@ expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio
         "bgm_loop": BOOL, "bgm_region_only": BOOL,
         "auto_align_bgm": BOOL, "bgm_headroom_db": NUM,
         "reference_bgm_path": STR, "reference_bgm_db": NUM, "bgm_loudness_group": STR,
+        "preserve_clean_intervals": BOOL,
         "use_stem_cache": BOOL, "reuse_stems_dir": STR},
        ["mode"])
 

@@ -323,6 +323,39 @@ def decode_audio(source, stream):
     )
 
 
+def _has_loadable_cublas(cuda_dirs: list[str]) -> bool:
+    """0.1ms pre-flight check so machines lacking cublas64_12/libcublas.so.12 never waste seconds loading CUDA weights."""
+    if os.name == "nt":
+        for d in cuda_dirs:
+            cand = Path(d) / "cublas64_12.dll"
+            if cand.is_file():
+                try:
+                    ctypes.WinDLL(str(cand))
+                    return True
+                except OSError:
+                    pass
+        try:
+            ctypes.WinDLL("cublas64_12.dll")
+            return True
+        except OSError:
+            return False
+    if sys.platform.startswith("linux"):
+        for d in cuda_dirs:
+            cand = Path(d) / "libcublas.so.12"
+            if cand.is_file():
+                try:
+                    ctypes.CDLL(str(cand))
+                    return True
+                except OSError:
+                    pass
+        try:
+            ctypes.CDLL("libcublas.so.12")
+            return True
+        except OSError:
+            return False
+    return True
+
+
 def _smoke_test_whisper_encode(wm) -> None:
     """Verify CUDA cuBLAS/cuDNN kernels actually execute (ctranslate2 loads cublas lazily on first encode)."""
     import numpy as np
@@ -353,7 +386,7 @@ def load_model(directory):
             _touch_warm_timer()
             return _WARM_ENTRY["model"]
 
-    _register_cuda_runtime_dirs()
+    cuda_dirs = _register_cuda_runtime_dirs()
     wm = None
     runtime_info: dict[str, object] = {}
 
@@ -362,7 +395,7 @@ def load_model(directory):
             cuda_cnt = ctranslate2.get_cuda_device_count()
         except Exception:
             cuda_cnt = 0
-        if cuda_cnt > 0:
+        if cuda_cnt > 0 and _has_loadable_cublas(cuda_dirs):
             try:
                 supported = set(ctranslate2.get_supported_compute_types("cuda"))
             except Exception:
@@ -376,8 +409,10 @@ def load_model(directory):
                     wm = cand
                     runtime_info = {"device": "cuda", "compute_type": ctype}
                     break
-                except Exception:
+                except Exception as exc:
                     wm = None
+                    if "not found or cannot be loaded" in str(exc):
+                        break
                     continue
 
     if wm is None:

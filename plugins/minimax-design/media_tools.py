@@ -146,14 +146,30 @@ def probe_edit_media(source):
     resolved = str(resolve_media_input(source, label="source"))
     override = os.environ.get("MINIMAX_MEDIA_PYTHON")
     same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    rep = None
     if same_python:
         from fast_media import metadata
         try:
-            return metadata(resolved)
+            rep = metadata(resolved)
         except ValueError as error:
             if "Metadata requires ffprobe or PyAV" not in str(error):
                 raise
-    return run_media_tool("fast_media.py", ["metadata", resolved])
+    if rep is None:
+        rep = run_media_tool("fast_media.py", ["metadata", resolved])
+    try:
+        import inspect_media
+
+        cached = inspect_media.load_cached_shot_index(resolved)
+        if cached is not None:
+            rep["cached_shots"] = {
+                "cut_source": cached["cut_source"],
+                "cut_frames": cached["effective_cuts"],
+                "shot_count": len(cached["shots"]),
+                "shots": cached["shots"],
+            }
+    except Exception:
+        pass
+    return rep
 
 
 def inspect_edit_audio(
@@ -227,11 +243,14 @@ def inspect_edit_media(
     frames=None,
     crop=None,
     cut_frames=None,
+    save_cuts=False,
+    reset_cuts=False,
+    refresh_cuts=False,
     expected_frames=None,
     max_pages=2,
     output_dir=None,
 ):
-    """VLM-native shot/audio/range/crop/seam inspection with <=1536x1152 bold-labeled JPEG sheets and compact tables."""
+    """VLM-native shot/audio/range/crop/seam inspection with <=1536x1152 bold-labeled JPEG sheets and persistent cut cache."""
     import importlib.util
 
     override = os.environ.get("MINIMAX_MEDIA_PYTHON")
@@ -250,6 +269,9 @@ def inspect_edit_media(
             frames=frames,
             crop=crop,
             cut_frames=cut_frames,
+            save_cuts=bool(save_cuts),
+            reset_cuts=bool(reset_cuts),
+            refresh_cuts=bool(refresh_cuts),
             expected_frames=expected_frames,
             max_pages=max_pages,
             output_dir=output_dir,
@@ -266,6 +288,9 @@ def inspect_edit_media(
         "frames": frames,
         "crop": crop,
         "cut_frames": cut_frames,
+        "save_cuts": bool(save_cuts),
+        "reset_cuts": bool(reset_cuts),
+        "refresh_cuts": bool(refresh_cuts),
         "expected_frames": expected_frames,
         "max_pages": max_pages,
         "output_dir": output_dir,
@@ -316,6 +341,7 @@ def assemble_edit_video(
     audio_mode=None,
     audio_events=None,
     ass=None,
+    letterbox=None,
     fit="auto",
     width=None,
     height=None,
@@ -368,14 +394,19 @@ def assemble_edit_video(
             args.append("--no-segment-cache")
         return run_media_tool("fast_media.py", args, timeout=600, resource_mode=resource_mode)
 
-    if resolved_plan is not None and not audio_events:
+    if resolved_plan is not None and not audio_events and letterbox is None:
         return _invoke(resolved_plan)
-    if resolved_plan is not None and audio_events:
+    loaded_plan_dict = {}
+    if resolved_plan is not None and (audio_events or letterbox is not None):
         loaded_plan = json.loads(Path(resolved_plan).read_text(encoding="utf-8-sig"))
-        clips = loaded_plan["clips"] if isinstance(loaded_plan, dict) and "clips" in loaded_plan else loaded_plan
+        if isinstance(loaded_plan, dict):
+            loaded_plan_dict = loaded_plan
+            clips = loaded_plan.get("clips")
+        else:
+            clips = loaded_plan
 
     if not isinstance(clips, list) or not clips:
-        raise ValueError("clips must be a nonempty list of {source, start_frame/start_s, end_frame/end_s}")
+        raise ValueError("clips must be a nonempty list of {source, start_frame/start_s or shot/shots}")
     norm_clips = []
     for i, entry in enumerate(clips, 1):
         if not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not entry["source"].strip():
@@ -383,17 +414,21 @@ def assemble_edit_video(
         resolved_clip_src = str(resolve_media_input(entry["source"], label=f"clips[{i - 1}].source"))
         norm_clips.append({**entry, "source": resolved_clip_src})
 
+    raw_events = audio_events if audio_events is not None else loaded_plan_dict.get("audio_events")
     norm_events = []
-    for i, ev in enumerate(audio_events or []):
+    for i, ev in enumerate(raw_events or []):
         if not isinstance(ev, dict) or not isinstance(ev.get("source"), str) or not ev["source"].strip():
             raise ValueError(f"audio_events[{i}] requires a source path, https:// URL, or Studio Vault ast-... ID")
         norm_events.append({**ev, "source": str(resolve_media_input(ev["source"], label=f"audio_events[{i}].source"))})
 
+    eff_letterbox = letterbox if letterbox is not None else loaded_plan_dict.get("letterbox")
     with tempfile.TemporaryDirectory(prefix="minimax-asm-plan-") as td:
         tmp_plan = Path(td) / "assemble-plan.json"
         plan_body = {"clips": norm_clips}
         if norm_events:
             plan_body["audio_events"] = norm_events
+        if eff_letterbox is not None:
+            plan_body["letterbox"] = eff_letterbox
         tmp_plan.write_text(json.dumps(plan_body, ensure_ascii=False, indent=2), encoding="utf-8")
         rep = _invoke(tmp_plan)
 

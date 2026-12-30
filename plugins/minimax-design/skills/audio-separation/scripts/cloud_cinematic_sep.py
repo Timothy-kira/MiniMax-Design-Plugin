@@ -929,13 +929,73 @@ def _apply_pan_width(stereo: Any, pan_arr: Any, width_arr: Any) -> Any:
     return np.stack([(mid + side) * gL, (mid - side) * gR], axis=1).astype(np.float32)
 
 
+def _compute_active_separation_alpha(
+    orig: Any,
+    removed: Any,
+    sr: int,
+) -> Any:
+    """Return per-sample alpha in [0, 1]: 1 where removable stem is active, 0 on silent/clean intervals."""
+    import numpy as np
+
+    n = min(len(orig), len(removed))
+    if n <= 0:
+        return np.ones(0, dtype=np.float32)
+    win = max(256, int(round(0.05 * sr)))  # 50ms windows
+    n_win = max(1, (n + win - 1) // win)
+    active = np.zeros(n_win, dtype=bool)
+    for w in range(n_win):
+        i0 = w * win
+        i1 = min(n, i0 + win)
+        o_seg = orig[i0:i1]
+        r_seg = removed[i0:i1]
+        o_db = 20.0 * math.log10(float(np.sqrt(np.mean(o_seg.astype(np.float64) ** 2))) + 1e-12)
+        r_db = 20.0 * math.log10(float(np.sqrt(np.mean(r_seg.astype(np.float64) ** 2))) + 1e-12)
+        if o_db > -56.0 and r_db > -50.0 and (r_db - o_db) > -18.0:
+            active[w] = True
+
+    if np.all(active):
+        return np.ones(n, dtype=np.float32)
+    if not np.any(active):
+        return np.zeros(n, dtype=np.float32)
+
+    dilated = active.copy()
+    for shift in (-3, -2, -1, 1, 2, 3):
+        if shift < 0:
+            dilated[:shift] |= active[-shift:]
+        else:
+            dilated[shift:] |= active[:-shift]
+    run_zero = 0
+    for idx in range(n_win):
+        if not dilated[idx]:
+            run_zero += 1
+        else:
+            if 0 < run_zero <= 6 and idx - run_zero > 0:
+                dilated[idx - run_zero : idx] = True
+            run_zero = 0
+
+    if np.all(dilated):
+        return np.ones(n, dtype=np.float32)
+
+    sample_mask = np.repeat(dilated.astype(np.float32), win)[:n]
+    smooth_n = max(16, int(round(0.10 * sr)))
+    if smooth_n > 1 and n > smooth_n:
+        kernel = np.hanning(smooth_n * 2 + 1).astype(np.float32)
+        kernel /= max(1e-8, float(np.sum(kernel)))
+        padded = np.pad(sample_mask, (smooth_n, smooth_n), mode="edge")
+        alpha = np.convolve(padded, kernel, mode="valid")[:n].astype(np.float32)
+        alpha[alpha < 1e-4] = 0.0
+        alpha[alpha > 1.0 - 1e-4] = 1.0
+        return alpha
+    return sample_mask
+
+
 def mix_cinematic_stems(
     speech_path: str,
     sfx_path: str,
     output_wav: str,
     bgm_path: str | None = None,
-    speech_gain_db: float = 6.5,
-    sfx_gain_db: float = 1.5,
+    speech_gain_db: float = 0.0,
+    sfx_gain_db: float = 0.0,
     bgm_gain_db: float = -10.0,
     bgm_start: float = 0.0,
     bgm_fade_in: float = 0.3,
@@ -944,8 +1004,16 @@ def mix_cinematic_stems(
     automation: dict[str, Any] | str | None = None,
     source_video: str | None = None,
     output_video: str | None = None,
+    source_audio: str | None = None,
+    audio_stream: int = 0,
+    splice_start: float | None = None,
+    splice_end: float | None = None,
+    crossfade_seconds: float = 0.1,
+    bgm_region_only: bool = False,
+    preserve_clean_intervals: bool = True,
+    removed_stem_path: str | None = None,
 ) -> dict[str, Any]:
-    """Mix Speech + SFX + optional continuous BGM with generic spatial/acoustic automation & lossless video remux."""
+    """Mix Speech + SFX + optional continuous BGM with region splicing, clean-interval passthrough & lossless remux."""
     import av
     import numpy as np
     import soundfile as sf
@@ -1009,101 +1077,188 @@ def mix_cinematic_stems(
                 sfx_db_curve += float(seg["center_swell_db"]) * np.exp(-0.5 * ((t - mid_t) / sigma) ** 2).astype(np.float32) * w
 
         sfx_proc = _apply_pan_width(sfx_f, pan_sfx, width_sfx)
-        mix = (
+        reg_mix = (
             sp_f * (10.0 ** (sp_db_curve / 20.0))[:, None]
             + sfx_proc * (10.0 ** (sfx_db_curve / 20.0))[:, None]
         )
 
-        if bgm_path:
-            chunks: list[np.ndarray] = []
-            with av.open(bgm_path) as ic:
-                st = next(s for s in ic.streams if s.type == "audio")
-                res = av.AudioResampler(format="fltp", layout="stereo", rate=sr)
-                for frame in ic.decode(st):
-                    for r in res.resample(frame):
-                        chunks.append(r.to_ndarray())
-            bgm_full = np.concatenate(chunks, axis=1).T.astype(np.float32)
-            start_s = max(0, int(round(bgm_start * sr)))
-            bgm = bgm_full[start_s:]
-            if len(bgm) == 0:
-                raise ValueError(f"bgm_start={bgm_start}s exceeds BGM length")
-            if len(bgm) < n:
-                reps = (n // len(bgm)) + 1
-                bgm = np.tile(bgm, (reps, 1))[:n]
-            else:
-                bgm = bgm[:n].copy()
+        spliced_region: list[float] | None = None
+        untouched_clean_ratio: float | None = None
+        total_n = n
+        reg_s0 = 0
+        reg_s1 = n
+        duck_ref_speech = sp_f
 
-            # Optional vertical EQ / acoustic filters (glass window, outdoor softening, plunge/climb EQ)
-            bgm_env = bgm.copy()
-            width_bgm = np.ones(n, dtype=np.float32)
-            pan_bgm = np.zeros(n, dtype=np.float32)
+        src_for_orig = source_audio or source_video
+        if src_for_orig and Path(src_for_orig).expanduser().is_file():
+            orig_full, *_ = _decode_audio_stereo_48k(src_for_orig, start=None, end=None, audio_stream=audio_stream)
+            if sr != TARGET_SAMPLE_RATE and len(orig_full) > 0:
+                from scipy.signal import resample_poly
 
-            if auto_cfg.get("vertical_eq"):
-                sos_lo = butter(2, 220.0, btype="low", fs=sr, output="sos")
-                sos_hi = butter(2, 3000.0, btype="high", fs=sr, output="sos")
-                b_lo = sosfiltfilt(sos_lo, bgm, axis=0).astype(np.float32)
-                b_hi = sosfiltfilt(sos_hi, bgm, axis=0).astype(np.float32)
-                for seg in auto_cfg["vertical_eq"]:
-                    w = _segment_window(t, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.35)))
-                    if float(seg.get("low_shelf_boost", 0.0)) != 0.0:
-                        bgm_env += float(seg["low_shelf_boost"]) * w[:, None] * b_lo
-                    if float(seg.get("high_shelf_boost", 0.0)) != 0.0:
-                        bgm_env += float(seg["high_shelf_boost"]) * w[:, None] * b_hi
-                    if float(seg.get("width_delta", 0.0)) != 0.0:
-                        width_bgm += float(seg["width_delta"]) * w
+                g = math.gcd(TARGET_SAMPLE_RATE, sr)
+                orig_full = resample_poly(orig_full, sr // g, TARGET_SAMPLE_RATE // g, axis=0).astype(np.float32)
+            full_len = len(orig_full)
+            if full_len > 0:
+                reg_s0 = max(0, min(full_len, int(round(float(splice_start or 0.0) * sr))))
+                if splice_end is not None:
+                    reg_s1 = max(reg_s0, min(full_len, reg_s0 + n))
+                elif abs(full_len - n) <= max(64, int(0.02 * sr)):
+                    reg_s0 = 0
+                    reg_s1 = full_len
+                    if n < full_len:
+                        pad_z = np.zeros((full_len - n, 2), dtype=np.float32)
+                        reg_mix = np.vstack([reg_mix, pad_z])
+                        sp_f = np.vstack([sp_f, pad_z])
+                    elif n > full_len:
+                        reg_mix = reg_mix[:full_len]
+                        sp_f = sp_f[:full_len]
+                else:
+                    reg_s1 = min(full_len, reg_s0 + n)
 
-            for seg in auto_cfg.get("acoustic_filters", []):
-                w = _segment_window(t, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.22)))
-                ftype = str(seg.get("type", "glass")).lower()
-                lp_hz = float(seg.get("lowpass_hz", 1100.0 if ftype == "glass" else 4800.0))
-                hp_hz = float(seg.get("highpass_hz", 85.0 if ftype == "glass" else 0.0))
-                order = int(seg.get("order", 3 if ftype == "glass" else 2))
-                filtered = bgm_env.copy()
-                if lp_hz > 0.0 and lp_hz < sr * 0.49:
-                    filtered = sosfiltfilt(butter(order, lp_hz, btype="low", fs=sr, output="sos"), filtered, axis=0).astype(np.float32)
-                if hp_hz > 0.0 and hp_hz < sr * 0.49:
-                    filtered = sosfiltfilt(butter(2, hp_hz, btype="high", fs=sr, output="sos"), filtered, axis=0).astype(np.float32)
-                bgm_env = bgm_env * (1.0 - w[:, None]) + filtered * w[:, None]
-                if "stereo_width" in seg:
-                    width_bgm = width_bgm * (1.0 - w) + float(seg["stereo_width"]) * w
+                act_len = max(0, reg_s1 - reg_s0)
+                reg_piece = reg_mix[:act_len].copy()
+                orig_piece = orig_full[reg_s0:reg_s1]
 
-            for seg in auto_cfg.get("spatial_pan", []):
-                if seg.get("target", "bgm") != "bgm":
-                    continue
-                s0, s1 = float(seg["start"]), float(seg["end"])
-                w = _segment_window(t, s0, s1, float(seg.get("transition", 0.2)))
-                prog = np.clip((t - s0) / max(1e-6, (s1 - s0)), 0.0, 1.0)
-                p_axis = float(seg.get("pan_start", 0.0)) + (float(seg.get("pan_end", 0.0)) - float(seg.get("pan_start", 0.0))) * prog
-                pan_bgm += p_axis * w
-
-            bgm_spatial = _apply_pan_width(bgm_env, pan_bgm, width_bgm)
-
-            bgm_db_curve = np.full(n, float(bgm_gain_db), dtype=np.float32)
-            for seg in auto_cfg.get("bgm_gain_segments", []):
-                bgm_db_curve += float(seg.get("gain_delta_db", 0.0)) * _segment_window(
-                    t, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.3))
+                has_explicit_boost = (
+                    (abs(float(speech_gain_db)) > 1e-4 and float(speech_gain_db) > -60.0)
+                    or abs(float(sfx_gain_db)) > 1e-4
+                    or bool(auto_cfg.get("speech_gain_segments"))
+                    or bool(auto_cfg.get("sfx_gain_segments"))
+                    or bool(auto_cfg.get("spatial_pan"))
                 )
-            bgm_lin = (10.0 ** (bgm_db_curve / 20.0)).astype(np.float32)
+                if preserve_clean_intervals and act_len > 0 and not has_explicit_boost:
+                    if removed_stem_path and Path(removed_stem_path).expanduser().is_file():
+                        rem_arr, rem_sr = sf.read(str(Path(removed_stem_path).expanduser()), always_2d=True, dtype="float32")
+                        if rem_arr.shape[1] == 1:
+                            rem_arr = np.repeat(rem_arr, 2, axis=1)
+                        if rem_sr != sr and len(rem_arr) > 0:
+                            from scipy.signal import resample_poly
 
-            fi = min(n, max(0, int(round(bgm_fade_in * sr))))
-            fo = min(n, max(0, int(round(bgm_fade_out * sr))))
-            if fi > 0:
-                bgm_lin[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
-            if fo > 0:
-                bgm_lin[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+                            g = math.gcd(rem_sr, sr)
+                            rem_arr = resample_poly(rem_arr, sr // g, rem_sr // g, axis=0).astype(np.float32)
+                        if len(rem_arr) < act_len:
+                            rem_arr = np.vstack([rem_arr, np.zeros((act_len - len(rem_arr), 2), dtype=np.float32)])
+                        else:
+                            rem_arr = rem_arr[:act_len]
+                    else:
+                        rem_arr = orig_piece - reg_piece
+                    alpha = _compute_active_separation_alpha(orig_piece, rem_arr, sr)
+                    untouched_clean_ratio = round(float(np.mean(alpha <= 1e-4)), 4)
+                    reg_piece = orig_piece * (1.0 - alpha[:, None]) + reg_piece * alpha[:, None]
 
-            # NaN-safe automatic speech-triggered sidechain ducking
-            if duck_db < 0.0:
-                win = max(1, int(round(0.25 * sr)))
-                sp_pow = uniform_filter1d(np.mean(sp_f * sp_f, axis=1), size=win)
-                sp_env = np.sqrt(np.maximum(0.0, sp_pow))
-                sp_db = 20.0 * np.log10(sp_env + 1e-9)
-                duck_amount = np.clip((sp_db - (-42.0)) / 12.0, 0.0, 1.0)
-                duck_gain = (10.0 ** (duck_db * duck_amount / 20.0)).astype(np.float32)
-            else:
-                duck_gain = np.ones(n, dtype=np.float32)
+                cf_n = max(0, int(round(float(crossfade_seconds) * sr)))
+                cf_left = min(cf_n, act_len // 2) if reg_s0 > 0 else 0
+                cf_right = min(cf_n, act_len // 2) if reg_s1 < full_len else 0
+                if cf_left > 0:
+                    w_l = np.linspace(0.0, 1.0, cf_left, dtype=np.float32)[:, None]
+                    reg_piece[:cf_left] = orig_piece[:cf_left] * (1.0 - w_l) + reg_piece[:cf_left] * w_l
+                if cf_right > 0:
+                    w_r = np.linspace(1.0, 0.0, cf_right, dtype=np.float32)[:, None]
+                    reg_piece[-cf_right:] = orig_piece[-cf_right:] * (1.0 - w_r) + reg_piece[-cf_right:] * w_r
 
-            mix = mix + bgm_spatial * (bgm_lin * duck_gain)[:, None]
+                mix = orig_full.copy()
+                mix[reg_s0:reg_s1] = reg_piece
+                total_n = full_len
+                spliced_region = [round(reg_s0 / float(sr), 3), round(reg_s1 / float(sr), 3)]
+                duck_ref_speech = mix.copy()
+                duck_ref_speech[reg_s0:reg_s1] = sp_f[:act_len]
+        else:
+            mix = reg_mix
+
+        if bgm_path:
+            bgm_m0 = reg_s0 if bgm_region_only else 0
+            bgm_m1 = reg_s1 if bgm_region_only else total_n
+            bgm_len = max(0, bgm_m1 - bgm_m0)
+            if bgm_len > 0:
+                chunks: list[np.ndarray] = []
+                with av.open(bgm_path) as ic:
+                    st = next(s for s in ic.streams if s.type == "audio")
+                    res = av.AudioResampler(format="fltp", layout="stereo", rate=sr)
+                    for frame in ic.decode(st):
+                        for r in res.resample(frame):
+                            chunks.append(r.to_ndarray())
+                bgm_full = np.concatenate(chunks, axis=1).T.astype(np.float32)
+                start_s = max(0, int(round(bgm_start * sr)))
+                bgm = bgm_full[start_s:]
+                if len(bgm) == 0:
+                    raise ValueError(f"bgm_start={bgm_start}s exceeds BGM length")
+                if len(bgm) < bgm_len:
+                    reps = (bgm_len // len(bgm)) + 1
+                    bgm = np.tile(bgm, (reps, 1))[:bgm_len]
+                else:
+                    bgm = bgm[:bgm_len].copy()
+
+                t_bgm = np.arange(bgm_len, dtype=np.float32) / float(sr) + (bgm_m0 / float(sr))
+                bgm_env = bgm.copy()
+                width_bgm = np.ones(bgm_len, dtype=np.float32)
+                pan_bgm = np.zeros(bgm_len, dtype=np.float32)
+
+                if auto_cfg.get("vertical_eq"):
+                    sos_lo = butter(2, 220.0, btype="low", fs=sr, output="sos")
+                    sos_hi = butter(2, 3000.0, btype="high", fs=sr, output="sos")
+                    b_lo = sosfiltfilt(sos_lo, bgm, axis=0).astype(np.float32)
+                    b_hi = sosfiltfilt(sos_hi, bgm, axis=0).astype(np.float32)
+                    for seg in auto_cfg["vertical_eq"]:
+                        w = _segment_window(t_bgm, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.35)))
+                        if float(seg.get("low_shelf_boost", 0.0)) != 0.0:
+                            bgm_env += float(seg["low_shelf_boost"]) * w[:, None] * b_lo
+                        if float(seg.get("high_shelf_boost", 0.0)) != 0.0:
+                            bgm_env += float(seg["high_shelf_boost"]) * w[:, None] * b_hi
+                        if float(seg.get("width_delta", 0.0)) != 0.0:
+                            width_bgm += float(seg["width_delta"]) * w
+
+                for seg in auto_cfg.get("acoustic_filters", []):
+                    w = _segment_window(t_bgm, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.22)))
+                    ftype = str(seg.get("type", "glass")).lower()
+                    lp_hz = float(seg.get("lowpass_hz", 1100.0 if ftype == "glass" else 4800.0))
+                    hp_hz = float(seg.get("highpass_hz", 85.0 if ftype == "glass" else 0.0))
+                    order = int(seg.get("order", 3 if ftype == "glass" else 2))
+                    filtered = bgm_env.copy()
+                    if lp_hz > 0.0 and lp_hz < sr * 0.49:
+                        filtered = sosfiltfilt(butter(order, lp_hz, btype="low", fs=sr, output="sos"), filtered, axis=0).astype(np.float32)
+                    if hp_hz > 0.0 and hp_hz < sr * 0.49:
+                        filtered = sosfiltfilt(butter(2, hp_hz, btype="high", fs=sr, output="sos"), filtered, axis=0).astype(np.float32)
+                    bgm_env = bgm_env * (1.0 - w[:, None]) + filtered * w[:, None]
+                    if "stereo_width" in seg:
+                        width_bgm = width_bgm * (1.0 - w) + float(seg["stereo_width"]) * w
+
+                for seg in auto_cfg.get("spatial_pan", []):
+                    if seg.get("target", "bgm") != "bgm":
+                        continue
+                    s0, s1 = float(seg["start"]), float(seg["end"])
+                    w = _segment_window(t_bgm, s0, s1, float(seg.get("transition", 0.2)))
+                    prog = np.clip((t_bgm - s0) / max(1e-6, (s1 - s0)), 0.0, 1.0)
+                    p_axis = float(seg.get("pan_start", 0.0)) + (float(seg.get("pan_end", 0.0)) - float(seg.get("pan_start", 0.0))) * prog
+                    pan_bgm += p_axis * w
+
+                bgm_spatial = _apply_pan_width(bgm_env, pan_bgm, width_bgm)
+
+                bgm_db_curve = np.full(bgm_len, float(bgm_gain_db), dtype=np.float32)
+                for seg in auto_cfg.get("bgm_gain_segments", []):
+                    bgm_db_curve += float(seg.get("gain_delta_db", 0.0)) * _segment_window(
+                        t_bgm, float(seg["start"]), float(seg["end"]), float(seg.get("transition", 0.3))
+                    )
+                bgm_lin = (10.0 ** (bgm_db_curve / 20.0)).astype(np.float32)
+
+                fi = min(bgm_len, max(0, int(round(bgm_fade_in * sr))))
+                fo = min(bgm_len, max(0, int(round(bgm_fade_out * sr))))
+                if fi > 0:
+                    bgm_lin[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+                if fo > 0:
+                    bgm_lin[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+
+                if duck_db < 0.0:
+                    win = max(1, int(round(0.25 * sr)))
+                    ref_slice = duck_ref_speech[bgm_m0:bgm_m1]
+                    sp_pow = uniform_filter1d(np.mean(ref_slice * ref_slice, axis=1), size=win)
+                    sp_env = np.sqrt(np.maximum(0.0, sp_pow))
+                    sp_db = 20.0 * np.log10(sp_env + 1e-9)
+                    duck_amount = np.clip((sp_db - (-42.0)) / 12.0, 0.0, 1.0)
+                    duck_gain = (10.0 ** (duck_db * duck_amount / 20.0)).astype(np.float32)
+                else:
+                    duck_gain = np.ones(bgm_len, dtype=np.float32)
+
+                mix[bgm_m0:bgm_m1] = mix[bgm_m0:bgm_m1] + bgm_spatial * (bgm_lin * duck_gain)[:, None]
 
         peak = float(np.max(np.abs(mix)))
         if not np.isfinite(peak):
@@ -1121,7 +1276,7 @@ def mix_cinematic_stems(
             "status": "completed",
             "output_wav": str(out_wav_path),
             "sample_rate": sr,
-            "duration_seconds": round(n / float(sr), 3),
+            "duration_seconds": round(len(mix) / float(sr), 3),
             "rms_dbfs": round(rms_db, 2),
             "peak_dbfs": round(peak_db, 2),
             "speech_gain_db": speech_gain_db,
@@ -1129,30 +1284,23 @@ def mix_cinematic_stems(
             "bgm_gain_db": bgm_gain_db if bgm_path else None,
             "duck_db": duck_db if bgm_path else None,
             "automation_applied": bool(auto_cfg),
+            **({"spliced_region_seconds": spliced_region} if spliced_region is not None else {}),
+            **({"untouched_clean_ratio": untouched_clean_ratio} if untouched_clean_ratio is not None else {}),
         }
 
         if source_video and output_video:
-            fast_media = (
-                Path(__file__).resolve().parents[2]
-                / "edit-from-source"
-                / "scripts"
-                / "fast_media.py"
+            import separate_audio as sep_mod
+
+            remux_info = sep_mod._remux_audio_into_video(
+                Path(source_video).expanduser().resolve(),
+                out_wav_path,
+                Path(output_video).expanduser().resolve(),
+                audio_codec="auto",
+                cancel_flag=None,
             )
-            cmd = [
-                sys.executable,
-                "-X",
-                "utf8",
-                "-B",
-                str(fast_media),
-                "remux-audio",
-                source_video,
-                str(out_wav_path),
-                output_video,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True, creationflags=_SUBPROCESS_FLAGS)
-            result["output_video"] = output_video
+            result["output_video"] = str(Path(output_video).expanduser().resolve())
             result["video_reencoded"] = False
-            result["remux_stdout"] = proc.stdout.strip()
+            result["video_remux"] = remux_info
 
         return result
     finally:
@@ -1204,8 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
     p_mix.add_argument("--sfx", required=True)
     p_mix.add_argument("--output-wav", required=True)
     p_mix.add_argument("--bgm", default=None)
-    p_mix.add_argument("--speech-gain-db", type=float, default=6.5)
-    p_mix.add_argument("--sfx-gain-db", type=float, default=1.5)
+    p_mix.add_argument("--speech-gain-db", type=float, default=0.0)
+    p_mix.add_argument("--sfx-gain-db", type=float, default=0.0)
     p_mix.add_argument("--bgm-gain-db", type=float, default=-10.0)
     p_mix.add_argument("--bgm-start", type=float, default=0.0)
     p_mix.add_argument("--bgm-fade-in", type=float, default=0.3)
@@ -1214,6 +1362,14 @@ def main(argv: list[str] | None = None) -> int:
     p_mix.add_argument("--automation-json", default=None)
     p_mix.add_argument("--source-video", default=None)
     p_mix.add_argument("--output-video", default=None)
+    p_mix.add_argument("--source-audio", default=None)
+    p_mix.add_argument("--audio-stream", type=int, default=0)
+    p_mix.add_argument("--splice-start", type=float, default=None)
+    p_mix.add_argument("--splice-end", type=float, default=None)
+    p_mix.add_argument("--crossfade-seconds", type=float, default=0.1)
+    p_mix.add_argument("--bgm-region-only", action="store_true")
+    p_mix.add_argument("--no-preserve-clean-intervals", action="store_true")
+    p_mix.add_argument("--removed-stem", default=None)
 
     args = parser.parse_args(argv)
     if args.cmd == "prepare":
@@ -1272,6 +1428,14 @@ def main(argv: list[str] | None = None) -> int:
             automation=args.automation_json,
             source_video=args.source_video,
             output_video=args.output_video,
+            source_audio=args.source_audio,
+            audio_stream=args.audio_stream,
+            splice_start=args.splice_start,
+            splice_end=args.splice_end,
+            crossfade_seconds=args.crossfade_seconds,
+            bgm_region_only=args.bgm_region_only,
+            preserve_clean_intervals=not args.no_preserve_clean_intervals,
+            removed_stem_path=args.removed_stem,
         )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

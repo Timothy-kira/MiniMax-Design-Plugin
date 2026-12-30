@@ -1345,6 +1345,137 @@ def _stream_uvr_region_to_wavs(
     }
 
 
+def _preserve_clean_original_intervals(
+    orig_wav: Path,
+    region_wav: Path,
+    out_wav: Path,
+    *,
+    sr: int,
+    channels: int,
+    subtype: str,
+    reg_start: int,
+    reg_end: int,
+    removed_wav: Path | None = None,
+) -> dict[str, Any]:
+    """Pass through 100% untouched original audio on silent or non-BGM/non-target sub-intervals."""
+    import numpy as np
+    import soundfile as sf
+
+    reg_len = max(0, reg_end - reg_start)
+    if reg_len <= 0:
+        shutil.copyfile(region_wav, out_wav)
+        return {"untouched_clean_ratio": 0.0, "active_windows": 0, "total_windows": 0}
+
+    win = max(256, int(round(0.05 * sr)))  # 50ms windows
+    n_win = max(1, (reg_len + win - 1) // win)
+    active = np.zeros(n_win, dtype=bool)
+
+    rem_sf = sf.SoundFile(str(removed_wav), mode="r") if (removed_wav is not None and removed_wav.is_file()) else None
+    try:
+        with sf.SoundFile(str(orig_wav), mode="r") as of, sf.SoundFile(str(region_wav), mode="r") as pf:
+            for w in range(n_win):
+                pos = w * win
+                cnt = min(win, reg_len - pos)
+                if cnt <= 0:
+                    break
+                of.seek(reg_start + pos)
+                o_seg = _match_channels(of.read(cnt, dtype="float32", always_2d=True), channels)
+                if rem_sf is not None:
+                    rem_sf.seek(pos)
+                    r_seg = _match_channels(rem_sf.read(cnt, dtype="float32", always_2d=True), channels)
+                    if len(r_seg) < len(o_seg):
+                        r_seg = np.vstack([r_seg, np.zeros((len(o_seg) - len(r_seg), channels), dtype=np.float32)])
+                else:
+                    pf.seek(pos)
+                    p_seg = _match_channels(pf.read(cnt, dtype="float32", always_2d=True), channels)
+                    if len(p_seg) < len(o_seg):
+                        p_seg = np.vstack([p_seg, np.zeros((len(o_seg) - len(p_seg), channels), dtype=np.float32)])
+                    r_seg = o_seg - p_seg
+                o_db = 20.0 * math.log10(float(np.sqrt(np.mean(o_seg.astype(np.float64) ** 2))) + 1e-12)
+                r_db = 20.0 * math.log10(float(np.sqrt(np.mean(r_seg.astype(np.float64) ** 2))) + 1e-12)
+                if o_db > -56.0 and r_db > -50.0 and (r_db - o_db) > -18.0:
+                    active[w] = True
+    finally:
+        if rem_sf is not None:
+            rem_sf.close()
+
+    dilated = active.copy()
+    for shift in (-3, -2, -1, 1, 2, 3):
+        if shift < 0:
+            dilated[:shift] |= active[-shift:]
+        else:
+            dilated[shift:] |= active[:-shift]
+    run_zero = 0
+    for idx in range(n_win):
+        if not dilated[idx]:
+            run_zero += 1
+        else:
+            if 0 < run_zero <= 6 and idx - run_zero > 0:
+                dilated[idx - run_zero : idx] = True
+            run_zero = 0
+
+    if np.all(dilated):
+        if region_wav.resolve() != out_wav.resolve():
+            shutil.copyfile(region_wav, out_wav)
+        return {"untouched_clean_ratio": 0.0, "active_windows": int(np.sum(dilated)), "total_windows": int(n_win)}
+
+    # Build smoothed per-window weights (smooth across +-1 window = ~100ms raised ramp) and stream-blend in O(1) RAM
+    w_float = dilated.astype(np.float32)
+    if n_win >= 3:
+        padded_w = np.pad(w_float, (1, 1), mode="edge")
+        w_smooth = (0.25 * padded_w[:-2] + 0.50 * padded_w[1:-1] + 0.25 * padded_w[2:]).astype(np.float32)
+        w_smooth[w_smooth < 1e-4] = 0.0
+        w_smooth[w_smooth > 1.0 - 1e-4] = 1.0
+    else:
+        w_smooth = w_float
+
+    blk_wins = 80  # 4 seconds per block
+    blk = win * blk_wins
+    tmp_blend = out_wav.with_name(f".{out_wav.stem}.cleanblend.wav")
+    with sf.SoundFile(str(orig_wav), mode="r") as of, sf.SoundFile(str(region_wav), mode="r") as pf, sf.SoundFile(
+        str(tmp_blend), mode="w", samplerate=sr, channels=channels, subtype=subtype
+    ) as wf:
+        pos = 0
+        w_cursor = 0
+        while pos < reg_len:
+            cnt = min(blk, reg_len - pos)
+            n_sub = max(1, (cnt + win - 1) // win)
+            # Linearly interpolate window centers across this block for click-free transitions
+            w_slice = w_smooth[w_cursor : min(n_win, w_cursor + n_sub + 1)]
+            if len(w_slice) == 0:
+                alpha = np.zeros(cnt, dtype=np.float32)
+            elif len(w_slice) == 1 or np.all(w_slice == w_slice[0]):
+                alpha = np.full(cnt, float(w_slice[0]), dtype=np.float32)
+            else:
+                xs = np.minimum(cnt, np.arange(len(w_slice), dtype=np.float32) * win)
+                if xs[-1] < cnt:
+                    xs = np.append(xs, float(cnt))
+                    w_slice = np.append(w_slice, float(w_slice[-1]))
+                alpha = np.interp(np.arange(cnt, dtype=np.float32), xs, w_slice).astype(np.float32)
+                alpha[alpha < 1e-4] = 0.0
+                alpha[alpha > 1.0 - 1e-4] = 1.0
+
+            of.seek(reg_start + pos)
+            obuf = _match_channels(of.read(cnt, dtype="float32", always_2d=True), channels)
+            if np.all(alpha == 0.0):
+                wf.write(np.clip(obuf, -1.0, 1.0))
+            else:
+                pf.seek(pos)
+                pbuf = _match_channels(pf.read(cnt, dtype="float32", always_2d=True), channels)
+                if len(pbuf) < len(obuf):
+                    pbuf = np.vstack([pbuf, obuf[len(pbuf) :]])
+                mixed = obuf * (1.0 - alpha[:, None]) + pbuf[: len(obuf)] * alpha[:, None]
+                wf.write(np.clip(mixed, -1.0, 1.0))
+            pos += cnt
+            w_cursor += n_sub
+    os.replace(tmp_blend, out_wav)
+    return {
+        "untouched_clean_ratio": round(float(np.mean(~dilated)), 4),
+        "active_windows": int(np.sum(dilated)),
+        "total_windows": int(n_win),
+    }
+
+
 def _splice_region_with_crossfade(
     orig_wav: Path,
     region_wav: Path,
@@ -2203,12 +2334,13 @@ def cmd_process(args: argparse.Namespace) -> dict:
                 measured_vocals_active_db: float | None = None
                 if not skip_uvr:
                     is_remove_vocals = mode == "remove_vocals"
+                    preserve_clean = bool(spec.get("preserve_clean_intervals", True))
                     reg_clean_tmp = tmp_dir / "region_cleaned.wav"
                     need_cache_save = stem_cache_root is not None and bool(source_sha256)
-                    voc_tmp = (tmp_dir / "vocals_out.wav") if (spec.get("vocals_output") or need_cache_save) else None
+                    voc_tmp = (tmp_dir / "vocals_out.wav") if (spec.get("vocals_output") or need_cache_save or (preserve_clean and is_remove_vocals)) else None
                     acc_tmp = (tmp_dir / "acc_out.wav") if (is_remove_vocals or spec.get("accompaniment_output") or need_cache_save) else None
                     sfx_tmp = (tmp_dir / "sfx_out.wav") if spec.get("sfx_output") else None
-                    bgm_tmp = (tmp_dir / "bgm_out.wav") if spec.get("bgm_output") else None
+                    bgm_tmp = (tmp_dir / "bgm_out.wav") if (spec.get("bgm_output") or (preserve_clean and not is_remove_vocals)) else None
                     use_bgm_mask = not is_remove_vocals
                     cache_hit = _stem_cache_lookup(
                         stem_cache_root, reuse_dir,
@@ -2221,7 +2353,7 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         run_info = _process_cached_stems_to_wavs(
                             cache_hit["vocals"], cache_hit["accompaniment"], cache_hit["offset"],
                             reg_end - reg_start, pcm["path"], reg_start, sr,
-                            vocals_wav=voc_tmp if spec.get("vocals_output") else None,
+                            vocals_wav=voc_tmp if (spec.get("vocals_output") or (preserve_clean and is_remove_vocals)) else None,
                             acc_wav=acc_tmp if (is_remove_vocals or spec.get("accompaniment_output")) else None,
                             sfx_wav=sfx_tmp, bgm_wav=bgm_tmp,
                             cleaned_wav=None if is_remove_vocals else reg_clean_tmp,
@@ -2308,6 +2440,16 @@ def cmd_process(args: argparse.Namespace) -> dict:
                         bf_dst = Path(spec["bgm_output"]).resolve()
                         _atomic_publish(bgm_tmp, bf_dst)
                         result["outputs"]["bgm"] = str(bf_dst)
+
+                    if preserve_clean:
+                        rem_ref = voc_tmp if is_remove_vocals else bgm_tmp
+                        clean_guard = _preserve_clean_original_intervals(
+                            pcm["path"], reg_clean_tmp, reg_clean_tmp,
+                            sr=sr, channels=out_ch, subtype=subtype,
+                            reg_start=reg_start, reg_end=reg_end,
+                            removed_wav=rem_ref if (rem_ref and rem_ref.is_file()) else None,
+                        )
+                        result["untouched_clean_passthrough"] = clean_guard
 
                     if full_range:
                         cleaned_full_tmp = reg_clean_tmp

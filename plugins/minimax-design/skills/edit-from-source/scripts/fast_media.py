@@ -2319,6 +2319,257 @@ def _even_dim(val):
     return max(2, n + (n % 2))
 
 
+def _even_nonneg(val):
+    n = max(0, int(round(float(val))))
+    return n - (n % 2)
+
+
+def _compile_letterbox_vf(
+    spec,
+    shape: tuple[int, int],
+    *,
+    fps: Fraction,
+    clip_dur_s: float,
+    timeline_offset_s: float = 0.0,
+    tag: str = "c0",
+) -> str:
+    """Compile static or smooth per-frame animated top/bottom letterbox bars + zero-scale vertical framing shift.
+
+    Avoids FFmpeg 7 pitfalls where `crop` w/h and `drawbox` x/y/w/h are init-only (`t=NAN`) and `overlay`
+    defaults to `eval=init`. Static plateaus emit zero-overhead `drawbox`; animated push-in/pull-out
+    intervals emit single-pass `split + overlay:eval=frame` (+ optional `pad+crop` per-frame `y` shift).
+    """
+    if spec is None or spec is False:
+        return ""
+    w, h = int(shape[0]), int(shape[1])
+    if isinstance(spec, (int, float)):
+        cfg = {"bar_px": float(spec)}
+    elif isinstance(spec, dict):
+        cfg = dict(spec)
+    else:
+        raise ValueError(f"letterbox must be a pixel height number or dict, got {type(spec).__name__}")
+
+    if "top_px" in cfg or "bottom_px" in cfg:
+        top_px = _even_nonneg(cfg.get("top_px", 0))
+        bot_px = _even_nonneg(cfg.get("bottom_px", 0))
+    elif "bar_px" in cfg:
+        top_px = bot_px = _even_nonneg(cfg["bar_px"])
+    elif "ratio" in cfg:
+        raw_r = cfg["ratio"]
+        if isinstance(raw_r, str) and ":" in raw_r:
+            num_s, den_s = raw_r.split(":", 1)
+            r_val = float(num_s) / max(1e-6, float(den_s))
+        else:
+            r_val = float(raw_r)
+        if r_val <= 0:
+            raise ValueError(f"letterbox ratio must be positive, got {raw_r!r}")
+        vis_h = min(h, max(2, int(round(w / r_val))))
+        top_px = bot_px = _even_nonneg(max(0, (h - vis_h) // 2))
+    else:
+        raise ValueError("letterbox dict requires 'bar_px', 'top_px'/'bottom_px', or 'ratio'")
+
+    max_bar = max(0, (h // 2) - 2)
+    top_px = min(top_px, max_bar)
+    bot_px = min(bot_px, max_bar)
+    if top_px <= 0 and bot_px <= 0:
+        return ""
+
+    if "shift_y_px" in cfg and cfg["shift_y_px"] is not None:
+        shift_y = int(round(float(cfg["shift_y_px"]) / 2.0)) * 2
+    elif str(cfg.get("shift") or "").lower() == "down":
+        shift_y = top_px
+    elif str(cfg.get("shift") or "").lower() == "up":
+        shift_y = -bot_px
+    else:
+        shift_y = 0
+
+    color = str(cfg.get("color") or "black").strip() or "black"
+    easing = str(cfg.get("easing") or "cosine").strip().lower()
+    if easing not in {"cosine", "linear"}:
+        raise ValueError(f"letterbox easing must be 'cosine' or 'linear', got {easing!r}")
+
+    fps_f = float(fps)
+
+    def _parse_pair(sec_key: str, frm_key: str) -> tuple[float, float] | None:
+        if cfg.get(sec_key) is not None:
+            pair = cfg[sec_key]
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"letterbox {sec_key} must be a [start_s, end_s] 2-element list")
+            a, b = float(pair[0]) - timeline_offset_s, float(pair[1]) - timeline_offset_s
+            return (a, max(a, b))
+        if cfg.get(frm_key) is not None:
+            pair = cfg[frm_key]
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"letterbox {frm_key} must be a [start_frame, end_frame] 2-element list")
+            a = (float(pair[0]) / fps_f) - timeline_offset_s
+            b = (float(pair[1]) / fps_f) - timeline_offset_s
+            return (a, max(a, b))
+        return None
+
+    in_pair = _parse_pair("in_s", "in_frames")
+    out_pair = _parse_pair("out_s", "out_frames")
+
+    # Clip completely outside active bar interval -> untouched (preserves 0%-loss Smart-Cut!)
+    if in_pair is not None and clip_dur_s <= in_pair[0] + 1e-6:
+        return ""
+    if out_pair is not None and 0.0 >= out_pair[1] - 1e-6:
+        return ""
+
+    # Clip completely inside full-open static plateau -> zero-overhead static pad/crop/drawbox
+    is_static = (in_pair is None or 0.0 >= in_pair[1] - 1e-6) and (
+        out_pair is None or clip_dur_s <= out_pair[0] + 1e-6
+    )
+    if is_static:
+        parts: list[str] = []
+        if shift_y != 0:
+            p_pad = max(2, abs(shift_y) + 2)
+            parts.append(f"pad={w}:{h + 2 * p_pad}:0:{p_pad}:{color},crop={w}:{h}:0:{p_pad - shift_y}")
+        if top_px > 0:
+            parts.append(f"drawbox=x=0:y=0:w={w}:h={top_px}:color={color}:t=fill")
+        if bot_px > 0:
+            parts.append(f"drawbox=x=0:y={h - bot_px}:w={w}:h={bot_px}:color={color}:t=fill")
+        return ",".join(parts)
+
+    def _ramp(t0: float, t1: float) -> str:
+        dur = max(1e-4, t1 - t0)
+        if easing == "linear":
+            return f"((t-({t0:.6f}))/{dur:.6f})"
+        return f"(0.5*(1-cos(PI*(t-({t0:.6f}))/{dur:.6f})))"
+
+    if out_pair is not None:
+        b0, b1 = out_pair
+        if b1 - b0 <= 1e-5:
+            out_expr = f"if(lt(t,{b0:.6f}),1,0)"
+        else:
+            out_expr = f"if(lt(t,{b0:.6f}),1,if(lt(t,{b1:.6f}),1-{_ramp(b0, b1)},0))"
+    else:
+        out_expr = "1"
+
+    if in_pair is not None:
+        a0, a1 = in_pair
+        if a1 - a0 <= 1e-5:
+            p_expr = f"if(lt(t,{a0:.6f}),0,{out_expr})"
+        else:
+            p_expr = f"if(lt(t,{a0:.6f}),0,if(lt(t,{a1:.6f}),{_ramp(a0, a1)},{out_expr}))"
+    else:
+        p_expr = out_expr
+
+    p_strip = max(4, ((max(top_px, bot_px, abs(shift_y)) + 5) // 2) * 2)
+    pre = ""
+    if shift_y != 0:
+        s_expr = f"2*trunc(0.5*({shift_y})*({p_expr}))"
+        pre = f"pad={w}:{h + 2 * p_strip}:0:{p_strip}:{color},crop={w}:{h}:0:'{p_strip}-({s_expr})',"
+
+    if top_px > 0 and bot_px > 0:
+        t_expr = f"2*floor(0.5*{top_px}*({p_expr}))"
+        b_expr = f"2*floor(0.5*{bot_px}*({p_expr}))"
+        return (
+            f"{pre}split=3[_lbm_{tag}][_lbts_{tag}][_lbbs_{tag}];"
+            f"[_lbts_{tag}]crop={w}:{p_strip}:0:0,drawbox=x=0:y=0:w={w}:h={p_strip}:color={color}:t=fill[_lbtb_{tag}];"
+            f"[_lbbs_{tag}]crop={w}:{p_strip}:0:0,drawbox=x=0:y=0:w={w}:h={p_strip}:color={color}:t=fill[_lbbb_{tag}];"
+            f"[_lbm_{tag}][_lbtb_{tag}]overlay=x=0:y='({t_expr})-{p_strip}':eval=frame[_lbm1_{tag}];"
+            f"[_lbm1_{tag}][_lbbb_{tag}]overlay=x=0:y='{h}-({b_expr})':eval=frame"
+        )
+    if top_px > 0:
+        t_expr = f"2*floor(0.5*{top_px}*({p_expr}))"
+        return (
+            f"{pre}split=2[_lbm_{tag}][_lbts_{tag}];"
+            f"[_lbts_{tag}]crop={w}:{p_strip}:0:0,drawbox=x=0:y=0:w={w}:h={p_strip}:color={color}:t=fill[_lbtb_{tag}];"
+            f"[_lbm_{tag}][_lbtb_{tag}]overlay=x=0:y='({t_expr})-{p_strip}':eval=frame"
+        )
+    b_expr = f"2*floor(0.5*{bot_px}*({p_expr}))"
+    return (
+        f"{pre}split=2[_lbm_{tag}][_lbbs_{tag}];"
+        f"[_lbbs_{tag}]crop={w}:{p_strip}:0:0,drawbox=x=0:y=0:w={w}:h={p_strip}:color={color}:t=fill[_lbbb_{tag}];"
+        f"[_lbm_{tag}][_lbbb_{tag}]overlay=x=0:y='{h}-({b_expr})':eval=frame"
+    )
+
+
+def _expand_shot_addressed_clips(raw_clips: list[dict], *, base_dir: Path) -> tuple[list[dict], int]:
+    """Expand clips specifying `shot: N` or `shots: [N0, N1, ...]` using the persistent content-addressed shot index."""
+    needs_shots = any(
+        isinstance(e, dict) and ("shot" in e or "shots" in e)
+        for e in raw_clips
+    )
+    if not needs_shots:
+        return raw_clips, 0
+
+    import inspect_media
+
+    shot_cache_memo: dict[Path, dict] = {}
+    expanded: list[dict] = []
+    reused_count = 0
+
+    for idx, entry in enumerate(raw_clips, 1):
+        if not isinstance(entry, dict) or ("shot" not in entry and "shots" not in entry):
+            expanded.append(entry)
+            continue
+        if entry.get("shot") is not None and entry.get("shots") is not None:
+            raise ValueError(f"Clip {idx} cannot specify both 'shot' and 'shots'")
+        src_raw = entry.get("source")
+        if not isinstance(src_raw, str) or not src_raw.strip():
+            raise ValueError(f"Clip {idx} requires a 'source' path/URL/ast-ID")
+        src_p = resolve_media_input(src_raw, label=f"Clip {idx} source", base_dir=base_dir)
+        if src_p not in shot_cache_memo:
+            sdoc, _ = inspect_media.get_or_build_shot_index(src_p)
+            shot_cache_memo[src_p] = sdoc
+        sdoc = shot_cache_memo[src_p]
+        shots = sdoc["shots"]
+        fps_val = float(sdoc["fps"])
+        n_shots = len(shots)
+
+        raw_indices = [entry["shot"]] if entry.get("shot") is not None else list(entry.get("shots") or [])
+        if not raw_indices:
+            raise ValueError(f"Clip {idx} 'shots' list must be non-empty")
+        norm_indices: list[int] = []
+        for s_raw in raw_indices:
+            if type(s_raw) is not int:
+                raise ValueError(f"Clip {idx} shot index must be an integer, got {s_raw!r}")
+            s_i = s_raw + n_shots if s_raw < 0 else s_raw
+            if not 0 <= s_i < n_shots:
+                raise ValueError(f"Clip {idx} shot {s_raw} out of range for {src_p.name} (0..{n_shots - 1})")
+            norm_indices.append(s_i)
+
+        trim_head = int(entry.get("trim_head_frames") or 0)
+        trim_tail = int(entry.get("trim_tail_frames") or 0)
+        if entry.get("trim_head_s") is not None:
+            trim_head += int(round(float(entry["trim_head_s"]) * fps_val))
+        if entry.get("trim_tail_s") is not None:
+            trim_tail += int(round(float(entry["trim_tail_s"]) * fps_val))
+
+        # Merge adjacent contiguous shot indices (e.g. [0, 1]) into a single seamless interval,
+        # while splitting non-contiguous picks (e.g. [0, 3]) into separate clips automatically.
+        runs: list[tuple[int, int]] = []
+        for s_i in norm_indices:
+            sh = shots[s_i]
+            f0, f1 = int(sh["start_frame"]), int(sh["end_frame"])
+            if runs and runs[-1][1] == f0 and trim_head == 0 and trim_tail == 0:
+                runs[-1] = (runs[-1][0], f1)
+            else:
+                adj_f0 = f0 + max(0, trim_head)
+                adj_f1 = f1 - max(0, trim_tail)
+                if adj_f1 <= adj_f0:
+                    raise ValueError(
+                        f"Clip {idx} shot {s_i} ({f0}..{f1}) became empty after trim_head={trim_head}, trim_tail={trim_tail}"
+                    )
+                runs.append((adj_f0, adj_f1))
+
+        base_clean = {
+            k: v
+            for k, v in entry.items()
+            if k not in {
+                "shot", "shots", "trim_head_frames", "trim_tail_frames", "trim_head_s", "trim_tail_s",
+                "start_frame", "end_frame", "start_s", "end_s",
+            }
+        }
+        base_clean["source"] = str(src_p)
+        for rf0, rf1 in runs:
+            expanded.append({**base_clean, "start_frame": rf0, "end_frame": rf1})
+        reused_count += len(runs)
+
+    return expanded, reused_count
+
+
 def _clip_fit_filter(src_dims, dst_dims, fit_mode):
     """Build Lanczos scaling/padding/cropping filter prefix when clip size differs from canvas."""
     cw, ch = int(src_dims[0]), int(src_dims[1])
@@ -2609,6 +2860,7 @@ def _try_segment_cache_assemble(
     for cidx, clip in enumerate(clips):
         src = clip["source"]
         fit_vf = _clip_fit_filter(clip["src_dims"], shape, fit_mode)
+        lb_vf = f"{clip['letterbox_vf']}," if clip.get("letterbox_vf") else ""
         custom_vf = f"{clip['vf']}," if clip.get("vf") else ""
         if clip.get("freeze_duration_s") is not None:
             f_idx = clip["start_frame"]
@@ -2616,14 +2868,14 @@ def _try_segment_cache_assemble(
             vf_chain = (
                 f"trim=start_frame={f_idx}:end_frame={f_idx + 1},"
                 f"loop=loop={extra_f}:size=1:start=0,setpts=N/({fps_expr})/TB,"
-                f"{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
+                f"{fit_vf}{lb_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
                 + (f",{route.video_filter.lstrip(',')}" if route.video_filter else "")
             )
         else:
             pts_expr = "PTS-STARTPTS" if abs(clip["speed"] - 1.0) <= 1e-4 else f"(PTS-STARTPTS)/{clip['speed']:.8f}"
             vf_chain = (
                 f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
-                f"setpts={pts_expr},fps={fps_expr},{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
+                f"setpts={pts_expr},fps={fps_expr},{fit_vf}{lb_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
                 + (f",{route.video_filter.lstrip(',')}" if route.video_filter else "")
             )
         key_payload = [
@@ -2755,7 +3007,11 @@ def _save_assembled_recipe(target: Path, clips: list[dict], *, shape, fps_expr: 
     from media_index import source_stamp
 
     if any(
-        c.get("freeze_duration_s") is not None or abs(c["speed"] - 1.0) > 1e-4 or c.get("vf") or c.get("af")
+        c.get("freeze_duration_s") is not None
+        or abs(c["speed"] - 1.0) > 1e-4
+        or c.get("vf")
+        or c.get("letterbox_vf")
+        or c.get("af")
         for c in clips
     ):
         return
@@ -2793,6 +3049,7 @@ def _flatten_nested_recipes(raw_clips: list[dict], *, base_dir: Path) -> tuple[l
             entry.get("freeze_frame") is not None
             or abs(float(entry.get("speed", 1.0)) - 1.0) > 1e-4
             or entry.get("vf")
+            or entry.get("letterbox") is not None
             or entry.get("af")
             or entry.get("start_frame") is None
             or entry.get("end_frame") is None
@@ -2868,7 +3125,9 @@ def assemble(args):
     raw_clips = plan_dict["clips"] if "clips" in plan_dict else raw_plan
     if not isinstance(raw_clips, list) or not raw_clips:
         raise ValueError("Assemble plan must contain a nonempty clips list")
+    raw_clips, reused_shot_clips = _expand_shot_addressed_clips(raw_clips, base_dir=plan_path.parent)
     raw_clips, flattened_generations = _flatten_nested_recipes(raw_clips, base_dir=plan_path.parent)
+    plan_letterbox = plan_dict.get("letterbox")
 
     fit_mode = getattr(args, "fit", None) or plan_dict.get("fit") or "strict"
     if fit_mode not in FIT_MODES:
@@ -2975,6 +3234,7 @@ def assemble(args):
             "speed": speed,
             "mute": bool(entry.get("mute", True if freeze_dur_s is not None else False)),
             "volume_db": float(entry.get("volume_db", 0.0)),
+            "letterbox": entry.get("letterbox"),
             "vf": entry.get("vf"),
             "af": entry.get("af"),
         })
@@ -3049,6 +3309,22 @@ def assemble(args):
                 dur_clip_s = float(Fraction(raw_span, 1) / clip["src_fps"]) / clip["speed"]
                 clip["out_frames"] = max(1, int(round(dur_clip_s * float(fps))))
 
+    cum_f = 0
+    for c_i, clip in enumerate(clips):
+        clip_t0 = float(Fraction(cum_f, 1) / fps)
+        clip_dur = float(Fraction(clip["out_frames"], 1) / fps)
+        cum_f += clip["out_frames"]
+        if clip.get("letterbox") is not None:
+            clip["letterbox_vf"] = _compile_letterbox_vf(
+                clip["letterbox"], shape, fps=fps, clip_dur_s=clip_dur, timeline_offset_s=0.0, tag=f"c{c_i}"
+            )
+        elif plan_letterbox is not None:
+            clip["letterbox_vf"] = _compile_letterbox_vf(
+                plan_letterbox, shape, fps=fps, clip_dur_s=clip_dur, timeline_offset_s=clip_t0, tag=f"c{c_i}"
+            )
+        else:
+            clip["letterbox_vf"] = ""
+
     total_frames = sum(clip["out_frames"] for clip in clips)
     expected_duration = Fraction(total_frames, 1) / fps
     faststart = not getattr(args, "no_faststart", False)
@@ -3095,7 +3371,13 @@ def assemble(args):
     )
     any_pixel_transform = (
         (not all_same_dims)
-        or any(abs(c["speed"] - 1.0) > 1e-4 or bool(c.get("vf")) or c.get("freeze_duration_s") is not None for c in clips)
+        or any(
+            abs(c["speed"] - 1.0) > 1e-4
+            or bool(c.get("vf"))
+            or bool(c.get("letterbox_vf"))
+            or c.get("freeze_duration_s") is not None
+            for c in clips
+        )
     )
 
     def verify_inputs():
@@ -3188,6 +3470,7 @@ def assemble(args):
                     input_flags.extend([*per_in, "-i", str(clip["source"])])
                     out_lbl = "joined" if len(clips) == 1 else f"v{idx}"
                     fit_vf = _clip_fit_filter(clip["src_dims"], shape, fit_mode)
+                    lb_vf = f"{clip['letterbox_vf']}," if clip.get("letterbox_vf") else ""
                     custom_vf = f"{clip['vf']}," if clip.get("vf") else ""
                     if clip.get("freeze_duration_s") is not None:
                         f_idx = clip["start_frame"]
@@ -3196,14 +3479,14 @@ def assemble(args):
                             f"[{idx}:v:{clip['video_stream']}]"
                             f"trim=start_frame={f_idx}:end_frame={f_idx + 1},"
                             f"loop=loop={extra_f}:size=1:start=0,setpts=N/({fps_expr})/TB,"
-                            f"{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
+                            f"{fit_vf}{lb_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
                         )
                     else:
                         pts_expr = "PTS-STARTPTS" if abs(clip["speed"] - 1.0) <= 1e-4 else f"(PTS-STARTPTS)/{clip['speed']:.8f}"
                         graph.append(
                             f"[{idx}:v:{clip['video_stream']}]"
                             f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
-                            f"setpts={pts_expr},fps={fps_expr},{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
+                            f"setpts={pts_expr},fps={fps_expr},{fit_vf}{lb_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
                         )
                 if len(clips) > 1:
                     inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
@@ -3322,6 +3605,7 @@ def assemble(args):
         "height": shape[1],
         "encoder": used_encoder,
         "route": used_route_id,
+        **({"reused_shot_clips": reused_shot_clips} if reused_shot_clips else {}),
         **({"flattened_generations": flattened_generations} if flattened_generations else {}),
         **({
             "smart_cut": {

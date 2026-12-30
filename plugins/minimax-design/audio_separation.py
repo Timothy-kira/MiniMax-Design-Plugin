@@ -1221,6 +1221,9 @@ def _process_high_quality_audio(
     speech_duck_db: float,
     automation_json: str | None,
     overwrite: bool,
+    crossfade_seconds: float = 0.1,
+    bgm_region_only: bool = False,
+    preserve_clean_intervals: bool = True,
     use_stem_cache: bool = True,
     reuse_stems_dir: str | None = None,
 ) -> dict:
@@ -1347,7 +1350,12 @@ def _process_high_quality_audio(
                 "--speech-gain-db", "-120.0",
                 "--sfx-gain-db", "0.0",
                 "--duck-db", "0.0",
+                "--source-audio", str(src_path),
+                "--audio-stream", str(audio_stream),
+                "--crossfade-seconds", str(crossfade_seconds),
             ]
+            if outs.get("speech"):
+                mix_args.extend(["--removed-stem", str(outs["speech"])])
             if outs.get("music_removed"):
                 mix_args.extend([
                     "--bgm", str(outs["music_removed"]),
@@ -1355,6 +1363,7 @@ def _process_high_quality_audio(
                     "--bgm-start", "0.0",
                     "--bgm-fade-in", "0.0",
                     "--bgm-fade-out", "0.0",
+                    "--bgm-region-only",
                 ])
         else:
             mix_args = [
@@ -1363,9 +1372,14 @@ def _process_high_quality_audio(
                 "--sfx", outs["sfx"],
                 "--output-wav", str(final_wav),
                 "--speech-gain-db", str(voice_gain_db),
-                "--sfx-gain-db", "1.0",
+                "--sfx-gain-db", "0.0",
                 "--duck-db", str(speech_duck_db),
+                "--source-audio", str(src_path),
+                "--audio-stream", str(audio_stream),
+                "--crossfade-seconds", str(crossfade_seconds),
             ]
+            if outs.get("music_removed"):
+                mix_args.extend(["--removed-stem", str(outs["music_removed"])])
             if mode == "replace_bgm" and new_bgm_path is not None:
                 mix_args.extend([
                     "--bgm", str(new_bgm_path),
@@ -1374,6 +1388,14 @@ def _process_high_quality_audio(
                     "--bgm-fade-in", str(bgm_fade_in),
                     "--bgm-fade-out", str(bgm_fade_out),
                 ])
+                if bgm_region_only:
+                    mix_args.append("--bgm-region-only")
+        if start is not None:
+            mix_args.extend(["--splice-start", str(start)])
+        if end is not None:
+            mix_args.extend(["--splice-end", str(end)])
+        if not preserve_clean_intervals:
+            mix_args.append("--no-preserve-clean-intervals")
         if automation_json:
             mix_args.extend(["--automation-json", str(automation_json)])
         if output_video:
@@ -1383,6 +1405,8 @@ def _process_high_quality_audio(
             mix_args.extend(["--source-video", str(src_path), "--output-video", str(out_v)])
 
         mix_res = _run_cinematic_cli(py_exe, mix_args, timeout=300)
+        if clean_audio and mode == "replace_bgm" and not new_bgm_path:
+            delivered["clean_audio"] = str(final_wav)
         if output:
             delivered["audio"] = str(final_wav)
         if output_video:
@@ -1448,6 +1472,7 @@ def process_audio_bgm(
     model_preset: str = "cinematic_ensemble",
     speech_duck_db: float = -3.5,
     automation_json: str | None = None,
+    preserve_clean_intervals: bool = True,
     use_stem_cache: bool = True,
     reuse_stems_dir: str | None = None,
 ) -> dict:
@@ -1464,6 +1489,8 @@ def process_audio_bgm(
         raise ValueError("authorized 必须是布尔值")
     if type(use_stem_cache) is not bool:
         raise ValueError("use_stem_cache 必须是布尔值")
+    if type(preserve_clean_intervals) is not bool:
+        raise ValueError("preserve_clean_intervals 必须是布尔值")
     if reuse_stems_dir is not None:
         rdir = Path(reuse_stems_dir).expanduser()
         if not rdir.is_absolute() or not rdir.is_dir():
@@ -1631,6 +1658,9 @@ def process_audio_bgm(
             speech_duck_db=speech_duck_db,
             automation_json=automation_json,
             overwrite=overwrite,
+            crossfade_seconds=crossfade_seconds,
+            bgm_region_only=bgm_region_only,
+            preserve_clean_intervals=preserve_clean_intervals,
             use_stem_cache=use_stem_cache,
             reuse_stems_dir=reuse_stems_dir,
         )
@@ -1788,6 +1818,7 @@ def process_audio_bgm(
         "bgm_fade_out": bgm_fade_out,
         "bgm_loop": bgm_loop,
         "bgm_region_only": bgm_region_only,
+        "preserve_clean_intervals": preserve_clean_intervals,
         "use_stem_cache": use_stem_cache,
         "stem_cache_dir": str(audio_home() / "stem-cache" / "fast") if use_stem_cache else None,
         "reuse_stems_dir": reuse_stems_dir,

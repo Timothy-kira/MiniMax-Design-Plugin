@@ -158,15 +158,21 @@ def _load_json_arg(raw: str) -> Any:
 
 
 _CLIP_SPEC_RE = re.compile(r"^(?P<src>.+):(?P<a>\d+(?:\.\d+)?)(?P<ua>s)?\.\.(?P<b>\d+(?:\.\d+)?)(?P<ub>s)?$")
+_CLIP_SHOT_RE = re.compile(r"^(?P<src>.+):shots?(?P<idx>-?\d+(?:,-?\d+)*)$")
 
 
 def _parse_shorthand_clip(spec: str) -> dict[str, Any]:
-    """Parse PowerShell-friendly `--clip "video.mp4:0..92"` or `--clip "video.mp4:1.2s..4.5s"`."""
+    """Parse `--clip "video.mp4:0..92"`, `"video.mp4:1.2s..4.5s"`, `"video.mp4:shot0"`, or `"video.mp4:shots0,3"`."""
+    ms = _CLIP_SHOT_RE.match(spec.strip())
+    if ms:
+        src = ms.group("src").strip()
+        indices = [int(x) for x in ms.group("idx").split(",") if x.strip()]
+        return {"source": src, "shot": indices[0]} if len(indices) == 1 else {"source": src, "shots": indices}
     m = _CLIP_SPEC_RE.match(spec.strip())
     if not m:
         raise ValueError(
-            f"Invalid --clip spec {spec!r}; expected '<path_or_url>:<start_frame>..<end_frame>' "
-            "or '<path_or_url>:<start_s>s..<end_s>s'"
+            f"Invalid --clip spec {spec!r}; expected '<path_or_url>:<start_frame>..<end_frame>', "
+            "'<path_or_url>:<start_s>s..<end_s>s', or '<path_or_url>:shot<N>' / ':shots<N0,N1>'"
         )
     src = m.group("src").strip()
     a_raw, b_raw = m.group("a"), m.group("b")
@@ -213,6 +219,8 @@ def _standalone_assemble(**kwargs) -> dict[str, Any]:
         body: dict[str, Any] = {"clips": clips}
         if events:
             body["audio_events"] = events
+        if kwargs.get("letterbox") is not None:
+            body["letterbox"] = kwargs["letterbox"]
         plan_file.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
         ns = argparse.Namespace(
             plan=plan_file,
@@ -277,7 +285,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("--step", type=int, default=None)
     p_ins.add_argument("--frames", default=None, help="Comma-separated explicit frame indices")
     p_ins.add_argument("--crop", default=None, help="x0,y0,x1,y1 (normalized 0..1 or pixel coords)")
-    p_ins.add_argument("--cut-frames", default=None, help="Comma-separated cut frames for --view seams")
+    p_ins.add_argument("--cut-frames", default=None, help="Comma-separated cut frames for --view shots/seams")
+    p_ins.add_argument("--save-cuts", action="store_true", help="Persist --cut-frames into the video's shot index")
+    p_ins.add_argument("--reset-cuts", action="store_true", help="Clear saved custom cuts back to auto-detected cuts")
+    p_ins.add_argument("--refresh-cuts", action="store_true", help="Re-scan video frames and refresh cached shot index")
     p_ins.add_argument("--expected-frames", type=int, default=None)
     p_ins.add_argument("--max-pages", type=int, default=2)
     p_ins.add_argument("--output-dir", default=None)
@@ -290,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--audio-mode", choices=("source", "none", "external"), default=None)
     p_asm.add_argument("--audio-events", default=None, help="Inline JSON array or @events.json for SFX/BGM")
     p_asm.add_argument("--ass", default=None)
+    p_asm.add_argument("--letterbox", default=None, help="Bar height px (e.g. 138) or JSON/@file for animated bars")
     p_asm.add_argument("--fit", choices=("auto", "cover", "contain", "stretch", "strict"), default="auto")
     p_asm.add_argument("--width", type=int, default=None)
     p_asm.add_argument("--height", type=int, default=None)
@@ -383,6 +395,9 @@ def main(argv: list[str] | None = None) -> int:
                 "frames": _parse_int_list(args.frames),
                 "crop": _parse_crop(args.crop),
                 "cut_frames": _parse_int_list(args.cut_frames),
+                "save_cuts": True if args.save_cuts else None,
+                "reset_cuts": True if args.reset_cuts else None,
+                "refresh_cuts": True if args.refresh_cuts else None,
                 "expected_frames": args.expected_frames,
                 "max_pages": args.max_pages,
                 "output_dir": args.output_dir,
@@ -406,6 +421,12 @@ def main(argv: list[str] | None = None) -> int:
             events = _load_json_arg(args.audio_events) if args.audio_events else (
                 loaded.get("audio_events") if isinstance(loaded, dict) else None
             )
+            lb_arg = None
+            if args.letterbox is not None:
+                raw_lb = args.letterbox.strip()
+                lb_arg = int(raw_lb) if raw_lb.isdigit() else _load_json_arg(raw_lb)
+            elif isinstance(loaded, dict) and loaded.get("letterbox") is not None:
+                lb_arg = loaded["letterbox"]
             kwargs = {
                 "output": str(Path(args.output).expanduser().resolve()),
                 "clips": clips,
@@ -413,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                 "audio_mode": args.audio_mode,
                 "audio_events": events,
                 "ass": args.ass,
+                "letterbox": lb_arg,
                 "fit": args.fit,
                 "width": args.width,
                 "height": args.height,

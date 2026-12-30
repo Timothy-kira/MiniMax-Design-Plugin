@@ -797,6 +797,214 @@ class NativeAudioQualityAndOpticalSubtitleTests(unittest.TestCase):
         dl_schema = next(t for t in listed if t["name"] == "extract_edit_dialogue")
         self.assertEqual(dl_schema["inputSchema"]["required"], ["source"])
 
+    def test_region_audio_separation_and_clean_tail_passthrough_preserve_untouched_original(self):
+        import cloud_cinematic_sep as ccs
+        import soundfile as sf
+
+        sr = 48000
+        dur_s = 6.0
+        n = int(sr * dur_s)
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        # First 1.5s has music (1760 Hz) + speech (440 Hz); remaining 4.5s has clean speech/room tone (330 Hz) & zero music
+        n_head = int(1.5 * sr)
+        speech_full = np.zeros((n, 2), dtype=np.float32)
+        speech_full[:n_head] = (0.25 * np.sin(2.0 * math.pi * 440.0 * t[:n_head]))[:, None]
+        speech_full[n_head:] = (0.12 * np.sin(2.0 * math.pi * 330.0 * t[n_head:]))[:, None]
+
+        music_full = np.zeros((n, 2), dtype=np.float32)
+        music_full[:n_head] = (0.30 * np.sin(2.0 * math.pi * 1760.0 * t[:n_head]))[:, None]
+        sfx_full = np.zeros((n, 2), dtype=np.float32)
+        orig_full = (speech_full + music_full).astype(np.float32)
+
+        orig_wav = self.base / "orig_6s.wav"
+        sf.write(str(orig_wav), orig_full, sr, subtype="PCM_24")
+        orig_quant, _ = sf.read(str(orig_wav), always_2d=True, dtype="float32")
+
+        # Case A: Region separation [0..1.5s] in high-quality mixer -> unity 0dB default + untouched [1.7..6.0s]
+        sp_reg_wav = self.base / "sp_reg.wav"
+        sfx_reg_wav = self.base / "sfx_reg.wav"
+        rem_reg_wav = self.base / "rem_reg.wav"
+        sf.write(str(sp_reg_wav), speech_full[:n_head], sr, subtype="PCM_24")
+        sf.write(str(sfx_reg_wav), sfx_full[:n_head], sr, subtype="PCM_24")
+        sf.write(str(rem_reg_wav), music_full[:n_head], sr, subtype="PCM_24")
+
+        out_reg = self.base / "out_region_spliced.wav"
+        rep_reg = ccs.mix_cinematic_stems(
+            speech_path=str(sp_reg_wav),
+            sfx_path=str(sfx_reg_wav),
+            output_wav=str(out_reg),
+            source_audio=str(orig_wav),
+            splice_start=0.0,
+            splice_end=1.5,
+            crossfade_seconds=0.05,
+            removed_stem_path=str(rem_reg_wav),
+        )
+        self.assertEqual(rep_reg["speech_gain_db"], 0.0)
+        self.assertEqual(rep_reg["sfx_gain_db"], 0.0)
+        self.assertAlmostEqual(rep_reg["duration_seconds"], 6.0, places=2)
+        arr_reg, _ = sf.read(str(out_reg), always_2d=True, dtype="float32")
+        tail_diff = float(np.max(np.abs(arr_reg[int(1.7 * sr) :] - orig_quant[int(1.7 * sr) :])))
+        self.assertLessEqual(tail_diff, 2e-6)
+
+        # Case B: Full-6s separation without start/end -> automatic clean-tail passthrough keeps [1.8..6.0s] untouched!
+        sp_full_wav = self.base / "sp_full.wav"
+        sfx_full_wav = self.base / "sfx_full.wav"
+        rem_full_wav = self.base / "rem_full.wav"
+        # Inject synthetic neural hiss into separated speech tail to prove passthrough discards the polluted tail!
+        rng = np.random.default_rng(7)
+        polluted_sp = speech_full.copy()
+        polluted_sp[n_head:] += 0.015 * rng.standard_normal((n - n_head, 2)).astype(np.float32)
+        sf.write(str(sp_full_wav), polluted_sp, sr, subtype="PCM_24")
+        sf.write(str(sfx_full_wav), sfx_full, sr, subtype="PCM_24")
+        sf.write(str(rem_full_wav), music_full, sr, subtype="PCM_24")
+
+        out_full_hq = self.base / "out_full_hq.wav"
+        rep_full = ccs.mix_cinematic_stems(
+            speech_path=str(sp_full_wav),
+            sfx_path=str(sfx_full_wav),
+            output_wav=str(out_full_hq),
+            source_audio=str(orig_wav),
+            removed_stem_path=str(rem_full_wav),
+        )
+        self.assertGreater(rep_full["untouched_clean_ratio"], 0.60)
+        arr_full_hq, _ = sf.read(str(out_full_hq), always_2d=True, dtype="float32")
+        hq_tail_diff = float(np.max(np.abs(arr_full_hq[int(1.85 * sr) :] - orig_quant[int(1.85 * sr) :])))
+        self.assertLessEqual(hq_tail_diff, 2e-6)
+
+        # Also verify fast-tier separate_audio._preserve_clean_original_intervals directly
+        fast_out = self.base / "out_full_fast.wav"
+        guard_info = separate_audio._preserve_clean_original_intervals(
+            orig_wav, sp_full_wav, fast_out,
+            sr=sr, channels=2, subtype="PCM_24",
+            reg_start=0, reg_end=n,
+            removed_wav=rem_full_wav,
+        )
+        self.assertGreater(guard_info["untouched_clean_ratio"], 0.60)
+        arr_fast, _ = sf.read(str(fast_out), always_2d=True, dtype="float32")
+        fast_tail_diff = float(np.max(np.abs(arr_fast[int(1.85 * sr) :] - orig_quant[int(1.85 * sr) :])))
+        self.assertLessEqual(fast_tail_diff, 2e-6)
+
+    def test_single_pass_animated_letterbox_bars_and_zero_scale_framing_shift(self):
+        src = self.base / "lb_src.mp4"
+
+        def draw_striped(arr, _idx):
+            arr[:, :] = (80, 120, 170)
+            # Distinctive bright yellow horizontal marker band at y = 20..36
+            arr[20:36, :] = (250, 235, 40)
+
+        _make_test_clip(src, width=320, height=180, fps=24, frames=48, codec="libx264", color_fn=draw_striped, freq_hz=440.0)
+        out = self.base / "lb_animated.mp4"
+        rep = media_tools.assemble_edit_video(
+            output=str(out),
+            clips=[{"source": str(src), "start_frame": 0, "end_frame": 48}],
+            letterbox={
+                "bar_px": 36,
+                "shift_y_px": 36,
+                "in_s": [0.25, 0.75],
+                "out_s": [1.25, 1.75],
+                "easing": "cosine",
+            },
+            encoder="libx264",
+        )
+        self.assertEqual(rep["total_frames"], 48)
+        self.assertEqual(rep["clips"], 1)
+
+        bars_by_frame = {}
+        yellow_y_by_frame = {}
+        with av.open(str(out)) as c:
+            for idx, fr in enumerate(c.decode(video=0)):
+                if idx in {2, 12, 24, 36, 46}:
+                    rgb = fr.to_ndarray(format="rgb24")
+                    luma = rgb.mean(axis=(1, 2))
+                    top_b = int(np.argmax(luma > 8.0))
+                    bot_b = int(np.argmax(luma[::-1] > 8.0))
+                    bars_by_frame[idx] = (top_b, bot_b)
+                    # Find center row of the yellow band (high R+G, low B)
+                    y_score = rgb[:, :, 0].astype(np.int32) + rgb[:, :, 1].astype(np.int32) - rgb[:, :, 2].astype(np.int32)
+                    yellow_y_by_frame[idx] = int(np.argmax(y_score.mean(axis=1)))
+
+        # Frame 2 (0.08s, before in_s): 0px bars, yellow band near y=28
+        self.assertEqual(bars_by_frame[2], (0, 0))
+        self.assertTrue(20 <= yellow_y_by_frame[2] <= 36, yellow_y_by_frame)
+        # Frame 12 (0.50s, mid push-in): partial animated bars on BOTH top and bottom!
+        self.assertTrue(10 <= bars_by_frame[12][0] <= 26, bars_by_frame)
+        self.assertTrue(10 <= bars_by_frame[12][1] <= 26, bars_by_frame)
+        # Frame 24 (1.00s, plateau): full (36, 36) bars and yellow band shifted down by +36px to ~56..72!
+        self.assertEqual(bars_by_frame[24], (36, 36))
+        self.assertTrue(56 <= yellow_y_by_frame[24] <= 72, yellow_y_by_frame)
+        # Frame 36 (1.50s, mid pull-out): partial bars again
+        self.assertTrue(10 <= bars_by_frame[36][0] <= 26, bars_by_frame)
+        # Frame 46 (1.92s, exited): back to (0, 0)
+        self.assertEqual(bars_by_frame[46], (0, 0))
+
+    def test_persistent_shot_cut_cache_custom_save_cuts_and_shot_number_assemble(self):
+        import shutil as _shutil
+
+        src = self.base / "multi_shot_master.mp4"
+
+        def draw_3shots(arr, idx):
+            if idx < 12:
+                arr[:, :] = (220, 40, 40)  # Shot 0: Red
+            elif idx < 24:
+                arr[:, :] = (40, 200, 60)  # Shot 1: Green (to drop)
+            else:
+                arr[:, :] = (40, 70, 220)  # Shot 2: Blue
+
+        _make_test_clip(src, width=320, height=180, fps=24, frames=36, codec="libx264", color_fn=draw_3shots, freq_hz=440.0)
+
+        # 1) First inspection builds & persists content-addressed shot index
+        r1 = media_tools.inspect_edit_media(str(src), view="shots")
+        self.assertFalse(r1["shot_cache_hit"])
+        self.assertEqual(r1["cut_frames"], [12, 24])
+        self.assertEqual(r1["shot_count"], 3)
+
+        # 2) Copy file to a brand-new folder & filename -> hits same content-addressed shot cache in <2ms!
+        other_dir = self.base / "moved_copy"
+        other_dir.mkdir()
+        copied = other_dir / "renamed_scene.mp4"
+        _shutil.copy2(src, copied)
+
+        probed = media_tools.probe_edit_media(str(copied))
+        self.assertIn("cached_shots", probed)
+        self.assertEqual(probed["cached_shots"]["cut_frames"], [12, 24])
+
+        r2 = media_tools.inspect_edit_media(str(copied), view="shots")
+        self.assertTrue(r2["shot_cache_hit"])
+        self.assertEqual(r2["cut_frames"], [12, 24])
+
+        # 3) Assemble directly by shot numbers `shots: [0, 2]` (dropping middle green Shot 1!)
+        out_drop_mid = self.base / "dropped_middle_shot.mp4"
+        asm_rep = media_tools.assemble_edit_video(
+            output=str(out_drop_mid),
+            clips=[{"source": str(copied), "shots": [0, 2]}],
+            encoder="libx264",
+        )
+        self.assertEqual(asm_rep["total_frames"], 24)
+        self.assertEqual(asm_rep.get("reused_shot_clips"), 2)
+        with av.open(str(out_drop_mid)) as c:
+            decoded_rgb = [fr.to_ndarray(format="rgb24") for fr in c.decode(video=0)]
+        self.assertEqual(len(decoded_rgb), 24)
+        # Frame 4 must be Red (Shot 0), Frame 18 must be Blue (Shot 2), zero Green frames!
+        self.assertGreater(int(decoded_rgb[4][90, 160, 0]), 180)
+        self.assertGreater(int(decoded_rgb[18][90, 160, 2]), 180)
+
+        # 4) Refine & persist custom cut points (`save_cuts=True`) and verify `edit_cli.py --clip :shot0` reuses them!
+        r_saved = media_tools.inspect_edit_media(str(src), view="shots", cut_frames=[10, 26], save_cuts=True)
+        self.assertEqual(r_saved["cut_source"], "saved")
+        self.assertEqual(r_saved["cut_frames"], [10, 26])
+
+        cli_out = self.base / "cli_shot0.mp4"
+        subprocess.run(
+            [
+                sys.executable, "-X", "utf8", "-B", str(SCRIPTS_DIR / "edit_cli.py"),
+                "assemble", str(cli_out), "--clip", f"{copied}:shot0", "--encoder", "libx264",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        cnt, _ = fast_media._count_rendered_frames(cli_out)
+        self.assertEqual(cnt, 10)
+
+
 
 if __name__ == "__main__":
     unittest.main()
