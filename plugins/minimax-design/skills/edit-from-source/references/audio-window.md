@@ -1,59 +1,26 @@
-# 按样本试听和测量音轨
+# 结构化声音检测与样本级音轨截取
 
-对白、现场声和配乐的流或分轨文件由工程的 `sources` 和 `timeline.audio` 确定。先将成片反馈的时间换算到该源轨，计入素材入点、音画偏移和变速。用本段实际使用的采样率，将入点和出点分别换算为整数样本帧，区间取左闭右开。混合在同一流里的人声和音乐，需要先从源片分离，选音轨只能选择已有的流。
+> **重要准则**：对 LLM Agent 而言，**严禁**把一维音频画成波形图或频谱图 PNG 再放大读坐标轴。查人声起止、气口/呼吸声（`breath_or_mouth`）、动作瞬态音效（`transient_sfx`）及静音安全切点（`silence_valleys.best_cut_frame`），一律优先调用结构化 JSON 工具 **`inspect_edit_audio`**（或 `python scripts/edit_cli.py audio "<路径或https>"`）。
 
-## 为混音提取定长片段
-
-从源轨第一个解码样本计时，传入工程核准的入点、混音采样率和声道数。下例在 44.1 kHz 立体声中取 761 帧、24 fps 的画面时长，精确输出 1,398,338 个样本帧。多个轨道必须共享一个已确定的样本数时，用 `--samples` 直接传入该数量。音轨用 `--stream` 指定容器流索引，省略时取第一条音轨。
+## 1. 一键获取毫秒与帧精确的声音事件表（首选）
 
 ```text
-python -X utf8 -B scripts/fast_media.py audio-window "source.m4a" "music-window.wav" --start 20 --duration 761/24 --sample-rate 44100 --channels 2
+python -X utf8 -B scripts/edit_cli.py audio "source.mp4"
+python -X utf8 -B scripts/edit_cli.py audio "source.mp4" --start-s 3.0 --end-s 8.0 --transcribe
+python -X utf8 -B scripts/edit_cli.py audio "source.mp4" --trim-silences
 ```
 
-工具将入点和时长各自按最接近的样本帧量化，恰好半个样本帧时向上取整，然后依整数样本边界裁切已解码的音轨。返回记录包含入点样本和实际样本数。源轨确实过短时会报告缺少的样本数量，便于根据工程决定调整区间或为该轨补静音。
+返回纯结构化 JSON（`< 0.15s`，0 张临时图片）：
+- `speech_spans`：由内置 `silero_vad_v6.onnx`（无 ONNX 环境自动回退多频段频谱语音检测）提取的精确人声区间（含 `start_s`/`end_s`/`start_frame`/`end_frame`）；加 `--transcribe` 同步附带逐词时间戳；
+- `non_speech_events`：自动区分台词前后的吸气/唇齿气口（`breath_or_mouth`）、按压/碰撞/脚步等短促动作声（`transient_sfx`）与持续背景乐/底噪（`bgm_or_ambience`）；
+- `silence_valleys`：保留全部 `≥ 60ms` 的停顿谷底（绝不盲目桥接吞掉气口），每处直接给出对齐过零点与视频帧边界的 `best_cut_s` 与 `best_cut_frame`。
 
-## 已有 WAV 分轨
+## 2. 为外部混音提取整数样本帧定长片段
 
-反复检查局部对白、脚步、付款声或 BGM 转场时，直接定位到源 PCM 的第一帧，只读取本次区间。下面示例从已确认的 44.1 kHz 立体声分轨试听 6.580–10.125 秒，同时计算这段的均方根电平和采样峰值。
-
-```python
-import math
-
-import numpy as np
-import soundfile as sf
-
-with sf.SoundFile("track.wav") as track:
-    rate = track.samplerate
-    start = round(6.580 * rate)
-    stop = round(10.125 * rate)
-    track.seek(start)
-    pcm = track.read(stop - start, dtype="float32", always_2d=True)
-    if len(pcm) != stop - start:
-        raise ValueError("The requested window extends beyond the track")
-
-def db(amplitude):
-    return 20 * math.log10(amplitude) if amplitude else -math.inf
-
-rms = math.sqrt(np.mean(np.square(pcm, dtype=np.float64)))
-peak = np.max(np.abs(pcm))
-print("RMS dBFS", db(rms), "sample peak dBFS", db(peak))
-sf.write("audition.wav", pcm, rate, subtype="FLOAT")
-```
-
-同一段需要 LUFS 或真峰值时，可把这一小段 PCM 交给 `ffmpeg -i audition.wav -af ebur128=peak=true -f null -`。响度门限和时间窗按本次实际测量范围生效。整片交付响度仍测完整成片。
-
-## 源片只有压缩音轨
-
-只试听一两处时，先在输入侧提前定位一小段，再从已解码样本中截出目标区间。下例针对时间起点为零、48 kHz 的 AAC 第一条音轨，目标是 51.710–53.835 秒。提前到 49.710 秒开始解码，丢弃 96,000 帧预卷，再保留 102,000 帧。
+需要将某段音乐或分轨按严格整数样本帧导出为 `.wav` 时，使用内置 `fast_media.py audio-window`（无需手写 `numpy`/`soundfile` 切片脚本）：
 
 ```text
-ffmpeg -ss 49.710 -i source.m4a -map 0:a:0 -vn -sn -dn -af "atrim=start_sample=96000:end_sample=198000" -c:a pcm_f32le audition.wav
+python -X utf8 -B scripts/fast_media.py audio-window "source.m4a" "music-window.wav" --start 20 --duration 761/24 --sample-rate 48000 --channels 2
 ```
 
-预卷长度取决于编码、容器索引和 seek 精度。首次遇到新格式或源轨起点有偏移时，把同一区间与连续解码的结果比对样本数及波形；有偏差就从连续解码 PCM 定位。需要补帧、唇同步、精确接词时以已核验的样本为准。
-
-同一源轨要反复比多个音量版本时，可以按原采样率和声道一次解码为浮点 PCM，再按上面的 WAV 方法选区间。复用时核对工程中的源文件指纹和流索引。可重建的工作音轨登记到本集 `cleanup.intermediates`，已交付或跨集共用的分轨按工程保留。
-
-```text
-ffmpeg -i source.m4a -map 0:a:0 -vn -sn -dn -c:a pcm_f32le working-track.wav
-```
+测量成片整体响度（LUFS / True Peak）时，可直接运行 `ffmpeg -i delivery.mp4 -af ebur128=peak=true -f null -`。

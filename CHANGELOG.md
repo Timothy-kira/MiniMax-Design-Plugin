@@ -2,6 +2,26 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## Agent 原生结构化一维声音感知、零配置硬件加速 Whisper、VLM 画面检视、全平台画质优先剪辑与双语字幕光学居中（0.9.0）
+
+- **新增零波形图纯结构化一维声音感知工具 `inspect_edit_audio`（`inspect_audio.py` / `edit_cli.py audio`）**：
+  - 彻底终结 Agent 手写脚本「画声音波形图/频谱图 PNG → VLM 读像素刻度 → 再画局部放大图」的低效失真循环：纯音频流内存解码（`< 0.15s` / 30s 素材，0 张图片落盘），仅需 1 个必填参数 `source`（直吃路径、`file://`、`https://`、`ast-...`）；
+  - 基于内置 **Silero VAD v6 ONNX**（跨 Windows / macOS / Linux 免 GPU 运行，无 ONNX 环境自动回退 10ms STFT 人声频带 + ZCR 检测）与 10ms 多频段声学特征（取消 150ms 盲桥接）：精确输出 `speech_spans`（含秒与帧号；设 `transcribe=True` 同步附带逐词时间戳）、`non_speech_events`（区分 `breath_or_mouth` 台词气口/吸气声、`transient_sfx` 动作瞬态声与 `bgm_or_ambience`）、`silence_valleys`（每处 `≥ 60ms` 停顿谷底均给出对齐波形过零点与视频帧边界的 **`best_cut_s` + `best_cut_frame`**）及可直接喂给 `assemble_edit_video` 的 `suggested_keep_clips`。
+- **全平台零配置 Whisper 10x–40x 加速与一步字幕草稿（`transcribe_dialogue.py` / `extract_edit_dialogue`）**：
+  - `model` 与 `cache` 全部改为可选：自动扫描复用本机 `~/.cache/huggingface/hub/` 或 `~/.minimax-design/models/asr/` 已缓存模型（支持直传 `"auto"`/`"medium"`/`"small"`/`"turbo"` 及首次自动拉取），共用全局 `~/.minimax-design/cache/asr/` 并用轻量文件元数据指纹取代对 GB 级 `model.bin` 的重复哈希；
+  - 跨设备自适应硬件加速：在 Windows/Linux NVIDIA 设备自动挂载 CUDA 12 动态库并经真实 `encode()` 探针启用 **`cuda` `float16`**，在 Apple Silicon（自动识别 P 核数）与多核 CPU / 云端无 GPU 容器自动回退最优物理核 `int8`；默认开启 `vad_filter=True` 根治静音段 6 轮温度回退卡顿与 `"Thanks for watching!"` 静音幻觉，并在常驻进程提供 180s 空闲自动释放的温热模型复用（连续微调 `0.00s` 加载）；支持 `output` 直出 `.json`、`.srt` 或 1080p 光学居中 `.ass`。
+- **新增适配 VLM 直读的画面检视工具 `inspect_edit_media`（`inspect_media.py`）**：
+  - 检视页硬限制 **`≤ 1536 × 1152 px`**、配 **≥22px 粗体角标（`f0185  7.71s`）**、以 `4:4:4` `.jpg` 输出至 `~/.minimax-design/cache/inspect/`（0 散装 PNG），JSON 仅返回紧凑摘要；支持 `view="shots"`、`view="range"`（含 `crop` 局部放大、`settled_spans` 停稳帧及 10ms `audio_summary`）与 `view="seams"` 接缝/PTS/音画同步体检。
+- **全平台防画质衰减升级：混合编码零损 Smart-Cut、防多代配方自动展平、画质优先校准（`SCHEMA = 6`）与双语字幕光学居中**：
+  - **混合编码 GOP Smart-Cut（0% 画质损失）**：`assemble_edit_video` 默认保留同步原声（`5ms` 防爆音微淡变 + `freeze_frame` 精确循环锁帧 + `audio_events` 混音与 `duck_db` 对白自动压低）与异分辨率 `fit="auto"`；同画幅时间线即使混有 H.264 与 HEVC 素材，仍自动按主导编码对完整 GOP 执行 `-c:v copy` 比特无损直拷，仅重编少数异编码片段与切口边缘，并以时间线**最高码率母片**锚定画质档位；
+  - **防多代级联重编（嵌套配方自动展平）**：自动记录无滤镜直切配方（`~/.minimax-design/cache/recipes/`），后续微调若把上一轮预览 MP4 当输入源，自动展平映射回未改动的原始母片一次性导出，结合 `~/.minimax-design/cache/segments/` 单段缓存实现改 1 刀其余段 `0` 重编秒级复用；修复 `concat` `annexb_ts_copy` 首帧 PTS 偏移；
+  - **全平台画质优先帕累托选路（`SCHEMA = 6`）**：覆盖 NVIDIA NVENC、Apple Silicon VideoToolbox、Intel QSV、AMD AMF、Linux VAAPI 与 CPU `libx265`/`libx264`，在 `1.45×` 防膨胀门禁内改为 **55% 画质（PSNR/SSIM）+ 30% 阻尼速度 + 15% 单向防膨胀**（绝不奖励欠码率涂抹细节的编码器），同步上调全平台 `high` 档量化精度；
+  - **中英双语 ASS 字幕全角标点自动光学居中（`optically_center_ass_text`）**：`burn_subtitles.py` 与 `assemble_edit_video(ass=...)` 烧录时自动补偿居中中文行末尾全角标点（`！`/`？`/`。`/`，`）右侧留白造成的 `10–15px` 左偏，使中英双语可见墨迹中心跨全平台对齐至 `< 1–2px`。
+- **补齐区间去人声 `remove_vocals`、独立自举 `edit_cli.py`、中英双语 `tool_search` 与云/本地统一工作区守卫**：
+  - `process_audio_bgm(mode="remove_vocals")` 支持 `[start, end]` 区间剔除杂音人声并保留环境音/SFX/BGM 及视频零重编码回填；
+  - `edit_cli.py` 支持在无上层插件根目录的豆包 ZIP `<技能目录>` / 云沙箱中 100% 独立运行 `probe`/`audio`/`transcribe`/`inspect`/`assemble`；
+  - 核心 MCP 工具补充 `【中文意图词 | English Keywords】` 并从 `tools/list` 隐藏已淘汰的旧重复工具（`tools/call` 保持 100% 兼容）；`server.py` / `studio_server.py` 支持磁盘更新自动热重载、精确字段级参数报错、`https://` 单次缓存、项目固定 `root_path` 解析（`resolve_workspace`）与聊天临时目录告警。
+
 ## 解除角色图像脚本 `.png` 格式锁，原生支持高效 `.webp` / `.jpg` 4:4:4 与高速 `.png`（0.8.4）
 
 - **解除本地角色处理脚本与联络表的 `.png` 强制限制（`compose_character_sheet.py`、`mosaic_turnaround.py`、`wardrobe_panel.py`、`asset_vault.py`）**：

@@ -7,6 +7,18 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 本插件随包内置 MiniMax Design 全部 16 项专业技能（连同本总控入口共 17 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
 
+## 云主机与本机双环境防混乱纪律（开工必读）
+
+当会话曾开启过「云主机（`vm` / `/home/user`）」或从移动端接力时，新回合可能默认落在 `vm` 环境，且每个聊天窗口的默认 `project_directory` 会变成随机的 `Doubao\chats\<日期>\new-chat-*`。为防止文件在云主机与本机之间来回搬运、散落多处或分裂出两套 Vault，必须遵守三条规则：
+
+1. **本机唯一真源（先切本机再动手）**：若当前绑定了在线的本机电脑环境（`client:...`），**开工第一步先确认/切换至本机环境，并在切换后执行一次 `tool_search` 刷新本机 MCP 连接器目录**。严禁在云主机 `/home/user/` 下运行本插件脚本另建空 `studio.sqlite3`，或把正式提示词、素材和剪辑成片留在云主机。
+2. **固定项目 `root_path` 收口（绝不散落聊天临时目录）**：先调用 `studio_project(action="resolve_workspace", name=<项目名>)`（或 `action="list"`）读取该项目在 Studio Vault 中的唯一本地 `root_path`：
+   - **正式分镜/剧本（`.md` + `.assets.json`）与剪辑成片（`.mp4`）** 统一落盘到该项目的 `root_path`（或其明确子目录）；
+   - **正式复用素材（角色设定、打码图、场景、道具、声纹）** 统一放在 `<root_path>/assets/`（若素材来自 `https://` 链接，直接调 `studio_asset(action="register", path="https://...", project_id=..., filename=...)` 一步幂等归档入 `<root_path>/assets/`）；
+   - **切勿**把正式产出随手存进宿主的聊天默认目录（`Doubao\chats\...`）、`Downloads` 或 `.doubao\...\workspace` 临时目录。
+3. **免手工重复下载 `https://` 附件**：聊天中的 `https://` 视频/音频附件链接可直接传给 `inspect_edit_audio`、`inspect_edit_media`、`extract_edit_dialogue`、`assemble_edit_video`、`probe_edit_media`、`process_audio_bgm`——插件自动在 `~/.minimax-design/cache/downloads/` 按 SHA-256 单次缓存复用，无需手写 `curl` / `Invoke-WebRequest` 往项目目录塞临时副本。
+4. **声音绝不画波形图、剪辑绝不多代重编**：查人声/气口/动作声/静音切点直接调 `inspect_edit_audio`（或 `edit_cli.py audio`）读结构化 JSON，严禁手写脚本画波形图再放大；台词转写直接调零配置的 `extract_edit_dialogue(source=...)`；多轮微调剪辑与烧字幕始终从原始母片一步合片，严禁把上一版预览 MP4 反复二次重压。
+
 ## 同包技能路由
 
 - 本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧复用检索与类 Git 提示词绑定：`studio-vault`（调用 `studio_entity` / `studio_relation` / `studio_asset` / `studio_search` / `prompt_asset_bindings`）。
@@ -14,8 +26,8 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 - 写剧本、改剧本、运镜与调度：`camera-movement`；主角或重要角色亮相：`star-entrance`。
 - 撰写或优化 Seedance 2.5 / 通用视频分镜提示词：`sd25-pe`；场景参考图与跨剧空景静帧：`scene-reference`；已有完整母稿拆段与同步修订：`split-video-draft`；逐段续写下一段分镜、自动推荐垫图与已有声纹/音色：`continue-video-prompt`。
 - 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
-- 本地高画质剪辑、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本：`edit-from-source`。
-- 本地离线人声/特效声/纯音乐无损分轨、区间去 BGM、流式换 BGM 与视频零重编码回填：`audio-separation`。
+- 本地高画质剪辑（VLM 原尺寸直读镜头/声音/局部放大检视 `inspect_edit_media`、自带同步原声与异分辨率适配及单段缓存的 `assemble_edit_video`、无 MCP 时自举 `edit_cli.py`）、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本：`edit-from-source`。
+- 本地离线人声/特效声/纯音乐无损分轨、区间去 BGM、区间去杂音人声（`remove_vocals`）、流式换 BGM 与视频零重编码回填：`audio-separation`。
 - MiniMax H3 提示词规范与输入约束自检：`minimax-h3-design`；链接 Google Colab 云端算力运行 ComfyUI（含 `vault_references` / `from_prompt_binding` 接参）：`minimax-design-colab`。
 - 拼豆图纸生成：`fuse-bead-pattern`。
 

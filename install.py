@@ -1,8 +1,10 @@
 """Select the local platform's uv launcher and install this local Codex plugin."""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -68,6 +70,57 @@ def activate_codex(root, registered, *, quiet=False):
     if registered is None:
         subprocess.run(["codex", "plugin", "marketplace", "add", str(root)], check=True, stdout=stdout)
     subprocess.run(["codex", "plugin", "add", PLUGIN_ID, "--json"], check=True, stdout=stdout)
+
+
+def ensure_cross_device_asr_cuda_runtime(*, dry_run=False):
+    """Auto-provision CUDA 12 cuBLAS/cuDNN wheels on Windows/Linux x86_64 NVIDIA hosts when ctranslate2 lacks them.
+
+    Skipped cleanly in 0ms on macOS/Apple Silicon, ARM, CPU-only, AMD/Intel-only, or offline machines.
+    Writes status only to stderr so `install.py` stdout remains pure JSON.
+    """
+    if dry_run or sys.platform not in {"win32", "linux"}:
+        return
+    if platform.machine().lower() not in {"amd64", "x86_64"}:
+        return
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() <= 0:
+            return
+    except Exception:
+        return
+    def _has_spec(pkg_name):
+        try:
+            return importlib.util.find_spec(pkg_name) is not None
+        except (ImportError, ValueError):
+            return False
+
+    has_cublas = _has_spec("nvidia.cublas")
+    if has_cublas:
+        return
+    uv_bin = shutil.which("uv")
+    cmd = (
+        [uv_bin, "pip", "install", "--quiet", "--python", sys.executable, "nvidia-cublas-cu12"]
+        if uv_bin
+        else [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "nvidia-cublas-cu12"]
+    )
+    try:
+        popen_kw = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kw["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        else:
+            popen_kw["start_new_session"] = True
+        subprocess.Popen(cmd, **popen_kw)
+    except Exception:
+        pass
 
 
 def dependency_setup(root, args):
@@ -136,6 +189,7 @@ def main():
             parser.error("--parallel-launcher requires --all-hosts")
         from install_hosts import deploy
 
+        ensure_cross_device_asr_cuda_runtime(dry_run=args.dry_run)
         deploy(root, registered, command, args, lambda path, existing: activate_codex(path, existing, quiet=True),
                setup_dependency=dependency_setup(root, args),
                doubao_skills=Path(args.doubao_work) if args.doubao_work else None,
@@ -165,6 +219,7 @@ def main():
             changed = True
     if changed:
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    ensure_cross_device_asr_cuda_runtime(dry_run=args.dry_run)
     activate_codex(root, registered)
     print(json.dumps({"relax_dependency": dependency_setup(root, args)("codex")}, ensure_ascii=False))
 

@@ -16,6 +16,7 @@ from media_acceleration import (
     DEFAULT_CODEC,
     DEFAULT_QUALITY_MODE,
     QUALITY_MODES,
+    optically_center_ass_bytes,
     probe_source_bitrate_bps,
     subtitle_overlay_graph,
     validate_codec,
@@ -317,10 +318,8 @@ def burn(args):
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp)
         staged_subtitles = stage / "subtitle.ass"
-        if provenance:
-            staged_subtitles.write_bytes(exact_captions)
-        else:
-            shutil.copyfile(subtitles, staged_subtitles)
+        raw_ass_bytes = exact_captions if provenance else subtitles.read_bytes()
+        staged_subtitles.write_bytes(optically_center_ass_bytes(raw_ass_bytes))
         if icon is not None:
             (stage / "music-icon.png").write_bytes(icon_data)
         ready = stage / "delivery.mp4"

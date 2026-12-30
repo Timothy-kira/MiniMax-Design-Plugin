@@ -75,6 +75,12 @@ def python_for(script, action=None):
             modules = ("imageio_ffmpeg",)
         if not ffprobe or script == "fast_media.py":
             modules += ("av",)
+        if script == "fast_media.py" and action == "assemble":
+            modules += ("numpy",)
+    elif script == "inspect_media.py":
+        modules = ("av", "numpy", "PIL")
+    elif script == "inspect_audio.py":
+        modules = ("numpy",)
     elif script == "transcribe_dialogue.py":
         modules = ("faster_whisper", "numpy")
     elif script == "h3_edit_cli.py":
@@ -106,15 +112,26 @@ def python_for(script, action=None):
     return media_python(modules)
 
 
-def run_media_tool(script, args, timeout=55):
-    process = subprocess.run(
+def run_media_tool(script, args, timeout=55, *, resource_mode=None):
+    from media_input import subprocess_priority_kwargs, wrap_polite_command
+
+    env = None
+    if resource_mode is not None:
+        env = dict(os.environ)
+        env["MINIMAX_RESOURCE_MODE"] = str(resource_mode)
+    cmd = wrap_polite_command(
         [python_for(script, args[0] if args else None), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
+        resource_mode,
+    )
+    process = subprocess.run(
+        cmd,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        env=env,
         timeout=timeout,
+        **subprocess_priority_kwargs(resource_mode),
     )
     if process.returncode:
         summary = f"{script} exited with code {process.returncode}"
@@ -124,29 +141,165 @@ def run_media_tool(script, args, timeout=55):
 
 
 def probe_edit_media(source):
-    if not Path(source).is_absolute():
-        raise ValueError("source must be an absolute local file path")
-    # Fast in-process path: hits shared source-cache (~7ms) or in-process PyAV/ffprobe (~35ms)
-    # without paying Python subprocess cold-start latency (~570-820ms on Windows).
-    # Falls back to media_python subprocess only if the server interpreter lacks ffprobe & PyAV
-    # on a cold cache miss, or when MINIMAX_MEDIA_PYTHON explicitly pins another interpreter.
+    from media_input import resolve_media_input
+
+    resolved = str(resolve_media_input(source, label="source"))
     override = os.environ.get("MINIMAX_MEDIA_PYTHON")
     same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
     if same_python:
         from fast_media import metadata
         try:
-            return metadata(source)
+            return metadata(resolved)
         except ValueError as error:
             if "Metadata requires ffprobe or PyAV" not in str(error):
                 raise
-    return run_media_tool("fast_media.py", ["metadata", source])
+    return run_media_tool("fast_media.py", ["metadata", resolved])
+
+
+def inspect_edit_audio(
+    source,
+    start_s=None,
+    end_s=None,
+    start_frame=None,
+    end_frame=None,
+    audio_stream=0,
+    min_silence_ms=60,
+    transcribe=False,
+    language=None,
+    model=None,
+    trim_silences=False,
+    keep_pad_ms=70,
+):
+    """Structured 1D audio perception (speech VAD, breath/mouth noise, transient SFX, silence cut valleys; zero images)."""
+    import importlib.util
+    from media_input import resolve_media_input
+
+    resolved = str(resolve_media_input(source, label="source"))
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    needed_mods = ("numpy", "faster_whisper") if transcribe else ("numpy",)
+    if same_python and all(importlib.util.find_spec(m) is not None for m in needed_mods):
+        import inspect_audio
+
+        return inspect_audio.inspect_edit_audio(
+            resolved,
+            start_s=start_s,
+            end_s=end_s,
+            start_frame=start_frame,
+            end_frame=end_frame,
+            audio_stream=audio_stream,
+            min_silence_ms=min_silence_ms,
+            transcribe=bool(transcribe),
+            language=language,
+            model=model,
+            trim_silences=bool(trim_silences),
+            keep_pad_ms=keep_pad_ms,
+        )
+
+    cli_args = [resolved, "--audio-stream", str(audio_stream), "--min-silence-ms", str(min_silence_ms), "--keep-pad-ms", str(keep_pad_ms)]
+    if start_s is not None:
+        cli_args += ["--start-s", str(start_s)]
+    if end_s is not None:
+        cli_args += ["--end-s", str(end_s)]
+    if start_frame is not None:
+        cli_args += ["--start-frame", str(start_frame)]
+    if end_frame is not None:
+        cli_args += ["--end-frame", str(end_frame)]
+    if transcribe:
+        cli_args.append("--transcribe")
+    if language:
+        cli_args += ["--language", str(language)]
+    if model:
+        cli_args += ["--model", str(model)]
+    if trim_silences:
+        cli_args.append("--trim-silences")
+    return run_media_tool("inspect_audio.py", cli_args, timeout=180)
+
+
+def inspect_edit_media(
+    source,
+    view="shots",
+    start_frame=None,
+    end_frame=None,
+    start_s=None,
+    end_s=None,
+    step=None,
+    frames=None,
+    crop=None,
+    cut_frames=None,
+    expected_frames=None,
+    max_pages=2,
+    output_dir=None,
+):
+    """VLM-native shot/audio/range/crop/seam inspection with <=1536x1152 bold-labeled JPEG sheets and compact tables."""
+    import importlib.util
+
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+    if same_python and all(importlib.util.find_spec(m) is not None for m in ("av", "numpy", "PIL")):
+        import inspect_media
+
+        return inspect_media.inspect_edit_media(
+            source=source,
+            view=view,
+            start_frame=start_frame,
+            end_frame=end_frame,
+            start_s=start_s,
+            end_s=end_s,
+            step=step,
+            frames=frames,
+            crop=crop,
+            cut_frames=cut_frames,
+            expected_frames=expected_frames,
+            max_pages=max_pages,
+            output_dir=output_dir,
+        )
+
+    payload = {
+        "source": source,
+        "view": view,
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "start_s": start_s,
+        "end_s": end_s,
+        "step": step,
+        "frames": frames,
+        "crop": crop,
+        "cut_frames": cut_frames,
+        "expected_frames": expected_frames,
+        "max_pages": max_pages,
+        "output_dir": output_dir,
+    }
+    py = media_python(("av", "numpy", "PIL"))
+    code = (
+        "import json, sys; "
+        f"sys.path.insert(0, {str(SCRIPTS)!r}); "
+        "import inspect_media; "
+        "kw = json.loads(sys.argv[1]); "
+        "print(json.dumps(inspect_media.inspect_edit_media(**kw), ensure_ascii=False))"
+    )
+    proc = subprocess.run(
+        [py, "-X", "utf8", "-B", "-c", code, json.dumps(payload, ensure_ascii=False)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        timeout=180,
+    )
+    if proc.returncode:
+        raise ValueError(f"inspect_edit_media failed:\n{proc.stderr.strip() or proc.stdout.strip()}")
+    return json.loads(proc.stdout)
 
 
 def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",
                         quality_mode="high", codec="hevc", fingerprint="strict"):
-    if not (Path(source).is_absolute() and Path(output).is_absolute()):
-        raise ValueError("Provide absolute source and output paths")
-    args = ["segment", source, output, "--start", str(start), "--encoder", encoder,
+    from media_input import resolve_media_input
+
+    resolved_src = str(resolve_media_input(source, label="source"))
+    if not Path(output).is_absolute():
+        raise ValueError("Provide absolute output path")
+    args = ["segment", resolved_src, output, "--start", str(start), "--encoder", encoder,
             "--quality-mode", quality_mode, "--codec", codec, "--fingerprint", fingerprint]
     if duration is not None:
         args += ["--duration", str(duration)]
@@ -155,53 +308,123 @@ def render_edit_segment(source, output, start=0, duration=None, cache=None, enco
     return run_media_tool("fast_media.py", args, timeout=600)
 
 
-def assemble_edit_video(output, clips=None, plan=None, audio=None, ass=None, fps=None,
-                        codec=None, encoder="auto", quality_mode="high", no_smart_cut=False):
-    """Single-pass frame-exact assembly directly from original source intervals via Smart-Cut or HEVC/H.264 GPU."""
+def assemble_edit_video(
+    output,
+    clips=None,
+    plan=None,
+    audio=None,
+    audio_mode=None,
+    audio_events=None,
+    ass=None,
+    fit="auto",
+    width=None,
+    height=None,
+    fps=None,
+    codec=None,
+    encoder="auto",
+    quality_mode="high",
+    resource_mode=None,
+    no_smart_cut=False,
+    use_segment_cache=True,
+):
+    """Single-pass frame-exact assembly directly from original source intervals with synced audio, auto-fit, and segment cache."""
     import tempfile
+    from media_input import resolve_media_input
 
     if (clips is None) == (plan is None):
         raise ValueError("Provide either inline clips list or an absolute plan JSON path")
     if not isinstance(output, str) or not Path(output).is_absolute():
         raise ValueError("Provide an absolute local output .mp4 path")
-    for label, p in (("plan", plan), ("audio", audio), ("ass", ass)):
-        if p is not None and (not isinstance(p, str) or not Path(p).is_absolute()):
-            raise ValueError(f"{label} must be an absolute local path")
+    resolved_plan = str(resolve_media_input(plan, label="plan")) if plan is not None else None
+    resolved_audio = str(resolve_media_input(audio, label="audio")) if audio is not None else None
+    resolved_ass = str(resolve_media_input(ass, label="ass")) if ass is not None else None
+    eff_audio_mode = audio_mode if audio_mode is not None else ("external" if resolved_audio else "source")
 
     def _invoke(plan_file):
-        args = ["assemble", str(plan_file), output, "--encoder", encoder, "--quality-mode", quality_mode]
-        if audio is not None:
-            args += ["--audio", audio]
-        if ass is not None:
-            args += ["--ass", ass]
+        args = [
+            "assemble", str(plan_file), output,
+            "--encoder", encoder,
+            "--quality-mode", quality_mode,
+            "--fit", fit,
+            "--audio-mode", eff_audio_mode,
+        ]
+        if resolved_audio is not None:
+            args += ["--audio", resolved_audio]
+        if resolved_ass is not None:
+            args += ["--ass", resolved_ass]
+        if width is not None:
+            args += ["--width", str(int(width))]
+        if height is not None:
+            args += ["--height", str(int(height))]
         if fps is not None:
             args += ["--fps", str(fps)]
         if codec is not None:
             args += ["--codec", codec]
         if no_smart_cut:
             args.append("--no-smart-cut")
-        return run_media_tool("fast_media.py", args, timeout=600)
+        if use_segment_cache:
+            args.append("--use-segment-cache")
+        else:
+            args.append("--no-segment-cache")
+        return run_media_tool("fast_media.py", args, timeout=600, resource_mode=resource_mode)
 
-    if plan is not None:
-        return _invoke(plan)
+    if resolved_plan is not None and not audio_events:
+        return _invoke(resolved_plan)
+    if resolved_plan is not None and audio_events:
+        loaded_plan = json.loads(Path(resolved_plan).read_text(encoding="utf-8-sig"))
+        clips = loaded_plan["clips"] if isinstance(loaded_plan, dict) and "clips" in loaded_plan else loaded_plan
+
     if not isinstance(clips, list) or not clips:
-        raise ValueError("clips must be a nonempty list of {source, start_frame, end_frame}")
-    for entry in clips:
-        if not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not Path(entry["source"]).is_absolute():
-            raise ValueError("Each clip requires an absolute local source path")
+        raise ValueError("clips must be a nonempty list of {source, start_frame/start_s, end_frame/end_s}")
+    norm_clips = []
+    for i, entry in enumerate(clips, 1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not entry["source"].strip():
+            raise ValueError(f"Clip {i} requires a source path, https:// URL, or Studio Vault ast-... ID")
+        resolved_clip_src = str(resolve_media_input(entry["source"], label=f"clips[{i - 1}].source"))
+        norm_clips.append({**entry, "source": resolved_clip_src})
+
+    norm_events = []
+    for i, ev in enumerate(audio_events or []):
+        if not isinstance(ev, dict) or not isinstance(ev.get("source"), str) or not ev["source"].strip():
+            raise ValueError(f"audio_events[{i}] requires a source path, https:// URL, or Studio Vault ast-... ID")
+        norm_events.append({**ev, "source": str(resolve_media_input(ev["source"], label=f"audio_events[{i}].source"))})
+
     with tempfile.TemporaryDirectory(prefix="minimax-asm-plan-") as td:
         tmp_plan = Path(td) / "assemble-plan.json"
-        tmp_plan.write_text(json.dumps({"clips": clips}, ensure_ascii=False, indent=2), encoding="utf-8")
-        return _invoke(tmp_plan)
+        plan_body = {"clips": norm_clips}
+        if norm_events:
+            plan_body["audio_events"] = norm_events
+        tmp_plan.write_text(json.dumps(plan_body, ensure_ascii=False, indent=2), encoding="utf-8")
+        rep = _invoke(tmp_plan)
+
+    try:
+        import asset_vault
+
+        ws_info = asset_vault.check_deliverable_workspace(
+            output,
+            reference_paths=[c.get("source") for c in norm_clips],
+            target_kind="deliverable",
+        )
+        if ws_info.get("canonical_project"):
+            rep["canonical_project"] = ws_info["canonical_project"]
+        if ws_info.get("workspace_warning"):
+            rep["workspace_warning"] = ws_info["workspace_warning"]
+            rep["suggested_canonical_path"] = ws_info.get("suggested_canonical_path")
+    except Exception:
+        pass
+    return rep
 
 
 def concat_edit_videos(sources, output, anchor_index=None, encoder="auto", quality_mode="high"):
     """Join local MP4 clips with pure stream copy when compatible, or minimal single-clip re-encode on SPS/PPS/profile/color mismatch."""
-    if not isinstance(sources, list) or len(sources) < 2 or any(not isinstance(s, str) or not Path(s).is_absolute() for s in sources):
-        raise ValueError("Provide at least two absolute local source video paths")
+    from media_input import resolve_media_input
+
+    if not isinstance(sources, list) or len(sources) < 2 or any(not isinstance(s, str) or not s.strip() for s in sources):
+        raise ValueError("Provide at least two source video paths, https:// URLs, or ast-... IDs")
     if not isinstance(output, str) or not Path(output).is_absolute():
         raise ValueError("Provide an absolute local output .mp4 path")
-    args = ["concat", output, *sources, "--encoder", encoder, "--quality-mode", quality_mode]
+    resolved_sources = [str(resolve_media_input(s, label=f"sources[{i}]")) for i, s in enumerate(sources)]
+    args = ["concat", output, *resolved_sources, "--encoder", encoder, "--quality-mode", quality_mode]
     if anchor_index is not None:
         args += ["--anchor", str(anchor_index)]
     return run_media_tool("fast_media.py", args, timeout=600)
@@ -298,13 +521,20 @@ def align_timeline(
 
 
 def match_clip(source, clip, receipt):
-    return run_media_tool("locate_source_clip.py", [source, clip, "--receipt", receipt])
+    from media_input import resolve_media_input
+
+    resolved_src = str(resolve_media_input(source, label="source"))
+    resolved_clip = str(resolve_media_input(clip, label="clip"))
+    return run_media_tool("locate_source_clip.py", [resolved_src, resolved_clip, "--receipt", receipt])
 
 
 def export_video_screenshots(source, directory, frames=None, times=None,
                              fingerprint="trusted-local", preview_width=1920, bit_depth=8):
-    if not all(Path(path).is_absolute() for path in (source, directory)):
-        raise ValueError("Provide absolute source and screenshot directory paths")
+    from media_input import resolve_media_input
+
+    resolved_src = str(resolve_media_input(source, label="source"))
+    if not Path(directory).is_absolute():
+        raise ValueError("Provide an absolute screenshot directory path")
     if (frames is None) == (times is None):
         raise ValueError("Provide either frame numbers or times")
     if frames is not None:
@@ -319,7 +549,7 @@ def export_video_screenshots(source, directory, frames=None, times=None,
         selection = ["--time", *map(str, times)]
     if type(preview_width) is not int or not 64 <= preview_width <= 3840 or bit_depth not in (8, 16):
         raise ValueError("Preview width must be 64..3840 and bit depth must be 8 or 16")
-    args = ["screenshot", source, directory, *selection, "--fingerprint", fingerprint,
+    args = ["screenshot", resolved_src, directory, *selection, "--fingerprint", fingerprint,
             "--preview-width", str(preview_width), "--bit-depth", str(bit_depth)]
     return run_media_tool("fast_media.py", args, timeout=300)
 
@@ -327,12 +557,16 @@ def export_video_screenshots(source, directory, frames=None, times=None,
 def export_subtitles(source, ass, output, user_request, encoder="auto", video_stream=None,
                      music_icon=None, quality_mode="high", codec="hevc"):
     """Burn captions for a direct local edit request, without a review receipt."""
+    from media_input import resolve_media_input
+
     if not isinstance(user_request, str) or not user_request.strip():
         raise ValueError("Provide the user's request to add subtitles")
-    paths = [Path(item) for item in (source, ass, output)]
-    if not all(path.is_absolute() for path in paths):
-        raise ValueError("Provide absolute source, subtitle and output paths")
-    args = [*map(str, paths), f"--user-request={user_request}", "--encoder", encoder,
+    resolved_src = resolve_media_input(source, label="source", must_exist=False)
+    resolved_ass = resolve_media_input(ass, label="ass", must_exist=False)
+    out_path = Path(output)
+    if not out_path.is_absolute():
+        raise ValueError("Provide absolute output path")
+    args = [str(resolved_src), str(resolved_ass), str(out_path), f"--user-request={user_request}", "--encoder", encoder,
             "--quality-mode", quality_mode, "--codec", codec]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
@@ -342,29 +576,80 @@ def export_subtitles(source, ass, output, user_request, encoder="auto", video_st
 
 
 def extract_dialogue(
-    source, model, cache, script=None, audio_stream=0, language=None, review=None
+    source,
+    model="auto",
+    cache=None,
+    script=None,
+    audio_stream=0,
+    language=None,
+    review=None,
+    beam_size=3,
+    output=None,
 ):
+    import importlib.util
+    from media_input import resolve_media_input
+
     if review is not None and (
         not isinstance(review, list)
         or any(not isinstance(window, list) or len(window) != 2 for window in review)
     ):
         raise ValueError("review must be a list of start/end pairs in source seconds")
+    resolved_src = str(resolve_media_input(source, label="source"))
+    resolved_script = str(resolve_media_input(script, label="script")) if script else None
+    override = os.environ.get("MINIMAX_MEDIA_PYTHON")
+    same_python = not override or os.path.normcase(os.path.abspath(override)) == os.path.normcase(os.path.abspath(sys.executable))
+
+    # Run in-process when faster_whisper is present so consecutive calls share the warm 180s LRU model (0.00s reload)!
+    if same_python and importlib.util.find_spec("faster_whisper") is not None and importlib.util.find_spec("numpy") is not None:
+        import transcribe_dialogue
+
+        eff_cache = Path(cache).expanduser().resolve() if cache else transcribe_dialogue.default_asr_cache()
+        res = transcribe_dialogue.transcribe(
+            resolved_src,
+            model=model,
+            cache=eff_cache,
+            stream=audio_stream,
+            language=language,
+            beam_size=beam_size,
+            reviews=[tuple(w) for w in (review or [])],
+            fingerprint="trusted-local",
+            output=output,
+        )
+        if resolved_script:
+            from script_dialogue import compare_script
+
+            res["script_alignment"] = compare_script(
+                Path(resolved_script).resolve(strict=True),
+                res["full"],
+                res["reviews"],
+                eff_cache,
+            )
+            if output and Path(output).suffix.lower() == ".json":
+                from media_index import atomic_write
+
+                atomic_write(Path(output).expanduser().resolve(), json.dumps(res, ensure_ascii=False, indent=2).encode("utf-8"))
+        return res
+
     args = [
-        source,
+        resolved_src,
         "--model",
-        model,
-        "--cache",
-        cache,
+        str(model or "auto"),
         "--audio-stream",
         str(audio_stream),
+        "--beam-size",
+        str(beam_size),
     ]
-    if script:
-        args += ["--script", script]
+    if cache:
+        args += ["--cache", str(cache)]
+    if resolved_script:
+        args += ["--script", resolved_script]
     if language:
         args += ["--language", language]
+    if output:
+        args += ["--output", str(output)]
     for start, end in review or []:
         args += ["--review", str(start), str(end)]
-    return run_media_tool("transcribe_dialogue.py", args)
+    return run_media_tool("transcribe_dialogue.py", args, timeout=300)
 
 
 def interactive_drama_edit(
@@ -410,6 +695,22 @@ def interactive_drama_edit(
     output_dir=None,
 ):
     """Run interactive short-drama cut analysis, HTML dialogue cue export, gate-keyframe encode, or distribution packaging."""
+    from media_input import resolve_media_input
+
+    if source is not None:
+        source = str(resolve_media_input(source, label="source"))
+    if audio_source is not None:
+        audio_source = str(resolve_media_input(audio_source, label="audio_source"))
+    if master_video is not None:
+        master_video = str(resolve_media_input(master_video, label="master_video"))
+    if isinstance(captions, str):
+        captions = str(resolve_media_input(captions, label="captions"))
+    if isinstance(image_sources, dict):
+        image_sources = {
+            k: str(resolve_media_input(v, label=f"image_sources[{k!r}]"))
+            for k, v in image_sources.items()
+        }
+
     path_params = {
         "source": source,
         "output": output,

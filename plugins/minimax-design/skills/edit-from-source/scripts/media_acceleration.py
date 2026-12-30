@@ -16,7 +16,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-SCHEMA = 5
+SCHEMA = 6
 SAMPLE_TIMEOUT = 25
 PROFILE_TIMEOUT = 75
 QUALITY_MODES = ("high", "master", "balanced")
@@ -113,48 +113,59 @@ BALANCED_QUALITY_OPTIONS = {
 MASTER_LIBX264_OPTIONS = ["-preset", "medium", "-crf", "11"]
 MASTER_LIBX265_OPTIONS = ["-preset", "medium", "-crf", "14"]
 
-# Source-bitrate-aware quality targets for `quality_mode="high"` preventing 5x-9x bloat on compressed AI/web video.
-# Tier thresholds use source bits-per-pixel (bpp = bps / (w * h * fps)):
-#   compressed <= 0.14 bpp (e.g. 720p24 <= 3.1 Mbps, 1080p24 <= 7.0 Mbps)
-#   standard   <= 0.35 bpp (e.g. 720p24 <= 7.7 Mbps, 1080p24 <= 17.5 Mbps)
-#   high_src   >  0.35 bpp (cameras / DJI / ProRes / lossless masters -> uses full HIGH_QUALITY_OPTIONS)
+# Source-bitrate-aware quality targets for `quality_mode="high"` preventing 5x-9x bloat on compressed AI/web video
+# while keeping visually lossless quantization across ALL devices (NVIDIA, Apple Silicon, Intel, AMD, VAAPI, CPU).
 _SOURCE_TIER_QUALITY = {
-    "compressed": {
+    "ultra_compressed": {
         "libx265": ("-crf", "20", "19"),
-        "hevc_nvenc": ("-cq", "23", "22"),
-        "hevc_qsv": ("-global_quality", "22", "21"),
-        "hevc_amf": ("-qvbr_quality_level", "24", "23"),
-        "hevc_videotoolbox": ("-q:v", "72", "74"),
-        "hevc_vaapi": ("-qp", "23", "22"),
-        "libx264": ("-crf", "18", "17"),
-        "h264_nvenc": ("-cq", "20", "19"),
-        "h264_qsv": ("-global_quality", "20", "19"),
-        "h264_amf": ("-qp_p", "20", "19"),
-        "h264_videotoolbox": ("-q:v", "76", "78"),
-        "h264_vaapi": ("-qp", "20", "19"),
+        "hevc_nvenc": ("-cq", "22", "21"),
+        "hevc_qsv": ("-global_quality", "21", "20"),
+        "hevc_amf": ("-qvbr_quality_level", "22", "21"),
+        "hevc_videotoolbox": ("-q:v", "80", "82"),
+        "hevc_vaapi": ("-qp", "21", "20"),
+        "libx264": ("-crf", "17", "16"),
+        "h264_nvenc": ("-cq", "19", "18"),
+        "h264_qsv": ("-global_quality", "19", "18"),
+        "h264_amf": ("-qp_p", "18", "17"),
+        "h264_videotoolbox": ("-q:v", "82", "84"),
+        "h264_vaapi": ("-qp", "19", "18"),
+    },
+    "compressed": {
+        "libx265": ("-crf", "17", "16"),
+        "hevc_nvenc": ("-cq", "19", "18"),
+        "hevc_qsv": ("-global_quality", "18", "17"),
+        "hevc_amf": ("-qvbr_quality_level", "19", "18"),
+        "hevc_videotoolbox": ("-q:v", "84", "86"),
+        "hevc_vaapi": ("-qp", "18", "17"),
+        "libx264": ("-crf", "15", "14"),
+        "h264_nvenc": ("-cq", "16", "15"),
+        "h264_qsv": ("-global_quality", "16", "15"),
+        "h264_amf": ("-qp_p", "15", "14"),
+        "h264_videotoolbox": ("-q:v", "86", "88"),
+        "h264_vaapi": ("-qp", "16", "15"),
     },
     "standard": {
-        "libx265": ("-crf", "18", "17"),
-        "hevc_nvenc": ("-cq", "20", "19"),
-        "hevc_qsv": ("-global_quality", "19", "18"),
-        "hevc_amf": ("-qvbr_quality_level", "21", "20"),
-        "hevc_videotoolbox": ("-q:v", "78", "80"),
-        "hevc_vaapi": ("-qp", "20", "19"),
-        "libx264": ("-crf", "16", "15"),
-        "h264_nvenc": ("-cq", "17", "16"),
-        "h264_qsv": ("-global_quality", "17", "16"),
-        "h264_amf": ("-qp_p", "17", "16"),
-        "h264_videotoolbox": ("-q:v", "82", "84"),
-        "h264_vaapi": ("-qp", "17", "16"),
+        "libx265": ("-crf", "16", "15"),
+        "hevc_nvenc": ("-cq", "18", "17"),
+        "hevc_qsv": ("-global_quality", "17", "16"),
+        "hevc_amf": ("-qvbr_quality_level", "18", "17"),
+        "hevc_videotoolbox": ("-q:v", "86", "88"),
+        "hevc_vaapi": ("-qp", "17", "16"),
+        "libx264": ("-crf", "14", "13"),
+        "h264_nvenc": ("-cq", "15", "14"),
+        "h264_qsv": ("-global_quality", "15", "14"),
+        "h264_amf": ("-qp_p", "14", "13"),
+        "h264_videotoolbox": ("-q:v", "88", "90"),
+        "h264_vaapi": ("-qp", "15", "14"),
     },
 }
 
 # Three-way calibration hard gates preventing BOTH quality loss AND bitrate bloat (e.g. 7x-16x AMF CQP/QVBR).
-MIN_ABSOLUTE_SSIM = 0.985
-MAX_SSIM_DROP_VS_X264 = 0.0025
-MIN_ABSOLUTE_PSNR_DB = 42.0
-MAX_PSNR_DROP_VS_X264_DB = 1.2
-MIN_SIZE_RATIO_VS_X264 = 0.45
+MIN_ABSOLUTE_SSIM = 0.988
+MAX_SSIM_DROP_VS_X264 = 0.0020
+MIN_ABSOLUTE_PSNR_DB = 43.0
+MAX_PSNR_DROP_VS_X264_DB = 1.0
+MIN_SIZE_RATIO_VS_X264 = 0.52
 MAX_SIZE_RATIO_VS_CPU = 1.45
 
 _SSIM_RE = re.compile(r"All:([0-9]+(?:\.[0-9]+)?)")
@@ -229,9 +240,11 @@ def source_bitrate_tier(source_bitrate_bps, width=None, height=None, fps=None):
         return "high_source"
     rate = float(fps) if (fps and math.isfinite(float(fps)) and float(fps) > 0) else 24.0
     bpp = float(source_bitrate_bps) / (pixels * rate)
-    if bpp <= 0.14:
+    if bpp <= 0.075:
+        return "ultra_compressed"
+    if bpp <= 0.16:
         return "compressed"
-    if bpp <= 0.35:
+    if bpp <= 0.36:
         return "standard"
     return "high_source"
 
@@ -257,6 +270,212 @@ def ass_supports_alpha(ffmpeg_exe):
         return bool(re.search(r"^\s+alpha\s+<boolean>", out, flags=re.M))
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+_CJK_TRAILING_LEFT_INK = {
+    "！": 0.46,
+    "？": 0.42,
+    "。": 0.56,
+    "，": 0.54,
+    "、": 0.54,
+    "；": 0.48,
+    "：": 0.48,
+}
+_CJK_LEADING_RIGHT_INK = {
+    "“": 0.46,
+    "‘": 0.50,
+    "「": 0.46,
+    "『": 0.46,
+    "（": 0.46,
+    "《": 0.44,
+    "〈": 0.46,
+    "【": 0.44,
+}
+_ASS_TAG_BLOCK_RE = re.compile(r"\{[^}]*\}")
+_ASS_RESET_STYLE_RE = re.compile(r"\\r([^\\}]*)")
+_ASS_INLINE_ALIGN_RE = re.compile(r"\\an([1-9])\b")
+_ASS_INLINE_LEGACY_A_RE = re.compile(r"\\a(\d+)\b")
+_ASS_DRAWING_RE = re.compile(r"\\p[1-9]\d*\b")
+
+
+def _ass_color_alpha(raw_color: str, default: str = "&H00&") -> str:
+    m = re.match(r"^\s*&H([0-9A-Fa-f]{2})[0-9A-Fa-f]{6}&?\s*$", str(raw_color or ""))
+    return f"&H{m.group(1).upper()}&" if m else default
+
+
+def optically_center_ass_text(ass_text: str) -> str:
+    """Optically center CJK subtitle lines ending in full-width left-ink punctuation (！/？/。/，).
+
+    libass centers each `\\N`-separated line by total glyph advance box rather than visible ink bounds.
+    Because full-width CJK punctuation (`！`, `。`, `，`, `？`) places ink in the left ~40% of a 1em cell
+    and leaves ~0.45-0.56em blank on the right, centered Chinese lines shift ~10-15px left relative to
+    centered English lines beneath them. Prepending a matching 100%-transparent ideographic spacer (`U+3000`)
+    restores sub-pixel optical alignment across Windows, macOS, and Linux without altering visible glyphs.
+    """
+    if not ass_text or not any(ch in ass_text for ch in _CJK_TRAILING_LEFT_INK):
+        return ass_text
+
+    lines = ass_text.splitlines(keepends=True)
+    styles: dict[str, dict[str, object]] = {}
+    default_style: dict[str, object] = {
+        "align": 2,
+        "a1": "&H00&",
+        "a2": "&H00&",
+        "a3": "&H00&",
+        "a4": "&H80&",
+        "fscx": 100.0,
+    }
+    in_styles = False
+    in_events = False
+    style_fields: list[str] = []
+    event_fields: list[str] = []
+
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            sec = stripped.lower()
+            in_styles = sec in {"[v4+ styles]", "[v4 styles]"}
+            in_events = sec == "[events]"
+            continue
+        if in_styles and stripped.lower().startswith("format:"):
+            style_fields = [f.strip().lower() for f in stripped.split(":", 1)[1].split(",")]
+        elif in_styles and stripped.lower().startswith("style:") and style_fields:
+            vals = [v.strip() for v in stripped.split(":", 1)[1].split(",", len(style_fields) - 1)]
+            row = dict(zip(style_fields, vals))
+            sname = row.get("name", "Default")
+            try:
+                align_val = int(row.get("alignment", "2"))
+            except ValueError:
+                align_val = 2
+            try:
+                fscx_val = float(row.get("scalex", "100") or 100.0)
+            except ValueError:
+                fscx_val = 100.0
+            styles[sname] = {
+                "align": align_val,
+                "a1": _ass_color_alpha(row.get("primarycolour", ""), "&H00&"),
+                "a2": _ass_color_alpha(row.get("secondarycolour", ""), "&H00&"),
+                "a3": _ass_color_alpha(row.get("outlinecolour", ""), "&H00&"),
+                "a4": _ass_color_alpha(row.get("backcolour", ""), "&H80&"),
+                "fscx": fscx_val,
+            }
+
+    if "Default" in styles:
+        default_style = styles["Default"]
+    elif styles:
+        default_style = next(iter(styles.values()))
+
+    out_lines: list[str] = []
+    in_events = False
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_events = stripped.lower() == "[events]"
+            out_lines.append(ln)
+            continue
+        if in_events and stripped.lower().startswith("format:"):
+            event_fields = [f.strip().lower() for f in stripped.split(":", 1)[1].split(",")]
+            out_lines.append(ln)
+            continue
+        if not (in_events and stripped.lower().startswith("dialogue:")):
+            out_lines.append(ln)
+            continue
+
+        n_fields = len(event_fields) if event_fields else 10
+        prefix, body = ln.split(":", 1)
+        parts = body.split(",", n_fields - 1)
+        if len(parts) < n_fields:
+            out_lines.append(ln)
+            continue
+
+        style_idx = event_fields.index("style") if (event_fields and "style" in event_fields) else 3
+        base_style_name = parts[style_idx].strip() if style_idx < len(parts) else "Default"
+        base_st = styles.get(base_style_name, default_style)
+
+        # Preserve line ending (\r\n or \n)
+        raw_text_with_eol = parts[-1]
+        eol = ""
+        if raw_text_with_eol.endswith("\r\n"):
+            eol = "\r\n"
+            raw_text = raw_text_with_eol[:-2]
+        elif raw_text_with_eol.endswith("\n"):
+            eol = "\n"
+            raw_text = raw_text_with_eol[:-1]
+        else:
+            raw_text = raw_text_with_eol
+
+        if "\u3000" in raw_text and "\\1a&HFF&" in raw_text:
+            out_lines.append(ln)
+            continue
+        if _ASS_DRAWING_RE.search(raw_text):
+            out_lines.append(ln)
+            continue
+
+        # Check event-wide alignment overrides
+        ev_align = int(base_st["align"])
+        m_an = _ASS_INLINE_ALIGN_RE.search(raw_text)
+        if m_an:
+            ev_align = int(m_an.group(1))
+        elif _ASS_INLINE_LEGACY_A_RE.search(raw_text):
+            ev_align = 2 if int(_ASS_INLINE_LEGACY_A_RE.search(raw_text).group(1)) in {2, 6, 10} else 1
+        if ev_align not in {2, 5, 8}:
+            out_lines.append(ln)
+            continue
+
+        # Split on ASS hard/soft line breaks (\N or \n) and optically balance each sub-line independently
+        tokens = re.split(r"(\\[Nn])", raw_text)
+        cur_st = base_st
+        changed = False
+        new_tokens: list[str] = []
+        for tok in tokens:
+            if tok in {r"\N", r"\n"}:
+                new_tokens.append(tok)
+                continue
+            for m_rst in _ASS_RESET_STYLE_RE.finditer(tok):
+                rname = m_rst.group(1).strip()
+                cur_st = styles.get(rname, base_st) if rname else base_st
+            visible = _ASS_TAG_BLOCK_RE.sub("", tok).strip()
+            if not visible:
+                new_tokens.append(tok)
+                continue
+            right_blank = _CJK_TRAILING_LEFT_INK.get(visible[-1], 0.0)
+            left_blank = _CJK_LEADING_RIGHT_INK.get(visible[0], 0.0)
+            net_em = right_blank - left_blank
+            if net_em > 0.15 and int(cur_st["align"]) in {2, 5, 8}:
+                base_fscx = float(cur_st["fscx"])
+                pad_fscx = max(10, min(90, int(round(net_em * base_fscx))))
+                rest_fscx = int(round(base_fscx)) if abs(base_fscx - round(base_fscx)) < 1e-3 else round(base_fscx, 1)
+                spacer = (
+                    f"{{\\1a&HFF&\\2a&HFF&\\3a&HFF&\\4a&HFF&\\fscx{pad_fscx}}}\u3000"
+                    f"{{\\1a{cur_st['a1']}\\2a{cur_st['a2']}\\3a{cur_st['a3']}\\4a{cur_st['a4']}\\fscx{rest_fscx}}}"
+                )
+                # Insert spacer right after any leading `{...}` tag blocks on this sub-line
+                lead_match = re.match(r"^(\s*(?:\{[^}]*\}\s*)*)", tok)
+                insert_at = lead_match.end(1) if lead_match else 0
+                tok = tok[:insert_at] + spacer + tok[insert_at:]
+                changed = True
+            new_tokens.append(tok)
+
+        if changed:
+            parts[-1] = "".join(new_tokens) + eol
+            out_lines.append(f"{prefix}:{','.join(parts)}")
+        else:
+            out_lines.append(ln)
+    return "".join(out_lines)
+
+
+def optically_center_ass_bytes(data: bytes) -> bytes:
+    """UTF-8/BOM-preserving byte wrapper around `optically_center_ass_text`."""
+    has_bom = data.startswith(b"\xef\xbb\xbf")
+    try:
+        txt = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data
+    aligned = optically_center_ass_text(txt)
+    if aligned == txt:
+        return data
+    encoded = aligned.encode("utf-8")
+    return (b"\xef\xbb\xbf" + encoded) if has_bom else encoded
 
 
 def subtitle_filter(filename):
@@ -1115,27 +1334,48 @@ def _measure(
     return report
 
 
-def _pareto_rank_rows(rows):
-    """Rank passing routes by composite Pareto cost: 50% size efficiency + 30% damped speed + 20% quality."""
+def _pareto_rank_rows(rows, *, quality_mode=DEFAULT_QUALITY_MODE):
+    """Rank passing routes across all devices.
+
+    - In `high` (default) / `master` mode: Visual Fidelity First (55% PSNR + SSIM drop penalty) +
+      Damped Speed (30%) + One-Sided Anti-Bloat (15%, penalizing ONLY bloat above CPU baseline size,
+      never rewarding bitrate-starved encoders that strip grain/detail).
+    - In `balanced` mode: 45% compact size efficiency + 35% speed + 20% quality.
+    """
     passing = [row for row in rows if "seconds" in row and not row.get("quality_rejected")]
     if not passing:
         return []
     best_sec = min(max(0.01, float(row["seconds"])) for row in passing)
     sized = [int(row["bytes"]) for row in passing if row.get("bytes") and int(row["bytes"]) > 0]
     best_bytes = min(sized) if sized else None
+    cpu_row = next((r for r in rows if r.get("name") in CPU_ENCODERS and r.get("bytes")), None)
+    cpu_bytes = int(cpu_row["bytes"]) if cpu_row and cpu_row.get("bytes") else best_bytes
     psnrs = [float(row["psnr"]) for row in passing if row.get("psnr") is not None]
     best_psnr = max(psnrs) if psnrs else None
+    ssims = [float(row["ssim"]) for row in passing if row.get("ssim") is not None]
+    best_ssim = max(ssims) if ssims else None
 
     scored = []
     for row in passing:
-        size_term = (int(row["bytes"]) / best_bytes) if (best_bytes and row.get("bytes")) else 1.0
         speed_term = math.sqrt(max(1.0, float(row["seconds"]) / best_sec))
-        psnr_term = (
-            max(0.0, (best_psnr - float(row["psnr"])) / 3.0)
+        psnr_drop = (
+            max(0.0, (best_psnr - float(row["psnr"])) / 1.5)
             if (best_psnr is not None and row.get("psnr") is not None)
             else 0.0
         )
-        score = round(0.50 * size_term + 0.30 * speed_term + 0.20 * psnr_term, 4)
+        ssim_drop = (
+            max(0.0, (best_ssim - float(row["ssim"])) / 0.0015)
+            if (best_ssim is not None and row.get("ssim") is not None)
+            else 0.0
+        )
+        quality_term = 1.0 + 0.65 * psnr_drop + 0.35 * ssim_drop
+        if quality_mode == "balanced":
+            size_term = (int(row["bytes"]) / best_bytes) if (best_bytes and row.get("bytes")) else 1.0
+            score = round(0.45 * size_term + 0.35 * speed_term + 0.20 * quality_term, 4)
+        else:
+            # Never reward shrinking below CPU baseline in high/master quality modes!
+            bloat_term = max(1.0, int(row["bytes"]) / cpu_bytes) if (cpu_bytes and row.get("bytes")) else 1.0
+            score = round(0.55 * quality_term + 0.30 * speed_term + 0.15 * bloat_term, 4)
         row["pareto_score"] = score
         scored.append((score, float(row["seconds"]), row))
     scored.sort(key=lambda item: (item[0], item[1]))
@@ -1143,7 +1383,7 @@ def _pareto_rank_rows(rows):
 
 
 def _selected(routes, profile):
-    ranks = _pareto_rank_rows(profile["results"])
+    ranks = _pareto_rank_rows(profile["results"], quality_mode=profile.get("quality_mode", DEFAULT_QUALITY_MODE))
     by_id = {route.id: route for route in routes}
     ordered = [by_id[row["id"]] for row in ranks if row["id"] in by_id]
     if routes[0] not in ordered:
@@ -1245,7 +1485,7 @@ def calibrated_routes(
                 faststart=faststart,
                 quality_mode=mode,
             )
-            _pareto_rank_rows(results)
+            _pareto_rank_rows(results, quality_mode=mode)
             profile = {
                 "schema": SCHEMA,
                 "environment": "gpu_accelerated",

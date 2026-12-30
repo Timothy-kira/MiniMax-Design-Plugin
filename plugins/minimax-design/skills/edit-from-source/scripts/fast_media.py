@@ -39,8 +39,19 @@ from media_acceleration import (
 )
 from media_index import (cached_metadata, digest, packet_index,
                          read_index, source_cache, source_stamp, terminal_time, write_index)
+from media_input import (
+    edit_cache_subdir,
+    effective_resource_mode,
+    polite_threads,
+    prune_edit_cache,
+    resolve_media_input,
+    subprocess_priority_kwargs,
+    wrap_polite_command,
+)
 
 ENCODERS = {name: list(opts) for name, opts in HIGH_QUALITY_OPTIONS.items()}
+FIT_MODES = ("strict", "auto", "cover", "contain", "stretch")
+AUDIO_MODES = ("none", "source", "external")
 
 
 def ffmpeg():
@@ -56,8 +67,15 @@ def ffmpeg():
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-def call(args, cwd=None):
-    p = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def call(args, cwd=None, *, resource_mode=None):
+    cmd = wrap_polite_command(list(args), resource_mode)
+    p = subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **subprocess_priority_kwargs(resource_mode),
+    )
     if p.returncode:
         raise RuntimeError(p.stderr.decode("utf-8", "replace").strip()[-2400:])
     return p.stdout
@@ -242,7 +260,7 @@ def metadata(source, *, use_cache=True):
     return cached_metadata(path, _probe_metadata, source_cache(path))
 
 
-def cpu_threads():
+def _raw_cpu_threads():
     if hasattr(os, "process_cpu_count"):
         return os.process_cpu_count() or 1
     if hasattr(os, "sched_getaffinity"):
@@ -262,6 +280,10 @@ def cpu_threads():
         ):
             return process_mask.value.bit_count()
     return os.cpu_count() or 1
+
+
+def cpu_threads(resource_mode=None):
+    return polite_threads(_raw_cpu_threads(), resource_mode)
 
 
 def codec_args(name, *, quality_mode=DEFAULT_QUALITY_MODE, codec=None):
@@ -428,11 +450,12 @@ def encoder_routes(
     faststart=True,
     quality_mode=DEFAULT_QUALITY_MODE,
     codec=DEFAULT_CODEC,
+    source_bitrate_override=None,
 ):
     mode = validate_quality_mode(quality_mode)
     use_codec = "h264" if (workload == "proxy" and codec is None) else validate_codec(codec)
     threads = cpu_threads()
-    source_bitrate_bps = None
+    source_bitrate_bps = source_bitrate_override
     stream = None
     try:
         if media is None and source is not None and Path(source).is_file():
@@ -447,7 +470,8 @@ def encoder_routes(
                 ),
                 None,
             )
-            source_bitrate_bps = probe_source_bitrate_bps(media, source, stream)
+            if not source_bitrate_bps:
+                source_bitrate_bps = probe_source_bitrate_bps(media, source, stream)
     except (OSError, RuntimeError, ValueError, KeyError):
         pass
     routes = build_routes(
@@ -969,16 +993,21 @@ def export_screenshots(args):
 
 
 def _candidate_contact_sheet(directory, pictures):
-    """Build one lightweight numbered JPEG contact sheet so agents can triage candidates in one read."""
+    """Build a VLM-readable numbered JPEG contact sheet (bold >=20px labels, bounded width <=1536px)."""
     if not pictures:
         return None
     try:
         from PIL import Image, ImageDraw, ImageOps
     except ImportError:
         return None
+    try:
+        from inspect_media import _load_bold_font
+        font = _load_bold_font(20)
+    except Exception:
+        font = None
     cols = min(4, len(pictures))
     rows = math.ceil(len(pictures) / cols)
-    cell_w, cell_h, header_h = 448, 280, 28
+    cell_w, cell_h, header_h = 384, 250, 32
     thumb_box = (cell_w - 8, cell_h - header_h - 6)
 
     def load_thumb(entry):
@@ -996,12 +1025,13 @@ def _candidate_contact_sheet(directory, pictures):
     draw = ImageDraw.Draw(sheet)
     for idx, (entry, thumb) in enumerate(zip(pictures, thumbs)):
         x, y = (idx % cols) * cell_w, (idx // cols) * cell_h
+        draw.rectangle([x + 2, y + 2, x + cell_w - 3, y + header_h], fill="#0a0a0c")
         sheet.paste(thumb, (x + (cell_w - thumb.width) // 2, y + header_h + 2))
         sec = entry.get("frame_seconds")
-        label = f"#{entry['frame']}  {sec:.3f}s" if sec is not None else f"#{entry['frame']}"
-        draw.text((x + 10, y + 6), label, fill="#ffe066")
+        label = f"f{entry['frame']:04d}  {sec:.3f}s" if sec is not None else f"f{entry['frame']:04d}"
+        draw.text((x + 8, y + 5), label, fill="#ffe066", font=font)
     out_path = Path(directory) / "contact-sheet.jpg"
-    sheet.save(out_path, quality=88)
+    sheet.save(out_path, quality=88, subsampling=0)
     return out_path
 
 
@@ -1694,24 +1724,41 @@ def _clip_mismatch_reasons(clip, anchor):
 
 
 def _verify_decoded_video(path, expected_frames, expected_shape):
-    """Decode every frame with PyAV to prove clean seam playback without SPS/PPS corruption."""
+    """Decode every frame with PyAV to prove clean seam playback, monotonic PTS, and bounded start PTS."""
     import av
 
     count = 0
     shape = None
+    first_pts_s = None
+    stream_start_s = 0.0
+    prev_pts = None
     try:
         with av.open(str(path)) as container:
             if not container.streams.video:
                 return False, 0, None
             stream = container.streams.video[0]
+            tb = float(stream.time_base) if stream.time_base else 0.0
+            if stream.start_time is not None and tb > 0:
+                stream_start_s = float(stream.start_time) * tb
             shape = (stream.codec_context.width, stream.codec_context.height)
             for frame in container.decode(stream):
                 if frame.width != expected_shape[0] or frame.height != expected_shape[1]:
                     return False, count, (frame.width, frame.height)
+                if frame.pts is not None and tb > 0:
+                    cur_s = float(frame.pts) * tb
+                    if first_pts_s is None:
+                        first_pts_s = cur_s
+                    if prev_pts is not None and frame.pts <= prev_pts:
+                        return False, count, shape
+                    prev_pts = frame.pts
                 count += 1
     except Exception:
         return False, count, shape
-    return (count == expected_frames and shape == expected_shape), count, shape
+    pts_start_ok = (
+        first_pts_s is None
+        or (abs(first_pts_s - stream_start_s) <= 0.12 and abs(first_pts_s) <= 0.25)
+    )
+    return (count == expected_frames and shape == expected_shape and pts_start_ok), count, shape
 
 
 def _write_concat_list(list_path, paths):
@@ -1736,28 +1783,47 @@ def _join_stream_copy(paths, destination, stage, *, annexb=False, codec_name="h2
         )
         return
     # MPEG-TS Annex-B remux injects in-band VPS/SPS/PPS at every IDR without re-encoding pixels!
+    # Decoupling video-only TS (-an -muxpreload 0 -muxdelay 0) from direct MP4 audio concat eliminates
+    # both the 0.021s ADTS priming start shift and the +24ms AAC packet tail gap at every cut seam!
     bsf = "hevc_mp4toannexb" if codec_name == "hevc" else "h264_mp4toannexb"
     ts_files = []
-    has_audio = False
+    audio_flags_list = []
     for idx, src in enumerate(paths):
-        ts_path = stage / f"part-{idx:03d}.ts"
         probe = metadata(src)
         clip_audio = any(s["codec_type"] == "audio" for s in probe["streams"])
-        has_audio = has_audio or clip_audio
+        audio_flags_list.append(clip_audio)
+
+    all_have_audio = bool(audio_flags_list) and all(audio_flags_list)
+    any_have_audio = any(audio_flags_list)
+
+    for idx, (src, clip_audio) in enumerate(zip(paths, audio_flags_list)):
+        ts_path = stage / f"part-{idx:03d}.ts"
         args = ["-i", str(src), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", bsf]
-        if clip_audio:
+        if any_have_audio and not all_have_audio and clip_audio:
             args += ["-map", "0:a:0", "-c:a", "copy"]
         else:
             args += ["-an"]
-        args += ["-f", "mpegts", str(ts_path)]
+        args += ["-muxpreload", "0", "-muxdelay", "0", "-f", "mpegts", str(ts_path)]
         transcode(args, stage)
         ts_files.append(ts_path)
-    list_file = stage / "concat-ts.txt"
-    _write_concat_list(list_file, ts_files)
-    mux_args = ["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", *tag_args]
-    if has_audio:
-        mux_args += ["-bsf:a", "aac_adtstoasc"]
-    mux_args += ["-movflags", "+faststart", str(destination)]
+
+    list_ts = stage / "concat-ts.txt"
+    _write_concat_list(list_ts, ts_files)
+    if all_have_audio:
+        list_a = stage / "concat-audio-mp4.txt"
+        _write_concat_list(list_a, paths)
+        mux_args = [
+            "-f", "concat", "-safe", "0", "-i", str(list_ts),
+            "-f", "concat", "-safe", "0", "-i", str(list_a),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", *tag_args, "-c:a", "copy",
+            "-movflags", "+faststart", str(destination),
+        ]
+    else:
+        mux_args = ["-f", "concat", "-safe", "0", "-i", str(list_ts), "-c", "copy", *tag_args]
+        if any_have_audio:
+            mux_args += ["-bsf:a", "aac_adtstoasc"]
+        mux_args += ["-movflags", "+faststart", str(destination)]
     transcode(mux_args, stage)
 
 
@@ -2013,12 +2079,12 @@ def _probe_source_keyframes(source):
 def _try_smart_cut_assemble(
     clips, *, probes, shape, fps_expr, expected_duration, total_frames,
     audio_path, color, route, faststart, quality_mode, stage,
+    preferred_codec=None, max_source_bitrate_bps=None,
 ):
-    """Stream-copy untouched full GOPs and re-encode ONLY non-keyframe partial GOP edges, verified frame-exact."""
+    """Stream-copy untouched full GOPs and re-encode ONLY non-keyframe edges or minority-codec clips."""
     source_info = {}
-    common_codec = None
     common_pix = None
-    common_timescale = None
+    codec_frames: dict[str, int] = {}
     for clip in clips:
         src = clip["source"]
         if src not in source_info:
@@ -2029,39 +2095,67 @@ def _try_smart_cut_assemble(
             vinfo = videos[clip["video_stream"]]
             if vinfo.get("is_vfr"):
                 return None
+            pix = vinfo.get("pix_fmt") or "yuv420p"
+            if common_pix is None:
+                common_pix = pix
+            elif pix != common_pix:
+                return None
             kf_data = _probe_source_keyframes(src)
             if kf_data is None:
-                return None
-            cname, nb_frames, timescale, kfs, unit, pts = kf_data
-            if common_codec is None:
-                common_codec = cname
-                common_pix = vinfo.get("pix_fmt") or "yuv420p"
-                common_timescale = timescale
-            elif cname != common_codec or (vinfo.get("pix_fmt") or "yuv420p") != common_pix:
-                return None
-            source_info[src] = {
-                "codec": cname,
-                "nb_frames": nb_frames,
-                "timescale": timescale,
-                "keyframes": kfs,
-                "unit": unit,
-                "pts": pts,
-                "video_stream": clip["video_stream"],
-            }
+                source_info[src] = {
+                    "codec": str(vinfo.get("codec_name") or "").lower(),
+                    "nb_frames": None,
+                    "timescale": None,
+                    "keyframes": (),
+                    "unit": None,
+                    "pts": (),
+                    "video_stream": clip["video_stream"],
+                }
+            else:
+                cname, nb_frames, timescale, kfs, unit, pts = kf_data
+                source_info[src] = {
+                    "codec": cname,
+                    "nb_frames": nb_frames,
+                    "timescale": timescale,
+                    "keyframes": kfs,
+                    "unit": unit,
+                    "pts": pts,
+                    "video_stream": clip["video_stream"],
+                }
+        c_codec = source_info[src]["codec"]
+        if c_codec in {"h264", "hevc"}:
+            codec_frames[c_codec] = codec_frames.get(c_codec, 0) + max(0, clip["end_frame"] - clip["start_frame"])
 
-    if common_codec not in {"hevc", "h264"}:
+    if not codec_frames:
         return None
-    # Ensure partial-GOP edge encoder matches the untouched stream codec!
+    if preferred_codec in {"h264", "hevc"}:
+        common_codec = preferred_codec
+    else:
+        # Pick dominant codec by total timeline frame count so majority master footage gets 0%-loss stream copy!
+        common_codec = max(codec_frames.items(), key=lambda kv: (kv[1], 1 if kv[0] == "hevc" else 0))[0]
+    if codec_frames.get(common_codec, 0) < 24:
+        return None
+
+    common_timescale = next(
+        (info["timescale"] for info in source_info.values() if info["codec"] == common_codec and info["timescale"]),
+        None,
+    )
+    # Ensure partial-GOP / minority-codec encoder matches the target stream codec & highest source bitrate!
     edge_route = route
     if edge_route.codec_family != common_codec:
+        best_src = max(
+            clips,
+            key=lambda c: probe_source_bitrate_bps(probes[c["source"]], c["source"]) or 0,
+        )["source"]
         edge_routes, _ = encoder_routes(
-            "auto", clips[0]["source"], "picture",
+            "auto", best_src, "picture",
             duration=3.0, quality_mode=quality_mode, codec=common_codec,
+            source_bitrate_override=max_source_bitrate_bps,
         )
         edge_route = edge_routes[0]
 
     tag_args = ["-tag:v", "hvc1"] if common_codec == "hevc" else []
-    v_out_args = _with_x265_color_vui(edge_route.output_args, color)
+    v_out_args = _with_x265_repeat_headers(_with_x265_color_vui(edge_route.output_args, color))
     sp_filter = _setparams_filter(color)
     sp_prefix = f"{sp_filter}," if sp_filter else ""
     parts = []
@@ -2111,9 +2205,18 @@ def _try_smart_cut_assemble(
         src = clip["source"]
         info = source_info[src]
         f0, f1 = clip["start_frame"], clip["end_frame"]
+        v_idx = clip["video_stream"]
+
+        if info["codec"] != common_codec or not info["keyframes"] or info["nb_frames"] is None:
+            edge_p = stage / f"sc-{cidx:03d}-full.mp4"
+            if not render_edge(src, v_idx, f0, f1, edge_p):
+                return None
+            parts.append(edge_p)
+            reencoded_frames += f1 - f0
+            continue
+
         kfs = info["keyframes"]
         nb = info["nb_frames"]
-        v_idx = clip["video_stream"]
 
         # Partition [f0, f1) into [f0, k_start) edge + [k_start, k_end) stream copy + [k_end, f1) edge.
         k_start = next((k for k in kfs if k >= f0), None)
@@ -2211,16 +2314,584 @@ def _try_smart_cut_assemble(
     }
 
 
+def _even_dim(val):
+    n = int(val)
+    return max(2, n + (n % 2))
+
+
+def _clip_fit_filter(src_dims, dst_dims, fit_mode):
+    """Build Lanczos scaling/padding/cropping filter prefix when clip size differs from canvas."""
+    cw, ch = int(src_dims[0]), int(src_dims[1])
+    tw, th = int(dst_dims[0]), int(dst_dims[1])
+    if (cw, ch) == (tw, th):
+        return ""
+    eff = fit_mode
+    if eff == "auto":
+        ar_src = cw / float(max(1, ch))
+        ar_dst = tw / float(max(1, th))
+        eff = "cover" if abs(ar_src - ar_dst) / max(1e-6, ar_dst) <= 0.035 else "contain"
+    flags = "lanczos+accurate_rnd+full_chroma_int"
+    if eff == "cover":
+        return f"scale={tw}:{th}:force_original_aspect_ratio=increase:flags={flags},crop={tw}:{th},setsar=1,"
+    if eff == "contain":
+        return f"scale={tw}:{th}:force_original_aspect_ratio=decrease:flags={flags},pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+    if eff == "stretch":
+        return f"scale={tw}:{th}:flags={flags},setsar=1,"
+    raise ValueError(f"Clip dimensions {(cw, ch)} do not match primary {(tw, th)}")
+
+
+def _atempo_chain(speed: float) -> str:
+    """Build pitch-preserving FFmpeg atempo chain supporting arbitrary speed in [0.25, 4.0]."""
+    if abs(speed - 1.0) <= 1e-4:
+        return ""
+    rem = float(speed)
+    stages = []
+    while rem > 2.0 + 1e-6:
+        stages.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5 - 1e-6:
+        stages.append("atempo=0.5")
+        rem /= 0.5
+    stages.append(f"atempo={rem:.6f}")
+    return ",".join(stages)
+
+
+def _synthesize_assemble_audio(clips, probes, out_fps: Fraction, audio_events, stage: Path) -> Path | None:
+    """Build sample-exact 48kHz stereo WAV from per-clip source audio + optional SFX/BGM events."""
+    import numpy as np
+
+    sr = 48000
+    has_any_clip_audio = False
+    for clip in clips:
+        if clip["mute"]:
+            continue
+        probe = probes[clip["source"]]
+        if any(s.get("codec_type") == "audio" for s in probe.get("streams") or []):
+            has_any_clip_audio = True
+            break
+    if not has_any_clip_audio and not audio_events:
+        return None
+
+    total_out_frames = sum(clip["out_frames"] for clip in clips)
+    total_samples = max(1, int(round(float(Fraction(total_out_frames, 1) / out_fps) * sr)))
+    master = np.zeros((total_samples, 2), dtype=np.float32)
+
+    cum_frames = 0
+    clip_start_seconds: list[float] = []
+    for idx, clip in enumerate(clips):
+        s0 = int(round(float(Fraction(cum_frames, 1) / out_fps) * sr))
+        cum_frames += clip["out_frames"]
+        s1 = total_samples if idx == len(clips) - 1 else int(round(float(Fraction(cum_frames, 1) / out_fps) * sr))
+        clip_start_seconds.append(s0 / float(sr))
+        need = max(0, s1 - s0)
+        if need == 0 or clip["mute"]:
+            continue
+        probe = probes[clip["source"]]
+        if not any(s.get("codec_type") == "audio" for s in probe.get("streams") or []):
+            continue
+
+        src_fps = clip["src_fps"]
+        src_t0 = float(Fraction(clip["start_frame"], 1) / src_fps)
+        src_dur = float(Fraction(clip["end_frame"] - clip["start_frame"], 1) / src_fps)
+        raw_f32 = stage / f"clip-a-{idx:03d}.f32"
+        af_parts = ["aresample=48000"]
+        if src_t0 <= 16.0:
+            pre_in = []
+            af_parts.append(f"atrim=start={src_t0:.6f}:duration={max(0.002, src_dur + 0.08):.6f}")
+        else:
+            seek_pre = max(0.0, src_t0 - 1.0)
+            rel_t0 = src_t0 - seek_pre
+            pre_in = ["-ss", f"{seek_pre:.6f}"]
+            af_parts.append(f"atrim=start={rel_t0:.6f}:duration={max(0.002, src_dur + 0.08):.6f}")
+        af_parts.append("asetpts=PTS-STARTPTS")
+        atempo = _atempo_chain(clip["speed"])
+        if atempo:
+            af_parts.append(atempo)
+        if clip.get("af"):
+            af_parts.append(str(clip["af"]))
+
+        transcode(
+            [
+                *pre_in, "-i", str(clip["source"]),
+                "-map", "0:a:0", "-vn", "-sn", "-dn",
+                "-af", ",".join(af_parts),
+                "-ac", "2", "-ar", str(sr),
+                "-c:a", "pcm_f32le", "-f", "f32le", str(raw_f32),
+            ],
+            stage,
+        )
+        arr = np.frombuffer(raw_f32.read_bytes(), dtype=np.float32)
+        try:
+            raw_f32.unlink()
+        except OSError:
+            pass
+        usable = (arr.size // 2) * 2
+        arr = arr[:usable].reshape(-1, 2).copy()
+        if arr.shape[0] >= need:
+            seg = arr[:need]
+        else:
+            seg = np.zeros((need, 2), dtype=np.float32)
+            if arr.shape[0] > 0:
+                seg[: arr.shape[0]] = arr
+
+        if abs(clip["volume_db"]) > 1e-4:
+            seg *= float(10.0 ** (clip["volume_db"] / 20.0))
+
+        # 5ms raised-cosine micro-fade at internal cut boundaries prevents DC/phase clicks
+        fade_n = min(int(0.005 * sr), need // 4)
+        if fade_n >= 8:
+            t_lin = np.linspace(0.0, math.pi, fade_n, dtype=np.float32)
+            if idx > 0:
+                seg[:fade_n] *= (0.5 * (1.0 - np.cos(t_lin)))[:, None]
+            if idx < len(clips) - 1:
+                seg[-fade_n:] *= (0.5 * (1.0 + np.cos(t_lin)))[:, None]
+        master[s0:s1] += seg
+
+    # Overlay optional SFX / BGM events
+    for ev_idx, ev in enumerate(audio_events or []):
+        if not isinstance(ev, dict) or not ev.get("source"):
+            raise ValueError(f"audio_events[{ev_idx}] requires a 'source' path/URL/ast-ID")
+        ev_src = resolve_media_input(ev["source"], label=f"audio_events[{ev_idx}].source")
+        if "clip_index" in ev and ev["clip_index"] is not None:
+            c_i = int(ev["clip_index"])
+            if not 0 <= c_i < len(clip_start_seconds):
+                raise ValueError(f"audio_events[{ev_idx}].clip_index {c_i} out of range (0..{len(clips)-1})")
+            at_s = clip_start_seconds[c_i] + float(ev.get("offset_s") or 0.0)
+        else:
+            at_s = float(ev.get("at_s") or 0.0)
+        ev_start_s = max(0.0, float(ev.get("start_s") or 0.0))
+        ev_dur_s = float(ev["duration_s"]) if ev.get("duration_s") is not None else None
+        ev_gain = float(10.0 ** (float(ev.get("volume_db") or 0.0) / 20.0))
+        fade_in_s = max(0.0, float(ev.get("fade_in_s") or 0.0))
+        fade_out_s = max(0.0, float(ev.get("fade_out_s") or 0.0))
+        loop_ev = bool(ev.get("loop", False))
+
+        raw_ev = stage / f"ev-a-{ev_idx:03d}.f32"
+        ev_af = ["aresample=48000"]
+        if ev_start_s > 0 or (ev_dur_s is not None and not loop_ev):
+            trim_expr = f"atrim=start={ev_start_s:.6f}"
+            if ev_dur_s is not None and not loop_ev:
+                trim_expr += f":duration={max(0.002, ev_dur_s):.6f}"
+            ev_af.extend([trim_expr, "asetpts=PTS-STARTPTS"])
+        transcode(
+            [
+                "-i", str(ev_src), "-map", "0:a:0", "-vn", "-sn", "-dn",
+                "-af", ",".join(ev_af),
+                "-ac", "2", "-ar", str(sr),
+                "-c:a", "pcm_f32le", "-f", "f32le", str(raw_ev),
+            ],
+            stage,
+        )
+        ev_arr = np.frombuffer(raw_ev.read_bytes(), dtype=np.float32)
+        try:
+            raw_ev.unlink()
+        except OSError:
+            pass
+        ev_arr = ev_arr[: (ev_arr.size // 2) * 2].reshape(-1, 2).copy()
+        if ev_arr.shape[0] == 0:
+            continue
+
+        dst_s0 = max(0, int(round(at_s * sr)))
+        if dst_s0 >= total_samples:
+            continue
+        max_avail = total_samples - dst_s0
+        target_len = min(max_avail, int(round(ev_dur_s * sr))) if ev_dur_s is not None else (
+            max_avail if loop_ev else min(max_avail, ev_arr.shape[0])
+        )
+        if target_len <= 0:
+            continue
+        if loop_ev and ev_arr.shape[0] < target_len:
+            reps = math.ceil(target_len / float(ev_arr.shape[0]))
+            ev_seg = np.tile(ev_arr, (reps, 1))[:target_len].copy()
+        else:
+            ev_seg = ev_arr[: min(target_len, ev_arr.shape[0])].copy()
+            target_len = ev_seg.shape[0]
+
+        ev_seg *= ev_gain
+        fi_n = min(int(round(fade_in_s * sr)), target_len)
+        if fi_n >= 8:
+            ev_seg[:fi_n] *= (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fi_n, dtype=np.float32))))[:, None]
+        fo_n = min(int(round(fade_out_s * sr)), target_len)
+        if fo_n >= 8:
+            ev_seg[-fo_n:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fo_n, dtype=np.float32))))[:, None]
+
+        duck_db = float(ev.get("duck_db") or 0.0)
+        if duck_db < -0.05:
+            # Smooth 250ms sidechain ducking against existing dialogue/source audio in master
+            base_slice = master[dst_s0 : dst_s0 + target_len]
+            win = max(64, int(round(0.25 * sr)))
+            pow_1d = np.mean(base_slice * base_slice, axis=1).astype(np.float64)
+            csum = np.concatenate([[0.0], np.cumsum(pow_1d)])
+            idx_a = np.arange(target_len)
+            lo = np.maximum(0, idx_a - win // 2)
+            hi = np.minimum(target_len, idx_a + win // 2 + 1)
+            env_rms = np.sqrt(np.maximum(0.0, (csum[hi] - csum[lo]) / np.maximum(1, hi - lo)))
+            env_db = 20.0 * np.log10(env_rms + 1e-9)
+            duck_amt = np.clip((env_db - (-42.0)) / 14.0, 0.0, 1.0).astype(np.float32)
+            ev_seg *= (10.0 ** (duck_db * duck_amt / 20.0))[:, None]
+
+        master[dst_s0 : dst_s0 + target_len] += ev_seg
+
+    peak = float(np.max(np.abs(master)))
+    if peak > 0.985:
+        # Smooth soft-knee saturation above 0.85 prevents hard digital clipping when SFX overlaps dialogue
+        knee = 0.85
+        over = np.abs(master) > knee
+        sign = np.sign(master[over])
+        mag = np.abs(master[over])
+        master[over] = sign * (knee + (0.985 - knee) * np.tanh((mag - knee) / max(1e-4, peak - knee) * 1.6))
+
+    raw_out = stage / "auto-mix.f32"
+    wav_out = stage / "auto-source-mix.wav"
+    raw_out.write_bytes(master.astype(np.float32).tobytes())
+    transcode(
+        [
+            "-f", "f32le", "-ar", str(sr), "-ac", "2",
+            "-i", str(raw_out), "-c:a", "copy", str(wav_out),
+        ],
+        stage,
+    )
+    try:
+        raw_out.unlink()
+    except OSError:
+        pass
+    return wav_out
+
+
+def _with_x265_repeat_headers(output_args):
+    args = list(output_args)
+    if "-x265-params" not in args:
+        return args
+    idx = args.index("-x265-params") + 1
+    if idx < len(args) and "repeat-headers=" not in args[idx]:
+        args[idx] = f"{args[idx]}:repeat-headers=1"
+    return args
+
+
+def _try_segment_cache_assemble(
+    clips,
+    *,
+    probes,
+    shape,
+    fit_mode,
+    fps: Fraction,
+    fps_expr: str,
+    expected_duration: Fraction,
+    total_frames: int,
+    audio_path: Path | None,
+    color,
+    route,
+    any_10bit: bool,
+    faststart: bool,
+    quality_mode: str,
+    stage: Path,
+):
+    """Per-clip normalized segment cache: unchanged clips hit cache in 0ms on subsequent edits."""
+    from media_index import source_stamp
+
+    cache_dir = edit_cache_subdir("segments")
+    ff_bin = Path(shutil.which(ffmpeg()) or ffmpeg()).resolve()
+    ff_st = ff_bin.stat()
+    preserve_10bit = "yuv420p10le" in route.output_args or "p010le" in route.output_args
+    target_fmt = "yuv420p10le" if preserve_10bit else "yuv420p"
+    sp_filter = _setparams_filter(color)
+    sp_prefix = f"{sp_filter}," if sp_filter else ""
+    dither = "scale=flags=accurate_rnd+full_chroma_int:sws_dither=ed," if (any_10bit and not preserve_10bit) else ""
+    timescale = fps.numerator * 1000 if (fps.denominator == 1 and fps.numerator * 1000 <= 240000) else max(24000, fps.numerator)
+    v_out_args = _with_x265_repeat_headers(_with_x265_color_vui(route.output_args, color))
+    tag_args = ["-tag:v", "hvc1"] if route.codec_family == "hevc" else []
+    global_in, per_in = _split_route_input_args(route.input_args)
+
+    seg_paths: list[Path] = []
+    hits = 0
+    encoded = 0
+
+    for cidx, clip in enumerate(clips):
+        src = clip["source"]
+        fit_vf = _clip_fit_filter(clip["src_dims"], shape, fit_mode)
+        custom_vf = f"{clip['vf']}," if clip.get("vf") else ""
+        if clip.get("freeze_duration_s") is not None:
+            f_idx = clip["start_frame"]
+            extra_f = max(0, int(clip["out_frames"]) - 1)
+            vf_chain = (
+                f"trim=start_frame={f_idx}:end_frame={f_idx + 1},"
+                f"loop=loop={extra_f}:size=1:start=0,setpts=N/({fps_expr})/TB,"
+                f"{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
+                + (f",{route.video_filter.lstrip(',')}" if route.video_filter else "")
+            )
+        else:
+            pts_expr = "PTS-STARTPTS" if abs(clip["speed"] - 1.0) <= 1e-4 else f"(PTS-STARTPTS)/{clip['speed']:.8f}"
+            vf_chain = (
+                f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
+                f"setpts={pts_expr},fps={fps_expr},{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}"
+                + (f",{route.video_filter.lstrip(',')}" if route.video_filter else "")
+            )
+        key_payload = [
+            "seg-v1",
+            str(src),
+            source_stamp(src),
+            clip["video_stream"],
+            clip["start_frame"],
+            clip["end_frame"],
+            clip["out_frames"],
+            vf_chain,
+            shape,
+            fps_expr,
+            timescale,
+            route.name,
+            list(v_out_args),
+            list(color),
+            str(ff_bin),
+            ff_st.st_size,
+            ff_st.st_mtime_ns,
+        ]
+        seg_key = hashlib.sha256(json.dumps(key_payload, default=str).encode("utf-8")).hexdigest()[:32]
+        cached_seg = cache_dir / f"{seg_key}.mp4"
+
+        if cached_seg.is_file() and cached_seg.stat().st_size > 0:
+            cnt, obs_shape = _count_rendered_frames(cached_seg)
+            if cnt == clip["out_frames"] and obs_shape == shape:
+                try:
+                    os.utime(cached_seg, None)
+                except OSError:
+                    pass
+                seg_paths.append(cached_seg)
+                hits += 1
+                continue
+
+        tmp_seg = stage / f"seg-enc-{cidx:03d}.mp4"
+        transcode(
+            [
+                "-abort_on", "empty_output",
+                *global_in, *per_in, "-i", str(src),
+                "-map", f"0:v:{clip['video_stream']}",
+                "-an",
+                "-vf", vf_chain,
+                "-r", fps_expr,
+                "-fps_mode", "cfr",
+                "-frames:v", str(clip["out_frames"]),
+                "-video_track_timescale", str(timescale),
+                *v_out_args,
+                *color,
+                str(tmp_seg),
+            ],
+            stage,
+        )
+        cnt, obs_shape = _count_rendered_frames(tmp_seg)
+        if cnt != clip["out_frames"] or obs_shape != shape:
+            return None
+
+        stage_cache = cache_dir / f".{seg_key}.{os.getpid()}.tmp"
+        try:
+            shutil.copyfile(tmp_seg, stage_cache)
+            os.replace(stage_cache, cached_seg)
+            seg_paths.append(cached_seg)
+        except OSError:
+            seg_paths.append(tmp_seg)
+        finally:
+            if stage_cache.exists():
+                try:
+                    stage_cache.unlink()
+                except OSError:
+                    pass
+        encoded += 1
+
+    joined_video = stage / "segcache-video.mp4"
+    join_method = "mp4_concat_copy"
+    _join_stream_copy(seg_paths, joined_video, stage, annexb=False, codec_name=route.codec_family)
+    ok, dec_frames, dec_shape = _verify_decoded_video(joined_video, total_frames, shape)
+    if not ok:
+        joined_ts = stage / "segcache-video-annexb.mp4"
+        _join_stream_copy(seg_paths, joined_ts, stage, annexb=True, codec_name=route.codec_family)
+        ok2, dec_frames2, dec_shape2 = _verify_decoded_video(joined_ts, total_frames, shape)
+        if not ok2:
+            return None
+        joined_video = joined_ts
+        join_method = "annexb_ts_copy"
+
+    out_ready = stage / "segcache-final.mp4"
+    if audio_path is not None:
+        a_br = _smart_audio_bitrate(audio_path, quality_mode=quality_mode)
+        transcode(
+            [
+                "-i", str(joined_video), "-i", str(audio_path),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", *tag_args,
+                "-c:a", "aac", "-b:a", a_br, "-ar", "48000",
+                "-af", f"apad,atrim=duration={float(expected_duration):.9f}",
+                *(["-movflags", "+faststart"] if faststart else []),
+                str(out_ready),
+            ],
+            stage,
+        )
+    elif faststart:
+        transcode(["-i", str(joined_video), "-c", "copy", *tag_args, "-movflags", "+faststart", str(out_ready)], stage)
+    else:
+        shutil.copyfile(joined_video, out_ready)
+
+    try:
+        prune_edit_cache()
+    except OSError:
+        pass
+
+    return {
+        "result_path": out_ready,
+        "join_method": join_method,
+        "hits": hits,
+        "encoded": encoded,
+        "total": len(clips),
+    }
+
+
+def _recipe_cache_path(video_path: Path) -> Path:
+    st = video_path.stat()
+    key_raw = f"{os.path.normcase(str(video_path.resolve()))}|{st.st_size}|{st.st_mtime_ns}"
+    key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:32]
+    return edit_cache_subdir("recipes") / f"{key}.json"
+
+
+def _save_assembled_recipe(target: Path, clips: list[dict], *, shape, fps_expr: str) -> None:
+    """Persist lightweight lineage so re-editing a previous preview automatically flattens back to originals."""
+    from media_index import source_stamp
+
+    if any(
+        c.get("freeze_duration_s") is not None or abs(c["speed"] - 1.0) > 1e-4 or c.get("vf") or c.get("af")
+        for c in clips
+    ):
+        return
+    try:
+        entries = []
+        for c in clips:
+            src = Path(c["source"]).resolve()
+            entries.append({
+                "source": str(src),
+                "stamp": list(source_stamp(src)),
+                "start_frame": int(c["start_frame"]),
+                "end_frame": int(c["end_frame"]),
+                "out_frames": int(c["out_frames"]),
+                "video_stream": int(c["video_stream"]),
+                "mute": bool(c["mute"]),
+                "volume_db": float(c["volume_db"]),
+            })
+        doc = {"schema": 1, "shape": list(shape), "fps": fps_expr, "clips": entries}
+        _recipe_cache_path(target).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _flatten_nested_recipes(raw_clips: list[dict], *, base_dir: Path) -> tuple[list[dict], int]:
+    """Map frame sub-ranges on previously assembled preview MP4s directly back to untouched original files."""
+    from media_index import source_stamp
+
+    flattened: list[dict] = []
+    rewritten_count = 0
+    for entry in raw_clips:
+        if not isinstance(entry, dict) or not isinstance(entry.get("source"), str):
+            flattened.append(entry)
+            continue
+        if (
+            entry.get("freeze_frame") is not None
+            or abs(float(entry.get("speed", 1.0)) - 1.0) > 1e-4
+            or entry.get("vf")
+            or entry.get("af")
+            or entry.get("start_frame") is None
+            or entry.get("end_frame") is None
+        ):
+            flattened.append(entry)
+            continue
+        try:
+            cand = resolve_media_input(entry["source"], base_dir=base_dir)
+            rpath = _recipe_cache_path(cand)
+            if not rpath.is_file():
+                flattened.append(entry)
+                continue
+            rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+            sub_clips = rdoc.get("clips") or []
+            if not sub_clips:
+                flattened.append(entry)
+                continue
+            # Verify every original master source is still intact and unchanged on disk
+            if any(
+                not Path(sc["source"]).is_file() or list(source_stamp(Path(sc["source"]))) != list(sc["stamp"])
+                for sc in sub_clips
+            ):
+                flattened.append(entry)
+                continue
+            req_f0 = int(entry["start_frame"])
+            req_f1 = int(entry["end_frame"])
+            total_rec_frames = sum(int(sc["out_frames"]) for sc in sub_clips)
+            if not (0 <= req_f0 < req_f1 <= total_rec_frames):
+                flattened.append(entry)
+                continue
+            cursor = 0
+            mapped: list[dict] = []
+            outer_mute = bool(entry.get("mute", False))
+            outer_vol = float(entry.get("volume_db", 0.0))
+            ok = True
+            for sc in sub_clips:
+                span = int(sc["out_frames"])
+                raw_span = int(sc["end_frame"]) - int(sc["start_frame"])
+                if span != raw_span:
+                    ok = False
+                    break
+                seg_a, seg_b = cursor, cursor + span
+                cursor = seg_b
+                ov0 = max(req_f0, seg_a)
+                ov1 = min(req_f1, seg_b)
+                if ov1 <= ov0:
+                    continue
+                mapped.append({
+                    "source": sc["source"],
+                    "start_frame": int(sc["start_frame"]) + (ov0 - seg_a),
+                    "end_frame": int(sc["start_frame"]) + (ov1 - seg_a),
+                    "video_stream": int(sc.get("video_stream", 0)),
+                    "mute": outer_mute or bool(sc.get("mute", False)),
+                    "volume_db": outer_vol + float(sc.get("volume_db", 0.0)),
+                })
+            if ok and mapped:
+                flattened.extend(mapped)
+                rewritten_count += 1
+            else:
+                flattened.append(entry)
+        except Exception:
+            flattened.append(entry)
+    return flattened, rewritten_count
+
+
 def assemble(args):
-    """Join frame-exact SDR clip intervals via GOP-boundary Smart-Cut (when lossless-eligible) or native YUV420P HEVC/H.264 filter graph."""
+    """Join frame-exact SDR clip intervals via Smart-Cut, per-clip segment cache, or native YUV420P filter graph."""
     from media_index import source_stamp
 
     plan_path = args.plan.resolve(strict=True)
     raw_plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
-    raw_clips = raw_plan["clips"] if isinstance(raw_plan, dict) and "clips" in raw_plan else raw_plan
+    plan_dict = raw_plan if isinstance(raw_plan, dict) else {}
+    raw_clips = plan_dict["clips"] if "clips" in plan_dict else raw_plan
     if not isinstance(raw_clips, list) or not raw_clips:
         raise ValueError("Assemble plan must contain a nonempty clips list")
+    raw_clips, flattened_generations = _flatten_nested_recipes(raw_clips, base_dir=plan_path.parent)
 
+    fit_mode = getattr(args, "fit", None) or plan_dict.get("fit") or "strict"
+    if fit_mode not in FIT_MODES:
+        raise ValueError(f"fit must be one of {FIT_MODES}, got {fit_mode!r}")
+
+    req_audio_mode = getattr(args, "audio_mode", None) or plan_dict.get("audio_mode")
+    if args.audio:
+        audio_mode = "external"
+    elif req_audio_mode is not None:
+        if req_audio_mode not in AUDIO_MODES:
+            raise ValueError(f"audio_mode must be one of {AUDIO_MODES}, got {req_audio_mode!r}")
+        audio_mode = req_audio_mode
+    else:
+        audio_mode = "none"
+
+    audio_events = plan_dict.get("audio_events") or []
+    if audio_events and audio_mode == "none":
+        audio_mode = "source"
+    use_segment_cache = bool(
+        getattr(args, "use_segment_cache", False) or plan_dict.get("use_segment_cache", False)
+    ) and not bool(getattr(args, "no_segment_cache", False))
+
+    probes = {}
     clips = []
     deps = [plan_path]
     input_stamps = {plan_path: source_stamp(plan_path)}
@@ -2228,11 +2899,60 @@ def assemble(args):
         if not isinstance(entry, dict):
             raise ValueError(f"Clip {idx} must be a JSON object")
         src_raw = entry.get("source")
-        start_f = entry.get("start_frame")
-        end_f = entry.get("end_frame")
         v_stream = entry.get("video_stream", 0)
         if not isinstance(src_raw, str) or not src_raw.strip():
             raise ValueError(f"Clip {idx} requires a source path")
+        if type(v_stream) is not int or v_stream < 0:
+            raise ValueError(f"Clip {idx} requires a nonnegative integer video_stream")
+
+        src_path = resolve_media_input(src_raw, label=f"Clip {idx} source", base_dir=plan_path.parent)
+        if src_path not in input_stamps:
+            input_stamps[src_path] = source_stamp(src_path)
+            deps.append(src_path)
+        if src_path not in probes:
+            probes[src_path] = metadata(src_path)
+        probe = probes[src_path]
+        videos = [
+            s for s in probe["streams"]
+            if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+        ]
+        if v_stream >= len(videos):
+            raise ValueError(f"Missing video stream {v_stream} in {src_path}")
+        vinfo = videos[v_stream]
+        rate_s = vinfo.get("avg_frame_rate") or vinfo.get("r_frame_rate") or "24/1"
+        if rate_s in {"0/0", "0", ""}:
+            rate_s = "24/1"
+        src_fps = Fraction(str(rate_s))
+        if not 0 < src_fps <= 240:
+            src_fps = Fraction(24, 1)
+
+        freeze_f = entry.get("freeze_frame")
+        freeze_dur_s = None
+        if freeze_f is not None:
+            if type(freeze_f) is not int or freeze_f < 0:
+                raise ValueError(f"Clip {idx} freeze_frame must be a nonnegative integer")
+            freeze_dur_s = float(entry.get("duration_s") or 1.0)
+            if not (math.isfinite(freeze_dur_s) and freeze_dur_s > 0):
+                raise ValueError(f"Clip {idx} duration_s for freeze_frame must be positive")
+            start_f = freeze_f
+            end_f = freeze_f + 1
+        else:
+            start_f = entry.get("start_frame")
+            end_f = entry.get("end_frame")
+            if start_f is None and entry.get("start_s") is not None:
+                start_f = int(round(float(entry["start_s"]) * float(src_fps)))
+            if end_f is None and entry.get("end_s") is not None:
+                end_f = int(round(float(entry["end_s"]) * float(src_fps)))
+            if start_f is None and "start_s" not in entry and (end_f is not None or "end_s" in entry):
+                start_f = 0
+            if end_f is None and "end_s" not in entry and (start_f is not None or "start_s" in entry):
+                nb_est = vinfo.get("nb_frames")
+                if nb_est and int(nb_est) > 0:
+                    end_f = int(nb_est)
+                elif vinfo.get("duration") or probe.get("format", {}).get("duration"):
+                    dur_est = float(vinfo.get("duration") or probe["format"]["duration"])
+                    end_f = max(1, int(round(dur_est * float(src_fps))))
+
         if (
             type(start_f) is not int
             or type(end_f) is not int
@@ -2240,31 +2960,34 @@ def assemble(args):
             or end_f <= start_f
         ):
             raise ValueError(f"Clip {idx} requires integer 0 <= start_frame < end_frame")
-        if type(v_stream) is not int or v_stream < 0:
-            raise ValueError(f"Clip {idx} requires a nonnegative integer video_stream")
-        src_path = Path(src_raw)
-        if not src_path.is_absolute():
-            src_path = plan_path.parent / src_path
-        src_path = src_path.resolve(strict=True)
-        if src_path not in input_stamps:
-            input_stamps[src_path] = source_stamp(src_path)
-            deps.append(src_path)
+
+        speed = float(entry.get("speed", 1.0))
+        if not (math.isfinite(speed) and 0.25 <= speed <= 4.0):
+            raise ValueError(f"Clip {idx} speed must be between 0.25 and 4.0, got {speed}")
+
         clips.append({
             "source": src_path,
             "start_frame": start_f,
             "end_frame": end_f,
+            "freeze_duration_s": freeze_dur_s,
             "video_stream": v_stream,
+            "src_fps": src_fps,
+            "speed": speed,
+            "mute": bool(entry.get("mute", True if freeze_dur_s is not None else False)),
+            "volume_db": float(entry.get("volume_db", 0.0)),
+            "vf": entry.get("vf"),
+            "af": entry.get("af"),
         })
 
     audio_path = None
     if args.audio:
-        audio_path = args.audio.resolve(strict=True)
+        audio_path = resolve_media_input(args.audio, label="audio", base_dir=plan_path.parent)
         deps.append(audio_path)
         input_stamps[audio_path] = source_stamp(audio_path)
 
     ass_path = None
     if args.ass:
-        ass_path = args.ass.resolve(strict=True)
+        ass_path = resolve_media_input(args.ass, label="ass", base_dir=plan_path.parent)
         if ass_path.suffix.lower() not in {".ass", ".ssa"}:
             raise ValueError("Provide ASS or SSA subtitles")
         deps.append(ass_path)
@@ -2272,33 +2995,35 @@ def assemble(args):
 
     target = output_path(args.output, deps)
 
-    probes = {}
-    shape = None
+    req_w = getattr(args, "width", None) or plan_dict.get("width")
+    req_h = getattr(args, "height", None) or plan_dict.get("height")
+    shape = (_even_dim(req_w), _even_dim(req_h)) if (req_w and req_h) else None
     primary_probe = None
     primary_video = None
+    all_same_dims = True
     for clip in clips:
         src = clip["source"]
-        if src not in probes:
-            probes[src] = metadata(src)
         probe = probes[src]
         videos = [
             s for s in probe["streams"]
             if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
         ]
-        if clip["video_stream"] >= len(videos):
-            raise ValueError(f"Missing video stream {clip['video_stream']} in {src}")
         vinfo = videos[clip["video_stream"]]
         if str(vinfo.get("color_transfer")) in {"smpte2084", "arib-std-b67", "16", "18"}:
             raise ValueError(f"Native 8-bit yuv420p assemble requires SDR input: {src}")
         dims = (vinfo.get("width"), vinfo.get("height"))
         if not dims[0] or not dims[1]:
             raise ValueError(f"Unknown picture dimensions in {src}")
-        if shape is None:
-            shape = dims
+        clip["src_dims"] = (int(dims[0]), int(dims[1]))
+        if primary_probe is None:
             primary_probe = probe
             primary_video = vinfo
-        elif dims != shape:
-            raise ValueError(f"Clip dimensions {dims} do not match primary {shape}: {src}")
+        if shape is None:
+            shape = (_even_dim(dims[0]), _even_dim(dims[1])) if fit_mode != "strict" else dims
+        if clip["src_dims"] != shape:
+            all_same_dims = False
+            if fit_mode == "strict":
+                raise ValueError(f"Clip dimensions {dims} do not match primary {shape}: {src}")
 
     if args.fps:
         fps = Fraction(str(args.fps))
@@ -2313,7 +3038,18 @@ def assemble(args):
         raise ValueError("Invalid picture frame rate")
     fps_expr = f"{fps.numerator}/{fps.denominator}" if fps.denominator != 1 else str(fps.numerator)
 
-    total_frames = sum(clip["end_frame"] - clip["start_frame"] for clip in clips)
+    for clip in clips:
+        if clip.get("freeze_duration_s") is not None:
+            clip["out_frames"] = max(1, int(round(float(clip["freeze_duration_s"]) * float(fps))))
+        else:
+            raw_span = clip["end_frame"] - clip["start_frame"]
+            if clip["src_fps"] == fps and abs(clip["speed"] - 1.0) <= 1e-4:
+                clip["out_frames"] = raw_span
+            else:
+                dur_clip_s = float(Fraction(raw_span, 1) / clip["src_fps"]) / clip["speed"]
+                clip["out_frames"] = max(1, int(round(dur_clip_s * float(fps))))
+
+    total_frames = sum(clip["out_frames"] for clip in clips)
     expected_duration = Fraction(total_frames, 1) / fps
     faststart = not getattr(args, "no_faststart", False)
     quality_mode = validate_quality_mode(getattr(args, "quality_mode", DEFAULT_QUALITY_MODE))
@@ -2321,24 +3057,45 @@ def assemble(args):
     req_codec = validate_codec(explicit_codec) if explicit_codec is not None else DEFAULT_CODEC
     no_smart_cut = bool(getattr(args, "no_smart_cut", False))
     workload = "subtitle-export" if ass_path else "picture"
+
+    # Protect quality across mixed-bitrate timelines: calibrate and set quality floor from the HIGHEST-bitrate clip!
+    best_clip = clips[0]
+    max_clip_bps = 0
+    for c in clips:
+        c_probe = probes[c["source"]]
+        c_vids = [s for s in c_probe["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")]
+        c_bps = probe_source_bitrate_bps(c_probe, c["source"], c_vids[c["video_stream"]]) or 0
+        if c_bps > max_clip_bps:
+            max_clip_bps = c_bps
+            best_clip = c
+    best_probe = probes[best_clip["source"]]
+    best_video = [
+        s for s in best_probe["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+    ][best_clip["video_stream"]]
+
     routes, calibration = encoder_routes(
         args.encoder,
-        clips[0]["source"],
+        best_clip["source"],
         workload,
         duration=float(expected_duration),
-        video_index=primary_video["index"],
-        media=primary_probe,
+        video_index=best_video["index"],
+        media=best_probe,
         faststart=faststart,
         quality_mode=quality_mode,
         codec=req_codec,
+        source_bitrate_override=max_clip_bps or None,
     )
     color = _color_args(primary_video, default_hd_bt709=True)
-    primary_bps = probe_source_bitrate_bps(primary_probe, clips[0]["source"], primary_video)
+    primary_bps = max_clip_bps or probe_source_bitrate_bps(primary_probe, clips[0]["source"], primary_video)
     any_10bit = any(
         _is_10bit_pix_fmt(
             [s for s in probes[c["source"]]["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")][c["video_stream"]].get("pix_fmt")
         )
         for c in clips
+    )
+    any_pixel_transform = (
+        (not all_same_dims)
+        or any(abs(c["speed"] - 1.0) > 1e-4 or bool(c.get("vf")) or c.get("freeze_duration_s") is not None for c in clips)
     )
 
     def verify_inputs():
@@ -2349,20 +3106,25 @@ def assemble(args):
     ff_exe = ffmpeg()
     attempts = []
     smart_cut_info = None
+    seg_cache_info = None
+    effective_audio_path = audio_path
     with tempfile.TemporaryDirectory(dir=target.parent) as stage_dir:
         stage = Path(stage_dir)
         if ass_path is not None:
-            shutil.copyfile(ass_path, stage / "subtitle.ass")
+            from media_acceleration import optically_center_ass_bytes
+
+            (stage / "subtitle.ass").write_bytes(optically_center_ass_bytes(ass_path.read_bytes()))
+        if effective_audio_path is None and audio_mode == "source":
+            effective_audio_path = _synthesize_assemble_audio(clips, probes, fps, audio_events, stage)
         result = stage / "assembled.mp4"
 
-        # Layer 1 fast path: keyframe-boundary Smart-Cut + stream copy when no pixels are modified!
-        primary_src_codec = str(primary_video.get("codec_name") or "").lower()
-        codec_allows_smart_cut = (
-            explicit_codec is None
-            or explicit_codec == "auto"
-            or validate_codec(explicit_codec) == primary_src_codec
+        # Layer 1 fast path: keyframe-boundary Smart-Cut + stream copy (including mixed H.264+HEVC timelines!)
+        preferred_sc_codec = (
+            validate_codec(explicit_codec)
+            if (explicit_codec is not None and str(explicit_codec).strip().lower() != "auto")
+            else None
         )
-        if not no_smart_cut and ass_path is None and args.fps is None and codec_allows_smart_cut:
+        if not no_smart_cut and not any_pixel_transform and ass_path is None and args.fps is None:
             try:
                 smart_cut_info = _try_smart_cut_assemble(
                     clips,
@@ -2371,18 +3133,46 @@ def assemble(args):
                     fps_expr=fps_expr,
                     expected_duration=expected_duration,
                     total_frames=total_frames,
-                    audio_path=audio_path,
+                    audio_path=effective_audio_path,
                     color=color,
                     route=routes[0],
                     faststart=faststart,
                     quality_mode=quality_mode,
                     stage=stage,
+                    preferred_codec=preferred_sc_codec,
+                    max_source_bitrate_bps=primary_bps,
                 )
             except (OSError, RuntimeError, ValueError):
                 smart_cut_info = None
 
+        # Layer 2 fast path: per-clip normalized segment cache (0ms hit on unchanged clips during iterative edits!)
+        if smart_cut_info is None and use_segment_cache and ass_path is None and len(clips) >= 2:
+            try:
+                seg_cache_info = _try_segment_cache_assemble(
+                    clips,
+                    probes=probes,
+                    shape=shape,
+                    fit_mode=fit_mode,
+                    fps=fps,
+                    fps_expr=fps_expr,
+                    expected_duration=expected_duration,
+                    total_frames=total_frames,
+                    audio_path=effective_audio_path,
+                    color=color,
+                    route=routes[0],
+                    any_10bit=any_10bit,
+                    faststart=faststart,
+                    quality_mode=quality_mode,
+                    stage=stage,
+                )
+            except (OSError, RuntimeError, ValueError):
+                seg_cache_info = None
+
         if smart_cut_info is not None:
             result = smart_cut_info["result_path"]
+            route = routes[0]
+        elif seg_cache_info is not None:
+            result = seg_cache_info["result_path"]
             route = routes[0]
         else:
             sp_filter = _setparams_filter(color)
@@ -2397,11 +3187,24 @@ def assemble(args):
                 for idx, clip in enumerate(clips):
                     input_flags.extend([*per_in, "-i", str(clip["source"])])
                     out_lbl = "joined" if len(clips) == 1 else f"v{idx}"
-                    graph.append(
-                        f"[{idx}:v:{clip['video_stream']}]"
-                        f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
-                        f"setpts=PTS-STARTPTS,fps={fps_expr},{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
-                    )
+                    fit_vf = _clip_fit_filter(clip["src_dims"], shape, fit_mode)
+                    custom_vf = f"{clip['vf']}," if clip.get("vf") else ""
+                    if clip.get("freeze_duration_s") is not None:
+                        f_idx = clip["start_frame"]
+                        extra_f = max(0, int(clip["out_frames"]) - 1)
+                        graph.append(
+                            f"[{idx}:v:{clip['video_stream']}]"
+                            f"trim=start_frame={f_idx}:end_frame={f_idx + 1},"
+                            f"loop=loop={extra_f}:size=1:start=0,setpts=N/({fps_expr})/TB,"
+                            f"{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
+                        )
+                    else:
+                        pts_expr = "PTS-STARTPTS" if abs(clip["speed"] - 1.0) <= 1e-4 else f"(PTS-STARTPTS)/{clip['speed']:.8f}"
+                        graph.append(
+                            f"[{idx}:v:{clip['video_stream']}]"
+                            f"trim=start_frame={clip['start_frame']}:end_frame={clip['end_frame']},"
+                            f"setpts={pts_expr},fps={fps_expr},{fit_vf}{custom_vf}{sp_prefix}{dither}format={target_fmt}[{out_lbl}]"
+                        )
                 if len(clips) > 1:
                     inputs_cat = "".join(f"[v{idx}]" for idx in range(len(clips)))
                     graph.append(f"{inputs_cat}concat=n={len(clips)}:v=1:a=0[joined]")
@@ -2416,10 +3219,10 @@ def assemble(args):
                 v_map = f"[{cur_lbl}]"
 
                 audio_flags = ["-an"]
-                if audio_path is not None:
+                if effective_audio_path is not None:
                     audio_idx = len(clips)
-                    input_flags.extend(["-i", str(audio_path)])
-                    a_br = _smart_audio_bitrate(audio_path, quality_mode=quality_mode)
+                    input_flags.extend(["-i", str(effective_audio_path)])
+                    a_br = _smart_audio_bitrate(audio_path or clips[0]["source"], quality_mode=quality_mode)
                     audio_flags = [
                         "-map",
                         f"{audio_idx}:a:0",
@@ -2450,6 +3253,7 @@ def assemble(args):
                             fps_expr,
                             "-fps_mode",
                             "cfr",
+                            *(["-frames:v", str(total_frames)] if any_pixel_transform else []),
                             *_with_x265_color_vui(route.output_args, color),
                             *color,
                             *(["-movflags", "+faststart"] if faststart else []),
@@ -2478,26 +3282,38 @@ def assemble(args):
             raise ValueError(
                 f"Assembled frame count {observed_frames} did not match planned {total_frames}"
             )
-        if audio_path is not None:
+        if effective_audio_path is not None:
             rendered_meta = metadata(result, use_cache=False)
             if not any(s["codec_type"] == "audio" for s in rendered_meta["streams"]):
                 raise ValueError("Assembled output is missing the requested audio stream")
         result.replace(target)
+        if ass_path is None and not any_pixel_transform:
+            _save_assembled_recipe(target, clips, shape=shape, fps_expr=fps_expr)
 
     used_encoder = smart_cut_info["encoder"] if smart_cut_info else route.name
     used_route_id = smart_cut_info["route_id"] if smart_cut_info else route.id
+    pipeline_name = (
+        "smart_cut_gop_copy"
+        if smart_cut_info
+        else ("segment_cache_concat" if seg_cache_info else "native_yuv420p_filter_complex")
+    )
     qrep = build_quality_report(
         primary_bps, target, quality_mode=quality_mode, encoder=used_encoder, route_id=used_route_id,
         calibration=calibration,
-        stream_copied=(smart_cut_info is not None and smart_cut_info["reencoded_frames"] == 0),
+        stream_copied=(
+            (smart_cut_info is not None and smart_cut_info["reencoded_frames"] == 0)
+            or (seg_cache_info is not None and seg_cache_info["encoded"] == 0)
+        ),
         color_tags=color,
         smart_cut_copied_ratio=(smart_cut_info["copied_ratio"] if smart_cut_info else None),
     )
     return {
         "output": str(target),
-        "pipeline": "smart_cut_gop_copy" if smart_cut_info else "native_yuv420p_filter_complex",
+        "pipeline": pipeline_name,
         "codec": smart_cut_info["codec"] if smart_cut_info else route.codec_family,
         "quality_mode": quality_mode,
+        "fit": fit_mode,
+        "audio_mode": audio_mode,
         "clips": len(clips),
         "total_frames": total_frames,
         "fps": fps_expr,
@@ -2506,6 +3322,7 @@ def assemble(args):
         "height": shape[1],
         "encoder": used_encoder,
         "route": used_route_id,
+        **({"flattened_generations": flattened_generations} if flattened_generations else {}),
         **({
             "smart_cut": {
                 "join_method": smart_cut_info["join_method"],
@@ -2514,7 +3331,15 @@ def assemble(args):
                 "copied_ratio": round(smart_cut_info["copied_ratio"], 4),
             }
         } if smart_cut_info else {}),
-        "audio": "aac" if audio_path is not None else "none",
+        **({
+            "segment_cache": {
+                "join_method": seg_cache_info["join_method"],
+                "hits": seg_cache_info["hits"],
+                "encoded": seg_cache_info["encoded"],
+                "total": seg_cache_info["total"],
+            }
+        } if seg_cache_info else {}),
+        "audio": "aac" if effective_audio_path is not None else "none",
         "subtitles": str(ass_path) if ass_path is not None else None,
         "attempts": attempts,
         "calibration": calibration,
@@ -2696,6 +3521,30 @@ def main():
     join.add_argument("plan", type=Path, help="JSON list or {\"clips\": [...]} of {source, start_frame, end_frame}")
     join.add_argument("output", type=Path)
     join.add_argument("--audio", type=Path, help="optional master audio track to mux as AAC")
+    join.add_argument(
+        "--audio-mode",
+        choices=list(AUDIO_MODES),
+        default=None,
+        help="source (keep synced per-clip source audio + audio_events), none (silent), or external",
+    )
+    join.add_argument(
+        "--fit",
+        choices=list(FIT_MODES),
+        default=None,
+        help="auto (smart scale/crop/pad for mixed resolutions), cover, contain, stretch, or strict (default)",
+    )
+    join.add_argument("--width", type=int, default=None, help="optional output canvas width")
+    join.add_argument("--height", type=int, default=None, help="optional output canvas height")
+    join.add_argument(
+        "--use-segment-cache",
+        action="store_true",
+        help="cache normalized per-clip segments so iterative cut tweaks skip re-encoding untouched clips",
+    )
+    join.add_argument(
+        "--no-segment-cache",
+        action="store_true",
+        help="disable per-clip segment cache",
+    )
     join.add_argument("--ass", type=Path, help="optional ASS/SSA subtitles burned at 2x supersampling")
     join.add_argument("--fps", help="override output frame rate, e.g. 24 or 24000/1001")
     join.add_argument(

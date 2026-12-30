@@ -2190,7 +2190,9 @@ def cmd_process(args: argparse.Namespace) -> dict:
                     "metrics": metrics.summarize(),
                 })
 
-            elif mode in {"remove_bgm", "replace_bgm", "mix_bgm"}:
+            elif mode in {"remove_bgm", "remove_vocals", "replace_bgm", "mix_bgm"}:
+                import shutil
+
                 final_audio = Path(spec["output"]).resolve() if spec.get("output") else None
                 clean_audio_out = Path(spec["clean_audio"]).resolve() if (
                     mode == "replace_bgm" and spec.get("clean_audio") and not skip_uvr
@@ -2200,12 +2202,14 @@ def cmd_process(args: argparse.Namespace) -> dict:
                 cleaned_full_tmp = tmp_dir / "cleaned_full.wav"
                 measured_vocals_active_db: float | None = None
                 if not skip_uvr:
+                    is_remove_vocals = mode == "remove_vocals"
                     reg_clean_tmp = tmp_dir / "region_cleaned.wav"
                     need_cache_save = stem_cache_root is not None and bool(source_sha256)
                     voc_tmp = (tmp_dir / "vocals_out.wav") if (spec.get("vocals_output") or need_cache_save) else None
-                    acc_tmp = (tmp_dir / "acc_out.wav") if (spec.get("accompaniment_output") or need_cache_save) else None
+                    acc_tmp = (tmp_dir / "acc_out.wav") if (is_remove_vocals or spec.get("accompaniment_output") or need_cache_save) else None
                     sfx_tmp = (tmp_dir / "sfx_out.wav") if spec.get("sfx_output") else None
                     bgm_tmp = (tmp_dir / "bgm_out.wav") if spec.get("bgm_output") else None
+                    use_bgm_mask = not is_remove_vocals
                     cache_hit = _stem_cache_lookup(
                         stem_cache_root, reuse_dir,
                         source_sha256=source_sha256, audio_stream=audio_stream_idx,
@@ -2218,9 +2222,10 @@ def cmd_process(args: argparse.Namespace) -> dict:
                             cache_hit["vocals"], cache_hit["accompaniment"], cache_hit["offset"],
                             reg_end - reg_start, pcm["path"], reg_start, sr,
                             vocals_wav=voc_tmp if spec.get("vocals_output") else None,
-                            acc_wav=acc_tmp if spec.get("accompaniment_output") else None,
-                            sfx_wav=sfx_tmp, bgm_wav=bgm_tmp, cleaned_wav=reg_clean_tmp,
-                            subtype=subtype, out_channels=out_ch, apply_mask=True,
+                            acc_wav=acc_tmp if (is_remove_vocals or spec.get("accompaniment_output")) else None,
+                            sfx_wav=sfx_tmp, bgm_wav=bgm_tmp,
+                            cleaned_wav=None if is_remove_vocals else reg_clean_tmp,
+                            subtype=subtype, out_channels=out_ch, apply_mask=use_bgm_mask,
                             sfx_gain=float(spec.get("sfx_gain", 1.2)),
                             harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
                             time_median_frames=int(spec.get("time_median_frames", 97)),
@@ -2228,6 +2233,8 @@ def cmd_process(args: argparse.Namespace) -> dict:
                             gaussian_sigma=float(spec.get("gaussian_sigma", 0.5)),
                             threads=threads, tracker=tracker, metrics=metrics,
                         )
+                        if is_remove_vocals and acc_tmp and acc_tmp.is_file():
+                            shutil.copyfile(acc_tmp, reg_clean_tmp)
                         result["stem_cache_hit"] = True
                         result["stem_cache_source"] = cache_hit["source"]
                         result["stem_cache_dir"] = str(cache_hit["dir"])
@@ -2245,10 +2252,10 @@ def cmd_process(args: argparse.Namespace) -> dict:
                             acc_wav=acc_tmp,
                             sfx_wav=sfx_tmp,
                             bgm_wav=bgm_tmp,
-                            cleaned_wav=reg_clean_tmp,
+                            cleaned_wav=None if is_remove_vocals else reg_clean_tmp,
                             subtype=subtype,
                             out_channels=out_ch,
-                            apply_mask=True,
+                            apply_mask=use_bgm_mask,
                             sfx_gain=float(spec.get("sfx_gain", 1.2)),
                             harmonic_weight=float(spec.get("harmonic_weight", 1.25)),
                             time_median_frames=int(spec.get("time_median_frames", 97)),
@@ -2258,6 +2265,8 @@ def cmd_process(args: argparse.Namespace) -> dict:
                             metrics=metrics,
                             tmp_dir=tmp_dir,
                         )
+                        if is_remove_vocals and acc_tmp and acc_tmp.is_file():
+                            shutil.copyfile(acc_tmp, reg_clean_tmp)
                         result["stem_cache_hit"] = False
                         if need_cache_save and voc_tmp and voc_tmp.is_file() and acc_tmp and acc_tmp.is_file():
                             ckey = _stem_cache_key(

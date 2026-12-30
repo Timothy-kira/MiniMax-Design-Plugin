@@ -47,8 +47,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "模型无关的本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧本毫秒检索复用、类 Git 提示词绑定与跨窗口状态机。",
     },
     "audio-separation": {
-        "display_name": "本地人声/特效声分离与去/换 BGM",
-        "display_description": "本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨，区间去背景音乐（保留音效）、流式混入新 BGM 与视频零重编码无损回填。",
+        "display_name": "本地人声/特效声分离与去人声/去换 BGM",
+        "display_description": "本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨，区间去背景音乐（保留音效）、区间去人声（保留环境音/BGM）、流式混入新 BGM 与视频零重编码无损回填。",
     },
     "camera-movement": {
         "display_name": "剧本与运镜设计",
@@ -60,7 +60,7 @@ SKILL_META: dict[str, dict[str, object]] = {
     },
     "edit-from-source": {
         "display_name": "本地高画质与互动短剧剪辑",
-        "display_description": "视觉无损高画质本地剪辑、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本。",
+        "display_description": "视觉无损高画质本地剪辑（含 VLM 分页直读检视 inspect_edit_media、默认同步原声与异分辨率适配及单段缓存的 assemble_edit_video）、互动式短剧无字幕门禁剪点与 HTML 对白时码、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本。",
     },
     "fuse-bead-pattern": {
         "description": (

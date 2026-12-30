@@ -325,16 +325,18 @@ def _file_sha(path):
 
 def approve_subtitle_export(source, ass, user_request, output, dialogue_approval=None, music_icon=None):
     """Capture approval for the exact source media, final ASS and optional music icon."""
+    from media_input import resolve_media_input
+
     user_request = _user_grant(user_request)
-    source_path = _absolute(source).resolve(strict=True)
-    captions_path = _absolute(ass).resolve(strict=True)
+    source_path = resolve_media_input(source, label="source").resolve(strict=True)
+    captions_path = resolve_media_input(ass, label="ass").resolve(strict=True)
     if captions_path.suffix.lower() not in {".ass", ".ssa"}:
         raise ValueError("Choose the final ASS or SSA reviewed by the user")
     receipt = {"schema": "minimax-subtitle-export-v1", "user_request": user_request,
                "source_path": str(source_path), "source_sha256": _file_sha(source_path),
                "ass_path": str(captions_path), "ass_sha256": _file_sha(captions_path)}
     if dialogue_approval is not None:
-        dialogue_path = _absolute(dialogue_approval).resolve(strict=True)
+        dialogue_path = resolve_media_input(dialogue_approval, label="dialogue_approval").resolve(strict=True)
         data = dialogue_path.read_bytes()
         dialogue = json.loads(data)
         if (not isinstance(dialogue, dict) or dialogue.get("schema") != "minimax-dialogue-approval-v1"
@@ -356,8 +358,13 @@ def approve_subtitle_export(source, ass, user_request, output, dialogue_approval
 
 def burn_approved_subtitles(source, ass, approval, output, encoder="auto", video_stream=None, quality_mode="high", codec="hevc"):
     """Render only the subtitle bytes bound to the user's final export approval."""
-    paths = [str(_absolute(value)) for value in (source, ass, output)]
-    args = [*paths, "--approval", str(_absolute(approval)), "--encoder", encoder, "--quality-mode", quality_mode, "--codec", codec]
+    from media_input import resolve_media_input
+
+    resolved_src = str(resolve_media_input(source, label="source", must_exist=False))
+    resolved_ass = str(resolve_media_input(ass, label="ass", must_exist=False))
+    resolved_app = str(resolve_media_input(approval, label="approval", must_exist=False))
+    out_p = str(_absolute(output))
+    args = [resolved_src, resolved_ass, out_p, "--approval", resolved_app, "--encoder", encoder, "--quality-mode", quality_mode, "--codec", codec]
     if video_stream is not None:
         args.extend(["--video-stream", str(video_stream)])
     return media_tools.run_media_tool("burn_subtitles.py", args, timeout=600)

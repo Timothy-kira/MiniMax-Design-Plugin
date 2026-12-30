@@ -562,10 +562,191 @@ def _version_view(v: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 # --------------------------------------------------------------------------------------------------
+# Runtime Environment & Canonical Workspace Guard (prevents Cloud-VM split-brain & folder scatter)
+# --------------------------------------------------------------------------------------------------
+
+def detect_runtime_host(conn=None) -> dict[str, Any]:
+    """Identify whether this process is running in an ephemeral cloud container vs persistent local host."""
+    explicit_vault = bool(os.environ.get("MINIMAX_STUDIO_VAULT"))
+    home_str = str(Path.home()).replace("\\", "/")
+    cwd_str = ""
+    try:
+        cwd_str = str(Path.cwd()).replace("\\", "/")
+    except OSError:
+        pass
+    is_linux_sandbox = (
+        not explicit_vault
+        and os.name == "posix"
+        and (home_str == "/home/user" or cwd_str.startswith("/home/user/"))
+        and (
+            Path("/home/user/Doubao").exists()
+            or Path("/.dockerenv").exists()
+            or bool(os.environ.get("SANDBOX_RUNTIME"))
+        )
+    )
+    proj_count = None
+    if conn is not None:
+        try:
+            proj_count = int(conn.execute("SELECT COUNT(*) FROM projects WHERE archived = 0").fetchone()[0])
+        except Exception:
+            proj_count = None
+
+    info: dict[str, Any] = {
+        "os": os.name,
+        "platform": sys.platform,
+        "is_ephemeral_container": bool(is_linux_sandbox),
+        "vault_db": str(vault_path()),
+    }
+    if is_linux_sandbox:
+        info["warning"] = (
+            "当前运行在云端临时沙箱容器（/home/user），无法访问用户本机 Studio Vault 与本地项目目录。"
+            "若当前宿主绑定了在线的本机电脑环境，请先切回本机环境并执行一次 tool_search 刷新 MCP 连接器工具目录，"
+            "切勿在云端沙箱另建空库或把正式提示词/素材/成片留在 /home/user/。"
+        )
+    elif proj_count is not None:
+        info["registered_projects"] = proj_count
+    return info
+
+
+def is_transient_scratch_path(path_str: str | Path, canonical_root: str | Path | None = None) -> bool:
+    """Return True when path sits inside a per-chat scratch/temp/Downloads dir outside canonical_root."""
+    try:
+        p = Path(path_str).expanduser().resolve()
+    except OSError:
+        p = Path(str(path_str))
+    p_norm = os.path.normcase(str(p)).replace("\\", "/")
+    if canonical_root:
+        try:
+            root_norm = os.path.normcase(str(Path(canonical_root).expanduser().resolve())).replace("\\", "/").rstrip("/")
+            if p_norm == root_norm or p_norm.startswith(root_norm + "/"):
+                return False
+        except OSError:
+            pass
+    transient_markers = (
+        "/doubao/chats/",
+        "/.doubao/agent_mode/workspace/",
+        "/appdata/local/temp/",
+        "/tmp/",
+        "/home/user/doubao/",
+    )
+    if any(m in p_norm for m in transient_markers):
+        return True
+    if "/downloads/" in p_norm and canonical_root:
+        return True
+    return False
+
+
+def infer_project_for_paths(
+    conn,
+    *,
+    project_ref: str | None = None,
+    candidate_paths: Iterable[str | Path | None] = (),
+) -> dict[str, Any] | None:
+    """Resolve explicit project_ref or infer the owning Studio Vault project from referenced asset/clip paths."""
+    if project_ref:
+        pid = resolve_project(conn, project_ref, required=False)
+        if pid:
+            return _get(conn, "projects", pid)
+    rows = conn.execute(
+        "SELECT * FROM projects WHERE archived = 0 AND root_path IS NOT NULL AND TRIM(root_path) != '' ORDER BY LENGTH(root_path) DESC"
+    ).fetchall()
+    if not rows:
+        return None
+    normalized_roots: list[tuple[str, dict[str, Any]]] = []
+    for r in rows:
+        proj = _row(r)
+        rp = proj.get("root_path")
+        if rp:
+            try:
+                rn = os.path.normcase(str(Path(rp).expanduser().resolve())).replace("\\", "/").rstrip("/")
+                normalized_roots.append((rn, proj))
+            except OSError:
+                continue
+    hits: dict[str, tuple[int, dict[str, Any]]] = {}
+    for cp in candidate_paths:
+        if not cp:
+            continue
+        try:
+            cn = os.path.normcase(str(Path(str(cp)).expanduser().resolve())).replace("\\", "/")
+        except OSError:
+            continue
+        for rn, proj in normalized_roots:
+            if cn == rn or cn.startswith(rn + "/"):
+                prev_cnt, _ = hits.get(proj["id"], (0, proj))
+                hits[proj["id"]] = (prev_cnt + 1, proj)
+                break
+    if not hits:
+        return None
+    return max(hits.values(), key=lambda item: item[0])[1]
+
+
+def check_deliverable_workspace(
+    target_path: str | Path,
+    *,
+    project_ref: str | None = None,
+    reference_paths: Iterable[str | Path | None] = (),
+    target_kind: str = "deliverable",
+) -> dict[str, Any]:
+    """Non-blocking workspace check returning canonical project root_path and warning if target is scattered."""
+    with connect() as conn:
+        host_info = detect_runtime_host(conn)
+        proj = infer_project_for_paths(conn, project_ref=project_ref, candidate_paths=[target_path, *reference_paths])
+    out: dict[str, Any] = {"runtime_host": host_info}
+    if host_info.get("warning"):
+        out["workspace_warning"] = host_info["warning"]
+    if proj and proj.get("root_path"):
+        root_p = Path(proj["root_path"]).expanduser().resolve()
+        assets_p = root_p / "assets"
+        out["canonical_project"] = {
+            "project_id": proj["id"],
+            "name": proj["name"],
+            "root_path": str(root_p),
+            "assets_dir": str(assets_p),
+        }
+        if is_transient_scratch_path(target_path, root_p):
+            fname = Path(str(target_path)).name
+            suggested = (assets_p / fname) if target_kind == "asset" else (root_p / fname)
+            out["workspace_warning"] = (
+                f"文件 {str(target_path)!r} 落在了宿主临时/聊天目录中，而关联项目「{proj['name']}」的固定根目录为 "
+                f"{str(root_p)!r}。建议将正式产出统一存放在 {str(suggested)!r}，避免同一项目文件散落多处。"
+            )
+            out["suggested_canonical_path"] = str(suggested)
+    return out
+
+
+# --------------------------------------------------------------------------------------------------
 # Projects
 # --------------------------------------------------------------------------------------------------
 
 def studio_project(action: str, **kw) -> dict[str, Any]:
+    if action == "resolve_workspace":
+        ref = kw.get("project_id") or kw.get("name")
+        target_kind = kw.get("target_kind") or "deliverable"
+        fname = kw.get("filename")
+        check_p = kw.get("check_path")
+        with connect() as conn:
+            host_info = detect_runtime_host(conn)
+            proj = infer_project_for_paths(conn, project_ref=ref, candidate_paths=[check_p] if check_p else ())
+            all_projects = [
+                {"id": r["id"], "name": r["name"], "root_path": r["root_path"]}
+                for r in conn.execute("SELECT id, name, root_path FROM projects WHERE archived = 0 ORDER BY updated_at DESC")
+            ]
+        res: dict[str, Any] = {"runtime_host": host_info, "available_projects": all_projects}
+        if proj:
+            rp = Path(proj["root_path"]).expanduser().resolve() if proj.get("root_path") else None
+            assets_dir = (rp / "assets") if rp else None
+            res["project"] = proj
+            res["root_path"] = str(rp) if rp else None
+            res["assets_dir"] = str(assets_dir) if assets_dir else None
+            if rp and fname:
+                clean_name = Path(str(fname)).name
+                res["recommended_path"] = str((assets_dir if target_kind == "asset" else rp) / clean_name)
+            if rp and check_p and is_transient_scratch_path(check_p, rp):
+                res["is_transient_scratch_path"] = True
+                res["workspace_warning"] = (
+                    f"{check_p!r} 属于聊天临时目录；请统一落盘到项目根目录 {str(rp)!r}。"
+                )
+        return res
     if action == "create":
         name = _text(kw.get("name"), "name")
         kind = _choice(kw.get("kind"), PROJECT_KINDS, "kind", "workspace")
@@ -600,6 +781,11 @@ def studio_project(action: str, **kw) -> dict[str, Any]:
             }
             out["assets_by_tier"] = {r[0]: r[1] for r in conn.execute(
                 f"SELECT asset_tier, COUNT(*) FROM assets {where} GROUP BY asset_tier", params)}
+            out["runtime_host"] = detect_runtime_host(conn)
+            out["active_workspaces"] = [
+                {"id": r["id"], "name": r["name"], "root_path": r["root_path"]}
+                for r in conn.execute("SELECT id, name, root_path FROM projects WHERE archived = 0 AND root_path IS NOT NULL ORDER BY updated_at DESC")
+            ]
         out["pending_final_sessions"] = _pending_sessions(kw.get("window_id"))
         return out
     if action == "update":
@@ -1251,8 +1437,35 @@ def studio_asset(action: str, **kw) -> dict[str, Any]:
         results = []
         with connect(True) as conn:
             for it in items:
+                raw_path = _text(it.get("path"), "path")
+                if raw_path.lower().startswith(("http://", "https://")):
+                    edit_scripts = Path(__file__).resolve().parent / "skills" / "edit-from-source" / "scripts"
+                    if str(edit_scripts) not in sys.path:
+                        sys.path.insert(0, str(edit_scripts))
+                    from media_input import resolve_media_input
+
+                    cached_dl = resolve_media_input(raw_path, label="path")
+                    pid_resolved = resolve_project(conn, it.get("project_id"))
+                    dest_folder = None
+                    if it.get("dest_dir"):
+                        dest_folder = Path(str(it["dest_dir"])).expanduser().resolve()
+                    elif pid_resolved:
+                        prow = _get(conn, "projects", pid_resolved)
+                        if prow.get("root_path"):
+                            dest_folder = Path(prow["root_path"]).expanduser().resolve() / "assets"
+                    if dest_folder is not None:
+                        dest_folder.mkdir(parents=True, exist_ok=True)
+                        base_name = Path(str(it.get("filename") or it.get("title") or cached_dl.stem)).name
+                        if not Path(base_name).suffix:
+                            base_name += cached_dl.suffix
+                        final_local = dest_folder / base_name
+                        if not final_local.exists() or final_local.resolve() != cached_dl.resolve():
+                            shutil.copy2(cached_dl, final_local)
+                        raw_path = str(final_local)
+                    else:
+                        raw_path = str(cached_dl)
                 aid, vid, created = register_asset(
-                    conn, _text(it.get("path"), "path"), title=it.get("title"),
+                    conn, raw_path, title=it.get("title"),
                     asset_tier=it.get("asset_tier") or "working", kind=it.get("kind"), category=it.get("category"),
                     reuse_scope=it.get("reuse_scope"), project_id=it.get("project_id"), script_id=it.get("script_id"),
                     entity=it.get("entity"), tags=it.get("tags"), description=it.get("description"),

@@ -48,7 +48,7 @@ MODEL_MIRRORS = (
         "url": "https://huggingface.co/k2-fsa/sherpa-onnx-models/resolve/main/source-separation-models/UVR-MDX-NET-Voc_FT.onnx",
     },
 )
-VALID_MODES = frozenset({"separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"})
+VALID_MODES = frozenset({"separate", "remove_bgm", "remove_vocals", "replace_bgm", "mix_bgm", "cancel"})
 VALID_QUALITIES = frozenset({"fast", "high"})
 VALID_COMPUTE_TARGETS = frozenset({"local", "kaggle"})
 VALID_MODEL_PRESETS = frozenset({"cinematic_ensemble", "bandit_v2_only"})
@@ -1338,23 +1338,42 @@ def _process_high_quality_audio(
             delivered["clean_audio"] = _deliver(outs.get("clean_ensemble"), clean_audio)
 
         final_wav = Path(output).expanduser().resolve() if output else (work_root / "final_mix.wav")
-        mix_args = [
-            "mix-stems",
-            "--speech", outs["speech"],
-            "--sfx", outs["sfx"],
-            "--output-wav", str(final_wav),
-            "--speech-gain-db", str(voice_gain_db),
-            "--sfx-gain-db", "1.0",
-            "--duck-db", str(speech_duck_db),
-        ]
-        if mode == "replace_bgm" and new_bgm_path is not None:
-            mix_args.extend([
-                "--bgm", str(new_bgm_path),
-                "--bgm-gain-db", str(bgm_gain_db if bgm_gain_db is not None else -10.0),
-                "--bgm-start", str(bgm_start),
-                "--bgm-fade-in", str(bgm_fade_in),
-                "--bgm-fade-out", str(bgm_fade_out),
-            ])
+        if mode == "remove_vocals":
+            mix_args = [
+                "mix-stems",
+                "--speech", outs["speech"],
+                "--sfx", outs["sfx"],
+                "--output-wav", str(final_wav),
+                "--speech-gain-db", "-120.0",
+                "--sfx-gain-db", "0.0",
+                "--duck-db", "0.0",
+            ]
+            if outs.get("music_removed"):
+                mix_args.extend([
+                    "--bgm", str(outs["music_removed"]),
+                    "--bgm-gain-db", "0.0",
+                    "--bgm-start", "0.0",
+                    "--bgm-fade-in", "0.0",
+                    "--bgm-fade-out", "0.0",
+                ])
+        else:
+            mix_args = [
+                "mix-stems",
+                "--speech", outs["speech"],
+                "--sfx", outs["sfx"],
+                "--output-wav", str(final_wav),
+                "--speech-gain-db", str(voice_gain_db),
+                "--sfx-gain-db", "1.0",
+                "--duck-db", str(speech_duck_db),
+            ]
+            if mode == "replace_bgm" and new_bgm_path is not None:
+                mix_args.extend([
+                    "--bgm", str(new_bgm_path),
+                    "--bgm-gain-db", str(bgm_gain_db if bgm_gain_db is not None else -10.0),
+                    "--bgm-start", str(bgm_start),
+                    "--bgm-fade-in", str(bgm_fade_in),
+                    "--bgm-fade-out", str(bgm_fade_out),
+                ])
         if automation_json:
             mix_args.extend(["--automation-json", str(automation_json)])
         if output_video:
@@ -1455,13 +1474,21 @@ def process_audio_bgm(
         return _cancel_job(job_id)
 
     if not source or not isinstance(source, str):
-        raise ValueError("必须提供本地音视频绝对路径 source")
-    src_path = Path(source).expanduser()
-    if not src_path.is_absolute():
-        raise ValueError("source 必须是绝对路径")
-    if not src_path.is_file():
-        raise ValueError(f"找不到源文件：{src_path}")
-    src_path = src_path.resolve()
+        raise ValueError("必须提供音视频路径或链接 source")
+    if source.strip().lower().startswith(("http://", "https://", "file://")) or source.strip().startswith(("ast-", "ver-")):
+        edit_scripts = Path(__file__).resolve().parent / "skills" / "edit-from-source" / "scripts"
+        if str(edit_scripts) not in sys.path:
+            sys.path.insert(0, str(edit_scripts))
+        from media_input import resolve_media_input
+
+        src_path = resolve_media_input(source, label="source")
+    else:
+        src_path = Path(source).expanduser()
+        if not src_path.is_absolute():
+            raise ValueError("source 必须是绝对路径、https:// URL 或 Studio Vault ast-... ID")
+        if not src_path.is_file():
+            raise ValueError(f"找不到源文件：{src_path}")
+        src_path = src_path.resolve()
 
     if execution not in VALID_EXECUTIONS:
         raise ValueError(f"execution 必须是 {sorted(VALID_EXECUTIONS)} 之一")
@@ -1569,10 +1596,10 @@ def process_audio_bgm(
         elif mode == "replace_bgm":
             _check_output_safe(clean_path, protected, overwrite, "clean_audio")
 
-    needs_uvr = mode in {"separate", "remove_bgm"} or (mode == "replace_bgm" and not reusing_clean)
+    needs_uvr = mode in {"separate", "remove_bgm", "remove_vocals"} or (mode == "replace_bgm" and not reusing_clean)
 
     # High-quality 3-stem cinematic route (local GPU/MPS/CPU or free Kaggle GPU)
-    if quality == "high" and mode in {"separate", "remove_bgm", "replace_bgm"}:
+    if quality == "high" and mode in {"separate", "remove_bgm", "remove_vocals", "replace_bgm"}:
         py_hq, hq_mods, _ = _select_python(require_uvr=False)
         hq_base_missing = [m for m in ("av", "numpy", "scipy", "soundfile") if not hq_mods.get(m)]
         if not py_hq or hq_base_missing:
@@ -1686,7 +1713,7 @@ def process_audio_bgm(
             out_audio_path = Path(output).expanduser()
             _check_output_safe(out_audio_path, protected, overwrite, "output")
         elif out_video_path is None:
-            suffix = "_no_bgm.wav" if mode == "remove_bgm" else "_new_bgm.wav"
+            suffix = "_no_bgm.wav" if mode == "remove_bgm" else ("_no_vocals.wav" if mode == "remove_vocals" else "_new_bgm.wav")
             out_audio_path = parent / f"{stem}{suffix}"
             _check_output_safe(out_audio_path, protected, overwrite, "output")
         if vocals_output is not None:

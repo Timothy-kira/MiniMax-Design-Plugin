@@ -10,16 +10,72 @@ bindings, and concurrent read batches — sharing one SQLite WAL database with `
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib
 import json
 import os
+from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
 
-from runtime_lifecycle import LIFECYCLE, LazyTool
+from runtime_lifecycle import FEATURE_MODULES, LIFECYCLE, LazyTool
 
-with open(os.path.join(os.path.dirname(__file__), "plugin.json"), encoding="utf-8") as _manifest:
-    PLUGIN_VERSION = json.load(_manifest)["version"]
+_PLUGIN_DIR = Path(__file__).resolve().parent
+_STUDIO_RELOAD_LOCK = threading.Lock()
+_STUDIO_LAST_CHECK = 0.0
+
+
+def _read_studio_version() -> str:
+    try:
+        with open(_PLUGIN_DIR / "plugin.json", encoding="utf-8") as _mf:
+            return str(json.load(_mf)["version"])
+    except (OSError, ValueError, KeyError):
+        return "0.9.0"
+
+
+def _scan_studio_mtime_ns() -> int:
+    latest = 0
+    try:
+        for entry in os.scandir(_PLUGIN_DIR):
+            if entry.is_file() and (entry.name.endswith(".py") or entry.name == "plugin.json"):
+                mt = entry.stat().st_mtime_ns
+                if mt > latest:
+                    latest = mt
+    except OSError:
+        pass
+    return latest
+
+
+PLUGIN_VERSION = _read_studio_version()
+_STUDIO_MTIME_NS = _scan_studio_mtime_ns()
+
+
+def maybe_hot_reload() -> bool:
+    global PLUGIN_VERSION, _STUDIO_MTIME_NS, _STUDIO_LAST_CHECK
+    now = time.monotonic()
+    if (now - _STUDIO_LAST_CHECK) < 1.0:
+        return False
+    with _STUDIO_RELOAD_LOCK:
+        now = time.monotonic()
+        if (now - _STUDIO_LAST_CHECK) < 1.0:
+            return False
+        _STUDIO_LAST_CHECK = now
+        cur = _scan_studio_mtime_ns()
+        if cur <= _STUDIO_MTIME_NS:
+            return False
+        _STUDIO_MTIME_NS = cur
+        PLUGIN_VERSION = _read_studio_version()
+        importlib.invalidate_caches()
+        ordered = ("asset_vault", *sorted(FEATURE_MODULES - {"asset_vault"}))
+        for mod_name in ordered:
+            mod_obj = sys.modules.get(mod_name)
+            if mod_obj is not None:
+                try:
+                    importlib.reload(mod_obj)
+                except Exception:
+                    pass
+        return True
 
 
 def _lazy(group: str, module: str, attr: str):
@@ -40,7 +96,7 @@ _prompt_asset_bindings = _lazy("prompt_bindings", "prompt_bindings", "prompt_ass
 
 READ_ACTIONS: dict[str, set[str] | None] = {
     "studio_search": None,
-    "studio_project": {"list", "get", "stats"},
+    "studio_project": {"list", "get", "stats", "resolve_workspace"},
     "studio_script": {"get", "list", "overview"},
     "studio_entity": {"get", "list", "resolve", "profile"},
     "studio_relation": {"get", "list", "between", "network", "timeline"},
@@ -108,18 +164,21 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
         {
             "name": "studio_project",
             "description": (
-                "Manage Studio Vault universes/workspaces, scan existing local folders (auto-absorbing "
-                "edit-series.json, edit-project.json, edit-audio-library.json, .assets.json), inspect stats "
-                "(with pending_final_sessions), or offline-import a legacy MiniMax Design store directory."
+                "【项目工作区与固定根目录解析 | Resolve canonical project root_path, stats & folder scan】"
+                "Manage Studio Vault universes/workspaces, resolve canonical project root_path (`action='resolve_workspace'`), "
+                "scan existing local folders, inspect stats (with pending_final_sessions), or offline-import a legacy store."
             ),
             "inputSchema": _obj({
                 "action": {"type": "string", "enum": ["list", "create", "get", "update", "archive", "scan",
-                                                      "import_design_folder", "stats"]},
+                                                      "import_design_folder", "stats", "resolve_workspace"]},
                 "project_id": {"type": "string"},
                 "name": {"type": "string"},
                 "kind": {"type": "string", "enum": ["universe", "workspace", "shared_pool"]},
                 "root_path": {"type": "string"},
                 "folder_path": {"type": "string"},
+                "filename": {"type": "string"},
+                "target_kind": {"type": "string", "enum": ["deliverable", "prompt", "asset"]},
+                "check_path": {"type": "string"},
                 "description": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "register_media": {"type": "boolean"},
@@ -234,7 +293,8 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
             "description": (
                 "Register and version visual/document assets with 4 orthogonal dimensions (asset_tier, kind, "
                 "category, reuse_scope), immutable v1..vN versions, hybrid zero-copy reference/snapshot storage, "
-                "origin master protection, lineage graphs, cross-script usage audits and contact-sheet packing."
+                "origin master protection, lineage graphs, cross-script usage audits and contact-sheet packing. "
+                "Accepts http(s):// URLs and materializes them once into <project root_path>/assets/ (or dest_dir)."
             ),
             "inputSchema": _obj({
                 "action": {"type": "string", "enum": ["register", "add_version", "get", "update", "versions",
@@ -244,6 +304,8 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
                 "assets": {"type": "array", "items": {"type": "string"}},
                 "items": {"type": "array", "items": {"type": "object"}},
                 "path": {"type": "string"},
+                "filename": {"type": "string"},
+                "dest_dir": {"type": "string"},
                 "title": {"type": "string"},
                 "asset_tier": {"type": "string", "enum": ["origin", "variant", "working", "output"]},
                 "kind": {"type": "string", "enum": ["image", "video", "audio", "document", "other"]},
@@ -273,6 +335,7 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
         {
             "name": "studio_audio",
             "description": (
+                "【剪辑音效SFX/配乐BGM/环境音/声纹库检索与登记 | Search & register editing SFX, lossless BGM, ambience & voiceprints】"
                 "Open, extensible editing audio asset library for reusable SFX (ear twitch, blink, kiss, keyboard, "
                 "heartbeat, or ANY user-imported custom category/trigger_actions), BGM (multi-version full vs "
                 "preview vs lossless grouping, cue points, cross-script anti-collision), ambience beds and "
@@ -426,6 +489,7 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
         {
             "name": "prompt_asset_bindings",
             "description": (
+                "【提示词素材绑定/下段垫图与声纹推荐/连续性体检 | Prompt @图片/@音频 bindings, next-segment anchor recommend & audit】"
                 "Bind, inspect, version-track, recommend next-segment anchors/voice references (action='recommend'), "
                 "and run non-blocking continuity self-checks (action='audit') on storyboard/script Markdown files "
                 "and Studio Vault assets."
@@ -437,16 +501,29 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
                 "directory": {"type": "string"},
                 "assets": {"type": "array"},
                 "project_id": {"type": "string"},
+                "project_name": {"type": "string"},
                 "script_id": {"type": "string"},
+                "episode": {"type": "string"},
                 "notes": {"type": "string"},
+                "updated_by": {"type": "string"},
                 "doc_kind": {"type": "string"},
                 "lifecycle": {"type": "string"},
                 "summary": {"type": "string"},
                 "discard_reason": {"type": "string"},
                 "superseded_by": {"type": "string"},
+                "supersede_paths": {"type": "array", "items": {"type": "string"}},
+                "from_rev": {"type": "string"},
+                "to_rev": {"type": "string"},
+                "compare_path": {"type": "string"},
+                "context_lines": {"type": "integer"},
+                "mother_path": {"type": "string"},
                 "scenes": {"type": "array"},
+                "recursive": {"type": "boolean"},
+                "include_discarded": {"type": "boolean"},
                 "verify_hash": {"type": "boolean"},
                 "output_path": {"type": "string"},
+                "cols": {"type": "integer"},
+                "max_side": {"type": "integer"},
                 "prev_prompt_path": {"type": "string"},
                 "next_summary": {"type": "string"},
                 "characters": {"type": "array", "items": {"type": "string"}},
@@ -477,12 +554,13 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
 def dispatch(packet: dict[str, Any]) -> dict[str, Any]:
     method = packet.get("method")
     params = packet.get("params") or {}
+    maybe_hot_reload()
     if method == "initialize":
         requested = params.get("protocolVersion")
         versions = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
         return {
             "protocolVersion": requested if requested in versions else "2025-11-25",
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {"tools": {"listChanged": True}},
             "serverInfo": {"name": "minimax-design", "version": PLUGIN_VERSION},
         }
     if method == "ping":
@@ -493,10 +571,14 @@ def dispatch(packet: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError(method)
     try:
         name = params["name"]
-        tool, _schema = STUDIO_TOOLS[name]
+        if name not in STUDIO_TOOLS:
+            raise ValueError(f"Unknown Studio tool {name!r}. Available: {', '.join(sorted(STUDIO_TOOLS))}")
+        tool, schema = STUDIO_TOOLS[name]
         args = params.get("arguments") or {}
-        if not isinstance(args, dict):
-            raise ValueError("Tool arguments must be an object")
+        import tool_registry
+        arg_err = tool_registry.explain_argument_error(schema, args, tool_name=name)
+        if arg_err is not None:
+            raise ValueError(arg_err)
         result = tool(**args)
         structured = result if isinstance(result, dict) else {"items": result}
         return {

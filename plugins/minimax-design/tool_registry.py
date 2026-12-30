@@ -167,11 +167,10 @@ expose("plan_video", lazy("controller", "plan_video", "colab"),
                 "width": INT, "height": INT,
                 "priority": {"type": "string", "enum": ["normal", "front"]},
                 "references": mapping(STR),
-        "vault_references": mapping(STR),
-        "from_prompt_binding": STR,
-        "vault_project_id": STR,
-        "vault_script_id": STR,
                 "vault_references": mapping(STR),
+                "from_prompt_binding": STR,
+                "vault_project_id": STR,
+                "vault_script_id": STR,
             },
             "required": ["id", "prompt", "seconds"], "additionalProperties": False}},
         "gpus": {"type": "array", "items": {"type": "string", "enum": GPU_MEMORY_ENUM}},
@@ -290,9 +289,55 @@ expose("list_task_handoffs", lazy("handoffs", "list_handoffs", "colab"),
        "Find recent local Colab jobs from any MCP client using the same local state directory.",
        {"limit": INT})
 expose("probe_edit_media", lazy("media_tools", "probe_edit_media", "edit"),
-       "Read a local media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
-       "without modifying it. Accepts an absolute path. Uses PyAV when ffprobe is unavailable.",
+       "【媒体元数据探测 | Probe duration, codecs, dimensions, FPS & audio streams】"
+       "Read a media file's duration, stream start times, stream indices, codecs, dimensions and frame rates "
+       "without modifying it. Accepts a local absolute path, file:// URI, https:// URL (cached), or Studio Vault ast-... ID.",
        {"source": STR}, ["source"])
+expose("inspect_edit_audio", lazy("media_tools", "inspect_edit_audio", "edit"),
+       "【声音检测/人声VAD/气口呼吸声/静音停顿切点/动作音效检测 | Structured 1D audio, speech VAD, breath/mouth noise, transient SFX & silence cut points (zero waveform images)】"
+       "Fast (<0.15s) pure structured JSON audio analyzer — NEVER plot or zoom waveform PNG images for an LLM. "
+       "Accepts local path, file://, https:// URL (cached), or Studio Vault ast-... ID. "
+       "Returns millisecond- and frame-exact `speech_spans` (via Silero VAD ONNX across Windows/macOS/Linux with spectral fallback), "
+       "`non_speech_events` (`breath_or_mouth` 气口/吸气声, `transient_sfx` 动作瞬态音效, `bgm_or_ambience`), "
+       "and `silence_valleys` (>=60ms pause valleys with zero-crossing & frame-snapped `best_cut_s` and `best_cut_frame`). "
+       "Pass `transcribe=true` to attach zero-config faster-whisper dialogue text & word timestamps, or `trim_silences=true` "
+       "for ready-to-use `suggested_keep_clips` for `assemble_edit_video`.",
+       {"source": STR,
+        "start_s": {"type": "number", "minimum": 0},
+        "end_s": {"type": "number", "minimum": 0},
+        "start_frame": {"type": "integer", "minimum": 0},
+        "end_frame": {"type": "integer", "minimum": 1},
+        "audio_stream": {"type": "integer", "minimum": 0},
+        "min_silence_ms": {"type": "integer", "minimum": 20, "maximum": 5000},
+        "transcribe": BOOL,
+        "language": STR,
+        "model": STR,
+        "trim_silences": BOOL,
+        "keep_pad_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
+       ["source"])
+expose("inspect_edit_media", lazy("media_tools", "inspect_edit_media", "edit"),
+       "【视频镜头切点检视/画面细节局部放大/接缝帧级验收 | VLM-native shot detection, ROI crop zoom, settled motion spans & post-edit seam check】"
+       "VLM-native video inspection producing bounded <=1536x1152 JPEG contact sheets (bold >=22px frame+time labels, "
+       "zero loose PNG clutter) and compact <40-line tables. Accepts local path, https:// URL (cached), or Studio Vault ast-... ID. "
+       "view='shots' (default): single-pass shot cut table + breath-preserving active/quiet audio spans + [start, mid, end] storyboard per shot; "
+       "view='range': dense frame grid over [start_frame, end_frame] or [start_s, end_s] (or explicit frames), optional crop=[x0,y0,x1,y1] "
+       "(0..1 normalized or pixels) for face/hand/ear detail zoom, plus motion peak, settled_spans & range audio_summary; "
+       "view='seams': post-edit verification of decoded frame count, first_pts==0, constant frame step, duplicate/black frames, "
+       "A/V duration drift, seam audio jumps, and a [cut-2, cut-1, cut, cut+1] seam contact sheet.",
+       {"source": STR,
+        "view": {"type": "string", "enum": ["shots", "range", "seams"]},
+        "start_frame": {"type": "integer", "minimum": 0},
+        "end_frame": {"type": "integer", "minimum": 1},
+        "start_s": {"type": "number", "minimum": 0},
+        "end_s": {"type": "number", "minimum": 0},
+        "step": {"type": "integer", "minimum": 1},
+        "frames": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
+        "crop": {"type": "array", "minItems": 4, "maxItems": 4, "items": NUM},
+        "cut_frames": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+        "expected_frames": {"type": "integer", "minimum": 1},
+        "max_pages": {"type": "integer", "minimum": 1, "maximum": 8},
+        "output_dir": STR},
+       ["source"])
 expose("align_edit_timeline", lazy("media_tools", "align_timeline", "edit"),
        "Reuse approved local dialogue and BGM timings on another cut of the same source. "
        "Uses original media, edit cuts, and optionally an existing clip match. "
@@ -303,13 +348,17 @@ expose("align_edit_timeline", lazy("media_tools", "align_timeline", "edit"),
         "music_mode": {"enum": ["follow-picture", "continuous"]},
         "music_projects": {"type": "array", "items": STR}, "output": STR}, ["project"])
 expose("extract_edit_dialogue", lazy("media_tools", "extract_dialogue", "edit"),
-       "Transcribe local original audio using an existing faster-whisper model, with cached source timings. "
-       "Use a Markdown script or storyboard for dialogue text and search windows. "
-       "Returns a draft and discrepancies for review before subtitle approval.",
+       "【台词语音识别/Whisper加速提取/逐词时间戳/自动生成SRT与ASS字幕草稿 | Zero-config GPU/VAD faster-whisper ASR, word timestamps & subtitle draft】"
+       "Zero-config local speech transcription with Silero VAD filtering (no silence hallucinations) and automatic "
+       "CUDA float16 / Apple Silicon / multi-core CPU acceleration + warm in-process model reuse. "
+       "`model` and `cache` are OPTIONAL (`model='auto'` auto-discovers cached local faster-whisper medium/small/turbo or downloads small; "
+       "`cache` defaults to `~/.minimax-design/cache/asr/`). Pass optional `output` (`.json`, `.srt`, or optically-centered 1080p `.ass`).",
        {"source": STR, "model": STR, "cache": STR, "script": STR, "audio_stream": INT,
-        "language": STR, "review": {"type": "array", "items": {"type": "array", "minItems": 2,
+        "language": STR, "beam_size": {"type": "integer", "minimum": 1, "maximum": 10},
+        "output": STR,
+        "review": {"type": "array", "items": {"type": "array", "minItems": 2,
                                                     "maxItems": 2, "items": NUM}}},
-       ["source", "model", "cache"])
+       ["source"])
 expose("match_edit_clip", lazy("media_tools", "match_clip", "edit"),
        "Find the time range of a single original-speed clip in its original video using a unique audio match. "
        "Saves a local receipt that align_edit_timeline can reuse. For multi-cut exports, use the recorded cut list.",
@@ -333,12 +382,29 @@ expose("render_edit_segment", lazy("media_tools", "render_edit_segment", "edit")
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
         "fingerprint": FINGERPRINT}, ["source", "output"])
 expose("assemble_edit_video", lazy("media_tools", "assemble_edit_video", "edit"),
-       "Single-pass frame-exact assembly directly from original source intervals (avoiding multi-generation re-encoding). "
-       "Automatically uses GOP-boundary Smart-Cut (stream-copying untouched GOPs at PSNR=inf, ~1.05x size and 10x speed on both GPU and CPU-only cloud hosts) "
-       "when no pixels are modified, or native YUV420P HEVC (hvc1) / H.264 Pareto-accelerated filter graph with optional master audio and 2x supersampled ASS subtitles.",
-       {"output": STR, "clips": OBJECT_LIST, "plan": STR, "audio": STR, "ass": STR, "fps": STR,
+       "【视频剪辑拼接/帧精确裁剪去气口/零损Smart-Cut/原声同步混音/定格变速/一步烧录字幕 | 1-call zero-cascade video cut, trim, concat, synced audio, BGM ducking & ASS subtitles】"
+       "Single-pass frame-exact assembly directly from original source intervals (auto-flattens nested preview MP4s back to original "
+       "masters to prevent multi-generation quality loss, and uses mixed-codec GOP Smart-Cut `-c:v copy` for 0% loss on untouched GOPs). "
+       "Each clip in `clips` accepts `{source (path/https:// URL/ast-ID), start_frame & end_frame (or start_s & end_s), "
+       "or freeze_frame & duration_s for single-frame holds, optional speed (0.25..4.0), mute, volume_db, vf, af}`. "
+       "By default keeps synchronized source audio (`audio_mode='source'`) with 5ms anti-click seam fades, auto-fits mixed "
+       "resolutions/aspect ratios (`fit='auto'`), supports optional `audio_events` (`[{source, at_s or clip_index+offset_s, "
+       "volume_db, duck_db (auto sidechain dialogue ducking), ...}]`) "
+       "for SFX/BGM mixing, uses GOP Smart-Cut stream copy when eligible, and caches per-clip normalized segments so changing 1 cut "
+       "skips re-encoding untouched clips.",
+       {"output": STR, "clips": OBJECT_LIST, "plan": STR, "audio": STR,
+        "audio_mode": {"type": "string", "enum": ["source", "none", "external"]},
+        "audio_events": OBJECT_LIST,
+        "ass": STR,
+        "fit": {"type": "string", "enum": ["auto", "cover", "contain", "stretch", "strict"]},
+        "width": {"type": "integer", "minimum": 16},
+        "height": {"type": "integer", "minimum": 16},
+        "fps": STR,
         "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM}, "encoder": STR,
-        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}, "no_smart_cut": BOOL},
+        "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM},
+        "resource_mode": {"type": "string", "enum": ["polite", "performance"]},
+        "no_smart_cut": BOOL,
+        "use_segment_cache": BOOL},
        ["output"])
 expose("concat_edit_videos", lazy("media_tools", "concat_edit_videos", "edit"),
        "Join two or more local MP4 clips (HEVC or H.264) with zero re-encoding when compatible, or automatically re-encode ONLY "
@@ -422,14 +488,16 @@ expose("burn_approved_subtitles", lazy("editorial_tools", "burn_approved_subtitl
         "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "approval", "output"])
 expose("export_edit_subtitles", lazy("media_tools", "export_subtitles", "edit"),
+       "【双语ASS字幕高画质烧录/中英光学居中对齐 | Visually lossless 2x supersampled ASS subtitle burn with CJK optical centering】"
        "Burn a prepared ASS or SSA into a new local MP4 on the user's request to add subtitles using transparent 2x "
-       "supersampled subtitle compositing and Pareto HEVC/H.264 high-fidelity encoding. Keep the original audio stream and record the "
-       "request separately from exact-text approval. An optional standalone music note can appear during multiple windows.",
+       "supersampled subtitle compositing (preserving untouched source pixels and automatically optically centering trailing CJK punctuation) "
+       "and Quality-First Pareto HEVC/H.264 encoding. Keep the original audio stream.",
        {"source": STR, "ass": STR, "output": STR, "user_request": STR, "encoder": STR, "video_stream": INT,
         "codec": {"type": "string", "enum": VIDEO_CODEC_ENUM},
         "music_icon": MUSIC_ICON, "quality_mode": {"type": "string", "enum": QUALITY_MODE_ENUM}},
        ["source", "ass", "output", "user_request"])
 expose("interactive_drama_edit", lazy("media_tools", "interactive_drama_edit", "edit"),
+       "【互动式短剧剪辑/门禁关键帧/HTML无字幕对白导出/小红书10MB分发 | Interactive drama gates, closed-GOP IDR & HTML cues】"
        "Interactive short-drama editing core with optional platform distribution adapters. "
        "Universal core (default distribution='general', no 10 MB / Chrome 61 / offline restrictions): "
        "action='analyze_cuts' detects frame-exact shot cuts, interactive gate pairs (gate_at = cut-1, jump_to = cut), "
@@ -491,12 +559,14 @@ expose("prepare_audio_separation_model", lazy("audio_separation", "prepare_audio
         "mirror": {"type": "string", "enum": ["github_release", "hf_mirror", "huggingface"]},
         "force": BOOL})
 expose("process_audio_bgm", lazy("audio_separation", "process_audio_bgm", "audio"),
+       "【人声伴奏特效声分离/区间去BGM/区间抹除人声杂音/无损换配乐回填视频 | Vocal, SFX & BGM stem separation, remove_bgm, remove_vocals & zero-reencode video remux】"
        "Unified cross-platform audio workflow with fast (default UVR-MDX-NET) and high-quality (Bandit-v2 DnR v3 + BS-RoFormer "
        "native Speech/SFX/Music 3-stem, via local CUDA/ROCm/MPS/CPU or free Kaggle GPU) quality tiers. Supports separation "
-       "(mode='separate'), region BGM removal preserving SFX (mode='remove_bgm'), streaming BGM replacement with optional "
+       "(mode='separate'), region BGM removal preserving SFX (mode='remove_bgm'), region vocal removal preserving ambience/SFX/BGM "
+       "with optional zero-reencode video remux (mode='remove_vocals'), streaming BGM replacement with optional "
        "zero-reencode video remux & spatial/acoustic automation (mode='replace_bgm'), fast BGM mixing (mode='mix_bgm'), or "
        "cancelling background jobs (mode='cancel'). Every inference stage runs in an isolated subprocess and releases VRAM/RAM immediately.",
-       {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "replace_bgm", "mix_bgm", "cancel"]},
+       {"mode": {"type": "string", "enum": ["separate", "remove_bgm", "remove_vocals", "replace_bgm", "mix_bgm", "cancel"]},
         "quality": {"type": "string", "enum": ["fast", "high"]},
         "compute_target": {"type": "string", "enum": ["local", "kaggle"]},
         "authorized": BOOL,
@@ -622,10 +692,26 @@ expose("prompt_asset_bindings", lazy("prompt_bindings", "prompt_asset_bindings",
        ["action"])
 
 
+def explain_argument_error(schema, arguments, tool_name=None):
+    """Return None when valid, or an actionable error naming unknown or missing required fields."""
+    label = f" for '{tool_name}'" if tool_name else ""
+    if not isinstance(arguments, dict):
+        return f"Invalid tool arguments{label}: expected a JSON object, got {type(arguments).__name__}"
+    spec = schema.get("inputSchema") or {}
+    props = spec.get("properties") or {}
+    if spec.get("additionalProperties") is False:
+        unknown = sorted(arguments.keys() - props.keys())
+        if unknown:
+            allowed = ", ".join(sorted(props.keys()))
+            return f"Invalid tool arguments{label}: unknown parameter(s) {unknown}. Allowed parameters: [{allowed}]"
+    missing = sorted(set(spec.get("required") or ()) - arguments.keys())
+    if missing:
+        return f"Invalid tool arguments{label}: missing required parameter(s) {missing}"
+    return None
+
+
 def valid_arguments(schema, arguments):
-    spec = schema["inputSchema"]
-    return (isinstance(arguments, dict) and not arguments.keys() - spec["properties"].keys()
-            and not set(spec["required"]) - arguments.keys())
+    return explain_argument_error(schema, arguments) is None
 
 
 def read_batch(operations, stop_on_error=False):
@@ -644,8 +730,11 @@ def read_batch(operations, stop_on_error=False):
                 raise ValueError("Not a batchable read tool")
             handler, schema = TOOLS[name]
             args = operation.get("arguments", {})
-            if operation.keys() - {"tool", "arguments"} or not valid_arguments(schema, args):
-                raise ValueError("Invalid tool arguments")
+            if operation.keys() - {"tool", "arguments"}:
+                raise ValueError(f"Invalid batch operation keys: {sorted(operation.keys() - {'tool', 'arguments'})}")
+            arg_err = explain_argument_error(schema, args, tool_name=name)
+            if arg_err is not None:
+                raise ValueError(arg_err)
             entry.update(ok=True, result=handler(**args))
         except Exception as error:
             entry.update(ok=False, error=str(error))
@@ -673,3 +762,18 @@ expose("read_batch", read_batch,
                                            "arguments": DICT},
            "required": ["tool"], "additionalProperties": False}},
         "stop_on_error": BOOL}, ["operations"])
+
+# Legacy file-based tools superseded by Studio Vault (`studio_audio`, `studio_deliverable`, `studio_search`,
+# `studio_script`) or exposed natively on `studio_server.py` (`prompt_asset_bindings`).
+# Kept 100% callable via `tools/call` for backward compatibility, omitted from `tools/list` to prevent `tool_search` noise.
+LEGACY_HIDDEN_TOOLS = frozenset({
+    "upsert_audio_assets",
+    "find_audio_assets",
+    "episode_cleanup",
+    "series_index",
+    "upsert_series_episode",
+    "series_cleanup",
+    "find_local_assets",
+    "clear_local_asset_index",
+    "prompt_asset_bindings",
+})

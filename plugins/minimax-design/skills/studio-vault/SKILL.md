@@ -7,7 +7,11 @@ description: "原生本地 Studio Vault 素材资产、多对人物/场景关系
 
 本技能只负责**与具体模型无关的本地资产与创作状态治理**（由独立零端口 STDIO 服务 `studio_server.py` 驱动，跨宿主共享 `~/.minimax-design/vault/studio.sqlite3`）。不介入 H3 / Seedance 提示词写法、不执行换装出图、不启动 Colab 算力。
 
-## 1. 宇宙 / 剧本层级与跨窗口状态机（开工必查）
+## 1. 宇宙 / 剧本层级、唯一本地根目录收口与跨窗口状态机（开工必查）
+
+- **本机唯一真源与固定 `root_path` 收口（防云地双库分裂与多目录散落）**：
+  - 在具备「云端临时容器（如 `/home/user`）+ 用户本机环境」的混合宿主中，**所有 Studio Vault 读写与正式文件落盘必须切到用户本机环境执行**（切换环境后先刷新一次 MCP 工具检索目录；若响应中出现 `runtime_host.is_ephemeral_container == true` 警告，说明仍在云端沙箱，立即切回本机，切勿在云端另建空库）。
+  - 落盘任何正式提示词（`.md` + `.assets.json`）、素材或剪辑成片前，先调用 `studio_project(action="resolve_workspace", name=<项目名>, filename=<文件名>, target_kind="prompt"|"asset"|"deliverable")` 锁定该项目在 Vault 中登记的唯一 **`root_path`**：正式稿件与成片统一写入 `root_path`，复用素材统一归入 `<root_path>/assets/`（`studio_asset(action="register", path="https://...", project_id=..., filename=...)` 原生支持将云端 URL 素材一步幂等归档进 `<root_path>/assets/`），**严禁随手丢在每次新建聊天的临时目录、`Downloads` 或隐藏 `workspace` 临时文件夹**。
 
 - **跨窗口未定稿感知**：新开剧本、切换集数或切窗口开工前，先调用 `studio_deliverable(action="pending", window_id=<当前会话ID>)`（或直接读取 `studio_project(action="stats")` / `studio_script(action="overview")` 返回的 `pending_final_sessions`）：
   - 如有未定稿剪辑会话，温和告知候选成片、体积与已挂起次数，询问用户「选定成片并安全清理 / 本次先挂起（`action="defer"`，支持无限次挂起且当前窗口不再打扰）/ 整轮作废」；仅收到用户确认 `preview_id` 与原话后才执行 `finalize_and_clean`。

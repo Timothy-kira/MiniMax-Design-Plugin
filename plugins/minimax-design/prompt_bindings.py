@@ -870,6 +870,19 @@ def bind_prompt_assets(
             advisory_notes = audit_res.get("advisory_notes") or []
         except Exception:
             advisory_notes = []
+    workspace_check: dict[str, Any] = {}
+    try:
+        import asset_vault
+
+        workspace_check = asset_vault.check_deliverable_workspace(
+            prompt_md,
+            project_ref=project_id or project_block.get("project_id") or project_block.get("name"),
+            reference_paths=[a.get("path") for a in normalized],
+            target_kind="prompt",
+        )
+    except Exception:
+        workspace_check = {}
+
     return {
         "status": "bound" if (sync["in_sync"] and not missing_files) else "bound_with_warnings",
         "doc_kind": kind_doc,
@@ -883,6 +896,9 @@ def bind_prompt_assets(
         "asset_count": len(normalized),
         "missing_files": missing_files,
         "sync_check": sync,
+        **({"canonical_project": workspace_check["canonical_project"]} if workspace_check.get("canonical_project") else {}),
+        **({"workspace_warning": workspace_check["workspace_warning"]} if workspace_check.get("workspace_warning") else {}),
+        **({"suggested_canonical_path": workspace_check["suggested_canonical_path"]} if workspace_check.get("suggested_canonical_path") else {}),
         **({"outdated_assets": outdated_assets} if outdated_assets else {}),
         **({"advisory_notes": advisory_notes} if advisory_notes else {}),
         **({"superseded": superseded_results} if superseded_results else {}),
