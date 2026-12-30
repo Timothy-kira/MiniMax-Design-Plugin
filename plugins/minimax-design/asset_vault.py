@@ -1526,9 +1526,51 @@ def studio_asset(action: str, **kw) -> dict[str, Any]:
             conn.execute("UPDATE assets SET lifecycle = ?, updated_at = ? WHERE id = ?", (lifecycle, now_iso(), aid))
             return {"asset": _asset_view(conn, aid)}
     if action == "lineage":
+        raw_ref = _text(kw.get("asset") or kw.get("version_id") or kw.get("path"), "asset")
+        depth = int(kw.get("depth") or 6)
         with connect() as conn:
-            vid = resolve_version(conn, _text(kw.get("asset") or kw.get("version_id"), "asset"))
-            return lineage(conn, vid, depth=kw.get("depth") or 6)
+            vid = None
+            target_path: Path | None = None
+            p_cand = Path(raw_ref).expanduser()
+            if p_cand.is_absolute():
+                target_path = p_cand.resolve() if p_cand.exists() else p_cand
+                row_p = conn.execute(
+                    "SELECT id FROM asset_versions WHERE path_norm = ? ORDER BY version_no DESC LIMIT 1",
+                    (path_key(target_path),),
+                ).fetchone()
+                if row_p:
+                    vid = row_p[0]
+            else:
+                try:
+                    vid = resolve_version(conn, raw_ref)
+                    vrow = conn.execute("SELECT path FROM asset_versions WHERE id = ?", (vid,)).fetchone()
+                    if vrow and vrow[0]:
+                        target_path = Path(vrow[0])
+                except ValueError:
+                    vid = None
+
+            out_lin: dict[str, Any] = (
+                lineage(conn, vid, depth=depth)
+                if vid is not None
+                else {"version_id": None, "ancestors": [], "descendants": []}
+            )
+            if vid is not None:
+                p_row = conn.execute("SELECT provenance_json FROM asset_versions WHERE id = ?", (vid,)).fetchone()
+                if p_row and p_row[0]:
+                    saved_prov = _loads(p_row[0], {})
+                    if isinstance(saved_prov, dict) and saved_prov.get("source_lineage"):
+                        out_lin["source_lineage"] = saved_prov["source_lineage"]
+
+            if target_path is not None and "source_lineage" not in out_lin:
+                try:
+                    import studio_deliverables
+
+                    traced = studio_deliverables.resolve_deliverable_ancestry(conn, [target_path])
+                    if traced.get("tracked"):
+                        out_lin["source_lineage"] = traced
+                except Exception:
+                    pass
+            return out_lin
     if action == "origins":
         with connect() as conn:
             clauses, params = ["a.asset_tier = 'origin'", "a.lifecycle = 'active'"], []

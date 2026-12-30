@@ -3,13 +3,15 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.9.1）
+## 更新日志（0.9.2）
+
+- **多代「源片的源片」剪辑血缘全自动捕获与入库（`studio_deliverable(action="lineage")` / `studio_asset(action="lineage")`）**：剪辑、拼接、烧字幕、去/混配乐全链路自动预嵌入上游祖先链（含原始母片帧区间），定稿时自动保护未入库的原始母片并挂入 Studio Vault `lineage_edges` 血缘图；即便中间过程片被安全清理，仍可随时一键追溯到全部祖父级源片与更上游设定图。
 
 - **零波形图结构化声音感知 `inspect_edit_audio`、零配置加速 Whisper、VLM 画面检视与分镜切点持久化复用**：新增 `inspect_edit_audio`（内置 Silero VAD ONNX + 10ms 多频段分析，`<0.15s` 直出人声起止、`breath_or_mouth` 气口、`transient_sfx` 动作声及对齐过零点与帧边界的静音下刀帧 `best_cut_frame`，0 张波形图）；`extract_edit_dialogue` 免传 `model`/`cache` 路径，自动启用 VAD 防静音幻觉、跨平台自适应 CUDA `float16` / Apple Silicon / 多物理核 CPU `int8` 与温热模型缓存，支持直出 `.srt`/`.ass`；`inspect_edit_media` 输出固定 `≤1536×1152` 大字号 `.jpg` 故事板并按视频内容指纹自动持久化 `cut_frames` 与 `shots`（支持 `save_cuts=True` 固化精修切点、`probe_edit_media` 直读 `cached_shots`、`assemble_edit_video` 直接按 `shot`/`shots` 镜号剪辑复用）。
 - **全平台防画质衰减合片（`SCHEMA = 6`）、原生平滑动态黑边 `letterbox` 与双语字幕光学居中**：`assemble_edit_video` 默认保留同步原声（含 `freeze_frame` 定格、`audio_events` 混音、`duck_db` 自动压低与 `letterbox` 单次平滑推入退出上下黑边+零缩放画面移位）与异分辨率 `fit="auto"`，支持混合编码 GOP Smart-Cut 零损直拷、最高码率母片画质保护、嵌套预览配方自动展平与单段缓存秒级复用；全平台校准改为 55% 画质优先选路；烧录双语 ASS 字幕自动对句末全角标点做透明光学居中补偿，上下中英墨迹中心对齐 `< 1–2px`。
 - **区间分离与无配乐段 100% 原声直通保护、区间去人声 `remove_vocals`、沙箱独立自举 `edit_cli.py` 与统一工作区守卫**：`process_audio_bgm` 双档默认零未经授权人声增益，支持 `[start, end]` 回拼与无配乐/静音区间 100% 原声直通（`preserve_clean_intervals=true`），新增 `mode="remove_vocals"`；`edit_cli.py` 在豆包 ZIP `<技能目录>` / 沙箱内免插件根目录即可独立执行 `probe`/`audio`/`transcribe`/`inspect`/`assemble`；核心工具配备中英双语检索词并支持常驻热重载、`https://` 单次缓存与项目固定 `root_path` 守卫。
 
-> 查看 0.8.4、0.8.3、0.8.2、0.8.1、0.7.0、0.6.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.9.1、0.9.0、0.8.4、0.8.3、0.8.2、0.8.1、0.7.0、0.6.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 

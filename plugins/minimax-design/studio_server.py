@@ -417,14 +417,19 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
             "name": "studio_deliverable",
             "description": (
                 "Seamless Git-like lightweight edit ledger (100% compatible with edit-project.json & "
-                "align_edit_timeline), final deliverable binding (single or multi-final), unlimited repeatable "
-                "defer/snooze across windows, and 4-gate safe cleanup protecting all shared origin/BGM/SFX assets."
+                "align_edit_timeline), automatic multi-generation root source ('源片的源片') lineage tracking, "
+                "final deliverable binding (single or multi-final), unlimited repeatable "
+                "defer/snooze across windows, and 4-gate safe cleanup protecting all shared origin/root/BGM/SFX assets."
             ),
             "inputSchema": _obj({
                 "action": {"type": "string", "enum": ["start_session", "import_edit_project", "record_commit", "log",
                                                       "diff", "export_recipe", "pending", "defer", "preview_finalize",
-                                                      "finalize_and_clean", "abandon_and_clean", "list_finals"]},
+                                                      "finalize_and_clean", "abandon_and_clean", "list_finals",
+                                                      "lineage"]},
                 "session_id": {"type": "string"},
+                "deliverable_id": {"type": "string"},
+                "path": {"type": "string"},
+                "depth": {"type": "integer"},
                 "work_dir": {"type": "string"},
                 "project_path": {"type": "string"},
                 "script_id": {"type": "string"},

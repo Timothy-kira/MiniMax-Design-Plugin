@@ -2,6 +2,15 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 多代「源片的源片」剪辑血缘全自动穿透、原片防误删保护与 Studio Vault 血缘挂接（0.9.2）
+
+- **剪辑全链路内容指纹级多代血缘自动记录与上游预嵌入（`media_input.py` / `fast_media.py` / `burn_subtitles.py` / `separate_audio.py` / `cloud_cinematic_sep.py`）**：
+  - `assemble_edit_video`、`concat_edit_videos`、`export_edit_subtitles`、`remux-audio` 与 `process_audio_bgm` 每次产出音视频文件时，自动按「内容指纹 + 规范路径」双索引写入血缘回执（精确保留父片段截取区间 `start_frame..end_frame` 与倍速），并**即时预嵌入全部上游祖先链**（例如 `角色设定图/垫图 → 原始母片 A/B → 黑边剪辑中间片 M1 → 烧字幕中间片 M2 → 混配乐成片 Final`），每次工具调用直接在 `source_lineage.root_sources` 返回最底层的“源片的源片”。
+- **成片账本与 Studio Vault `lineage_edges` 自动收编挂接 + 中间片清理后永久溯源（`studio_deliverables.py` / `asset_vault.py` / `studio_server.py`）**：
+  - `studio_deliverable(action="record_commit"|"finalize_and_clean")` 自动向上穿透找出全部底层原始母片（“源片的源片”），自动标记为 `shared_origin` 受保护源，确保定稿清理 `M1`/`M2` 等临时中间片时 **100% 不误删底层原片**；
+  - `finalize_and_clean` 定稿时自动将尚未入库的底层原始母片原地零拷贝补登记为 `origin` 资产，写入 Studio Vault `lineage_edges` 多级血缘边，并自动串联原片在 Vault 中已有的更上游父资产（如角色母设定图、尾帧衔接垫图、上一段视频）；
+  - 新增 `studio_deliverable(action="lineage", path=... | deliverable_id=... | session_id=...)`，并增强 `studio_asset(action="lineage", asset=<ID或本地路径>)`——**即便中间过程片已被清理删除**，仍可随时一键查回全部祖父级源片、截取帧区间与多代血缘树。
+
 ## 区间音频分离 100% 原声直通、原生单次平滑遮幅动画 `letterbox` 与视频分镜 Cut 点跨会话持久化复用（0.9.1）
 
 - **区间音频分离回拼修复与无配乐/静音段 100% 原声自动直通保护（`audio_separation.py` / `separate_audio.py` / `cloud_cinematic_sep.py`）**：

@@ -54,4 +54,4 @@ description: 视觉无损高画质本地工程剪辑（零波形图纯结构化�
 
 - **开放剪辑音频库**：用 `studio_audio(action="search"|"register"|"import_folder", audio_role="sfx"|"bgm"|"ambience"|"voiceprint", ...)` 检索与归档音效、完整无损 BGM 与声纹（默认 `origin` 保护，绝不与 `audio-separation` 临时分轨混放）。
 - **互动式短剧**：默认 `distribution="general"`（无字幕母带、`analyze_cuts` 门禁切点与声尾核查、`export_cues` HTML `LINES` JSON、`encode_media` 闭 GOP 门禁关键帧锁准）；仅发布小红书小工具时传 `distribution="xiaohongshu_minitool"` 启用 `< 10 MB` 优化与审计（详见 [互动式短剧指南](references/interactive-drama.md)）。
-- **跨窗口成片账本与定稿清理**：工程切换或收尾时用 `studio_deliverable(action="pending"|"record_commit"|"defer"|"preview_finalize"|"finalize_and_clean")` 管理版本链与安全回收中间废稿。
+- **跨窗口成片账本、多代「源片的源片」全自动血缘挂接与定稿清理**：`assemble_edit_video`、`concat_edit_videos`、`export_edit_subtitles` 与 `process_audio_bgm` 每步自动持久化内容指纹级上游血缘（预嵌入上游祖先链）；工程切换或收尾时用 `studio_deliverable(action="pending"|"record_commit"|"lineage"|"defer"|"preview_finalize"|"finalize_and_clean")` 管理版本链——定稿时自动把跨多轮中间片追溯到的**最底层原始母片（“源片的源片”及精确帧区间）**补登记为受保护 `origin` 并写入 Studio Vault `lineage_edges`（即便中间过程片被安全清理，随时调 `studio_deliverable(action="lineage", ...)` 或 `studio_asset(action="lineage", asset=...)` 仍可完整查回全部祖父级源片与更上游设定图血缘）。

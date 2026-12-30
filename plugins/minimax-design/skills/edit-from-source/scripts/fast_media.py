@@ -44,8 +44,10 @@ from media_input import (
     effective_resource_mode,
     polite_threads,
     prune_edit_cache,
+    record_media_provenance,
     resolve_media_input,
     subprocess_priority_kwargs,
+    trace_media_provenance,
     wrap_polite_command,
 )
 
@@ -1987,6 +1989,12 @@ def concat(args):
         route_id="stream_copy" if reencoded_count == 0 else used_encoder,
         stream_copied=(reencoded_count == 0), color_tags=anchor_color,
     )
+    record_media_provenance(
+        target,
+        operation="concat_edit_videos",
+        parents=[{"path": str(c["source"]), "role": "video_clip"} for c in clips],
+    )
+    lin = trace_media_provenance(target)
     return {
         "output": str(target),
         "mode": mode,
@@ -2003,6 +2011,17 @@ def concat(args):
         "input_total_bytes": sum(c["size_bytes"] for c in clips),
         "clips": per_clip_reports,
         "quality_report": qrep,
+        **(
+            {
+                "source_lineage": {
+                    "max_generation_depth": lin["max_generation_depth"],
+                    "root_sources": lin["root_sources"],
+                    "intermediate_sources": lin["intermediate_sources"],
+                }
+            }
+            if lin.get("tracked")
+            else {}
+        ),
     }
 
 
@@ -3590,7 +3609,7 @@ def assemble(args):
         color_tags=color,
         smart_cut_copied_ratio=(smart_cut_info["copied_ratio"] if smart_cut_info else None),
     )
-    return {
+    out_rep = {
         "output": str(target),
         "pipeline": pipeline_name,
         "codec": smart_cut_info["codec"] if smart_cut_info else route.codec_family,
@@ -3629,6 +3648,36 @@ def assemble(args):
         "calibration": calibration,
         "quality_report": qrep,
     }
+    prov_parents = [
+        {
+            "path": str(c["source"]),
+            "role": "video_clip",
+            "start_frame": int(c["start_frame"]),
+            "end_frame": int(c["end_frame"]),
+            **({"speed": round(float(c["speed"]), 4)} if abs(float(c["speed"]) - 1.0) > 1e-4 else {}),
+        }
+        for c in clips
+    ]
+    if audio_path is not None:
+        prov_parents.append({"path": str(audio_path), "role": "external_audio"})
+    for ev in audio_events or []:
+        if isinstance(ev, dict) and ev.get("source"):
+            try:
+                ev_p = resolve_media_input(ev["source"], base_dir=plan_path.parent)
+                prov_parents.append({"path": str(ev_p), "role": "audio_event"})
+            except Exception:
+                pass
+    if ass_path is not None:
+        prov_parents.append({"path": str(ass_path), "role": "subtitles"})
+    record_media_provenance(target, operation="assemble_edit_video", parents=prov_parents)
+    lin = trace_media_provenance(target)
+    if lin.get("tracked"):
+        out_rep["source_lineage"] = {
+            "max_generation_depth": lin["max_generation_depth"],
+            "root_sources": lin["root_sources"],
+            "intermediate_sources": lin["intermediate_sources"],
+        }
+    return out_rep
 
 
 def remux(args):
@@ -3676,6 +3725,14 @@ def remux(args):
             ]
         )
         ready.replace(target)
+    record_media_provenance(
+        target,
+        operation="remux_audio",
+        parents=[
+            {"path": str(sources[0]), "role": "video_source"},
+            {"path": str(sources[1]), "role": "audio_source"},
+        ],
+    )
     return {"output": str(target), "video": "stream copy", "audio": "aac"}
 
 

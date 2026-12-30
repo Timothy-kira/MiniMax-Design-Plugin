@@ -29,7 +29,7 @@ description: "原生本地 Studio Vault 素材资产、多对人物/场景关系
   - `origin`：受保护原始母设定 / 空景母版 / 无损原音（**默认只读保护，严禁覆盖，定稿清理 100% 保留**）；
   - `variant`：换装、打码、重光、局部微调等派生版本，登记时必须填 `parents=[母版 asset_id/version_id]` 保留完整血缘（`lineage`）；
   - `working`：过程稿、白模、临时分镜参考；
-  - `output`：已验收的阶段产出或成片。
+  - `output`：已验收的阶段产出或成片（通过本地剪辑管线与 `studio_deliverable` 定稿时，底层自动跨多代中间片向上穿透追溯全部「源片的源片」原始母片与上游设定图，自动补齐 `origin` 保护与 `lineage_edges` 血缘边；随时调用 `studio_asset(action="lineage", asset=<ID或本地路径>)` 或 `studio_deliverable(action="lineage", ...)` 即可获取完整多代血缘树）。
 - **`kind` × `category` × `reuse_scope`**：自由区分 `image`/`video`/`audio`/`document`、角色设定/场景空景/道具/风格包等分类，以及 `global` / `universe` / `script_only` 复用范围。
 - **存储策略**：默认原地零拷贝 `storage="reference"`（仅记路径与哈希）；重要母版需要留底快照时传 `storage="snapshot"` 自动走跨平台 CoW / 硬链接（APFS `clonefile` / Linux `FICLONE` / NTFS `os.link`）。
 - **防误删与批量看图**：废弃或删除前必须先调 `studio_asset(action="usage", asset=...)` 核对跨剧本引用；一次肉眼核对多张图直接用 `studio_asset(action="pack", assets=[...], output=...)` 生成单张编号联络表。

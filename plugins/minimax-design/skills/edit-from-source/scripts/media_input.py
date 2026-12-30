@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -381,3 +382,323 @@ def resolve_media_input(
             raise ValueError(f"{label} file not found: {path}")
         return path.resolve()
     return path.resolve()
+
+
+# --------------------------------------------------------------------------------------------------
+# Universal Multi-Generation Media Provenance ("源片的源片" -> 中间片 -> 成片)
+# --------------------------------------------------------------------------------------------------
+
+def _norm_path_key(path: str | Path) -> str:
+    try:
+        p = Path(path).expanduser().resolve()
+    except OSError:
+        p = Path(path).expanduser()
+    return os.path.normcase(str(p))
+
+
+def fast_content_id(path: str | Path) -> str | None:
+    """Fast (<0.5ms) content fingerprint (size + head/mid/tail 256KB SHA-256) surviving renames/copies."""
+    p = Path(path)
+    try:
+        st = p.stat()
+        size = int(st.st_size)
+        if size <= 0:
+            return None
+        chunk = 262144
+        h = hashlib.sha256()
+        h.update(f"cid-v1|{size}|".encode("utf-8"))
+        with p.open("rb") as fh:
+            if size <= chunk * 3:
+                h.update(fh.read())
+            else:
+                h.update(fh.read(chunk))
+                fh.seek(max(0, (size // 2) - (chunk // 2)))
+                h.update(fh.read(chunk))
+                fh.seek(max(0, size - chunk))
+                h.update(fh.read(chunk))
+        return h.hexdigest()[:28]
+    except OSError:
+        return None
+
+
+def _provenance_dir() -> Path:
+    return edit_cache_subdir("provenance")
+
+
+def _prov_by_cid_file(cid: str) -> Path:
+    return _provenance_dir() / f"cid-{cid}.json"
+
+
+def _prov_by_path_file(path_key: str) -> Path:
+    digest = hashlib.sha256(path_key.encode("utf-8")).hexdigest()[:28]
+    return _provenance_dir() / f"path-{digest}.json"
+
+
+def load_media_provenance(target: str | Path) -> dict | None:
+    """Load recorded provenance receipt for `target` by live content_id first, then by normalized path."""
+    p = Path(target).expanduser()
+    if p.is_file():
+        cid = fast_content_id(p)
+        if cid:
+            cf = _prov_by_cid_file(cid)
+            if cf.is_file():
+                try:
+                    doc = json.loads(cf.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and doc.get("schema") == 1:
+                        return doc
+                except Exception:
+                    pass
+    pf = _prov_by_path_file(_norm_path_key(p))
+    if pf.is_file():
+        try:
+            doc = json.loads(pf.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("schema") == 1:
+                if p.is_file():
+                    # Guard against an overwritten path whose content changed without provenance update
+                    cur_cid = fast_content_id(p)
+                    if doc.get("output_content_id") and cur_cid and doc["output_content_id"] != cur_cid:
+                        return None
+                return doc
+        except Exception:
+            pass
+    return None
+
+
+def record_media_provenance(
+    output_path: str | Path,
+    *,
+    operation: str,
+    parents: list[dict],
+    extra: dict | None = None,
+) -> dict | None:
+    """Persist multi-hop provenance for a generated/edited media file, eagerly embedding upstream ancestors.
+
+    Eager embedding guarantees that even if intermediate files (M1, M2) are later deleted during cleanup,
+    the final deliverable still retains its complete chain back to every root master ("源片的源片").
+    """
+    try:
+        out_p = Path(output_path).expanduser().resolve()
+        if not out_p.is_file():
+            return None
+        out_st = out_p.stat()
+        out_cid = fast_content_id(out_p)
+        out_pk = _norm_path_key(out_p)
+
+        norm_parents: list[dict] = []
+        embedded_upstream: dict[str, dict] = {}
+        seen_parent_keys: set[tuple] = set()
+
+        for raw in parents or []:
+            if not isinstance(raw, dict) or not raw.get("path"):
+                continue
+            pp = Path(str(raw["path"])).expanduser()
+            try:
+                pp_res = pp.resolve()
+            except OSError:
+                pp_res = pp
+            p_pk = _norm_path_key(pp_res)
+            if p_pk == out_pk:
+                continue
+            p_cid = fast_content_id(pp_res) if pp_res.is_file() else raw.get("content_id")
+            p_size = pp_res.stat().st_size if pp_res.is_file() else raw.get("size_bytes")
+            role = str(raw.get("role") or "source")
+            dedupe_k = (p_pk, role, raw.get("start_frame"), raw.get("end_frame"), raw.get("start_s"), raw.get("end_s"))
+            if dedupe_k in seen_parent_keys:
+                continue
+            seen_parent_keys.add(dedupe_k)
+
+            entry: dict = {
+                "path": str(pp_res),
+                "role": role,
+                "content_id": p_cid,
+                "size_bytes": p_size,
+            }
+            for opt_k in ("start_frame", "end_frame", "start_s", "end_s", "speed", "note"):
+                if raw.get(opt_k) is not None:
+                    entry[opt_k] = raw[opt_k]
+
+            up_doc = load_media_provenance(pp_res)
+            if up_doc is not None:
+                entry["derived_by"] = up_doc.get("operation")
+                up_key = p_cid or p_pk
+                embedded_upstream[up_key] = {
+                    "output_path": up_doc.get("output_path") or str(pp_res),
+                    "output_content_id": up_doc.get("output_content_id") or p_cid,
+                    "operation": up_doc.get("operation"),
+                    "parents": up_doc.get("parents") or [],
+                }
+                for k_emb, v_emb in (up_doc.get("embedded_upstream") or {}).items():
+                    if len(embedded_upstream) < 64:
+                        embedded_upstream.setdefault(k_emb, v_emb)
+            norm_parents.append(entry)
+
+        if not norm_parents:
+            return None
+
+        doc = {
+            "schema": 1,
+            "output_path": str(out_p),
+            "output_content_id": out_cid,
+            "output_size_bytes": int(out_st.st_size),
+            "output_mtime_ns": int(out_st.st_mtime_ns),
+            "operation": operation,
+            "parents": norm_parents,
+            "embedded_upstream": embedded_upstream,
+            "recorded_at": round(time.time(), 3),
+            **({"extra": extra} if extra else {}),
+        }
+        payload = json.dumps(doc, ensure_ascii=False)
+        targets = [_prov_by_path_file(out_pk)]
+        if out_cid:
+            targets.append(_prov_by_cid_file(out_cid))
+        for tf in targets:
+            tmp_f = tf.with_name(f".{tf.name}.{os.getpid()}.tmp")
+            try:
+                tmp_f.write_text(payload, encoding="utf-8")
+                os.replace(tmp_f, tf)
+            finally:
+                if tmp_f.exists():
+                    tmp_f.unlink(missing_ok=True)
+        return doc
+    except Exception:
+        return None
+
+
+def trace_media_provenance(target: str | Path, *, max_depth: int = 12) -> dict:
+    """Recursively resolve direct sources, intermediate derived media, and true root masters ('源片的源片')."""
+    p = Path(target).expanduser()
+    try:
+        p_res = p.resolve()
+    except OSError:
+        p_res = p
+    root_doc = load_media_provenance(p_res)
+    if root_doc is None:
+        return {
+            "target": str(p_res),
+            "tracked": False,
+            "direct_sources": [],
+            "intermediate_sources": [],
+            "root_sources": [],
+            "edges": [],
+            "max_generation_depth": 0,
+        }
+
+    embedded_Pool: dict[str, dict] = dict(root_doc.get("embedded_upstream") or {})
+    edges: list[dict] = []
+    direct_sources: list[dict] = []
+    intermediate_map: dict[str, dict] = {}
+    root_map: dict[str, dict] = {}
+    visited_nodes: set[str] = {_norm_path_key(p_res)}
+    if root_doc.get("output_content_id"):
+        visited_nodes.add(str(root_doc["output_content_id"]))
+    max_gen = 0
+
+    def _lookup_node_doc(node_path: str, node_cid: str | None) -> dict | None:
+        live = load_media_provenance(node_path)
+        if live is not None:
+            for k_e, v_e in (live.get("embedded_upstream") or {}).items():
+                embedded_Pool.setdefault(k_e, v_e)
+            return live
+        if node_cid and node_cid in embedded_Pool:
+            return embedded_Pool[node_cid]
+        pk = _norm_path_key(node_path)
+        if pk in embedded_Pool:
+            return embedded_Pool[pk]
+        if node_cid:
+            cf = _prov_by_cid_file(node_cid)
+            if cf.is_file():
+                try:
+                    return json.loads(cf.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        pf = _prov_by_path_file(pk)
+        if pf.is_file():
+            try:
+                return json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return None
+
+    def _walk(child_path: str, doc: dict, level: int) -> None:
+        nonlocal max_gen
+        if level > max_depth:
+            return
+        max_gen = max(max_gen, level)
+        op = str(doc.get("operation") or "edit")
+        for par in doc.get("parents") or []:
+            par_path = str(par["path"])
+            par_cid = par.get("content_id")
+            par_pk = _norm_path_key(par_path)
+            node_id = str(par_cid or par_pk)
+            exists = Path(par_path).is_file()
+            role = str(par.get("role") or "source")
+
+            interval = {}
+            for k_int in ("start_frame", "end_frame", "start_s", "end_s", "speed"):
+                if par.get(k_int) is not None:
+                    interval[k_int] = par[k_int]
+
+            edge = {
+                "level": level,
+                "child_path": child_path,
+                "parent_path": par_path,
+                "parent_content_id": par_cid,
+                "operation": op,
+                "role": role,
+                "exists": exists,
+                **interval,
+            }
+            edges.append(edge)
+
+            if level == 1:
+                direct_sources.append({
+                    "path": par_path,
+                    "role": role,
+                    "content_id": par_cid,
+                    "exists": exists,
+                    **interval,
+                })
+
+            up_doc = None if node_id in visited_nodes else _lookup_node_doc(par_path, par_cid)
+            if up_doc is not None and (up_doc.get("parents") or []):
+                visited_nodes.add(node_id)
+                visited_nodes.add(par_pk)
+                inter_rec = intermediate_map.setdefault(par_pk, {
+                    "path": par_path,
+                    "content_id": par_cid,
+                    "operation": up_doc.get("operation"),
+                    "level": level,
+                    "exists": exists,
+                })
+                inter_rec["level"] = min(int(inter_rec["level"]), level)
+                _walk(par_path, up_doc, level + 1)
+            else:
+                r_rec = root_map.setdefault(par_pk, {
+                    "path": par_path,
+                    "content_id": par_cid,
+                    "size_bytes": par.get("size_bytes"),
+                    "exists": exists,
+                    "roles": [],
+                    "min_level": level,
+                    "max_level": level,
+                    "intervals": [],
+                })
+                if role not in r_rec["roles"]:
+                    r_rec["roles"].append(role)
+                r_rec["min_level"] = min(int(r_rec["min_level"]), level)
+                r_rec["max_level"] = max(int(r_rec["max_level"]), level)
+                if interval and interval not in r_rec["intervals"] and len(r_rec["intervals"]) < 32:
+                    r_rec["intervals"].append(interval)
+
+    _walk(str(p_res), root_doc, 1)
+    return {
+        "target": str(p_res),
+        "target_content_id": root_doc.get("output_content_id"),
+        "operation": root_doc.get("operation"),
+        "tracked": True,
+        "max_generation_depth": max_gen,
+        "direct_sources": direct_sources,
+        "intermediate_sources": list(intermediate_map.values()),
+        "root_sources": list(root_map.values()),
+        "edges": edges,
+    }

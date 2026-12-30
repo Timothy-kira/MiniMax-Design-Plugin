@@ -11,6 +11,8 @@ import shutil
 import struct
 import tempfile
 
+from media_input import record_media_provenance, trace_media_provenance
+
 from media_acceleration import (
     CODECS,
     DEFAULT_CODEC,
@@ -358,6 +360,14 @@ def burn(args):
                     src_bps, target, quality_mode=quality_mode, encoder=route.name, route_id=route.id,
                     calibration=calibration, color_tags=color,
                 )
+                prov_parents = [
+                    {"path": str(source), "role": "video_source"},
+                    {"path": str(subtitles), "role": "subtitles"},
+                ]
+                if icon is not None and icon.get("path"):
+                    prov_parents.append({"path": str(icon["path"]), "role": "music_icon"})
+                record_media_provenance(target, operation="burn_subtitles", parents=prov_parents)
+                lin = trace_media_provenance(target)
                 return {
                     "output": str(target),
                     "encoder": route.name,
@@ -367,6 +377,17 @@ def burn(args):
                     "attempts": attempts,
                     "calibration": calibration,
                     "quality_report": qrep,
+                    **(
+                        {
+                            "source_lineage": {
+                                "max_generation_depth": lin["max_generation_depth"],
+                                "root_sources": lin["root_sources"],
+                                "intermediate_sources": lin["intermediate_sources"],
+                            }
+                        }
+                        if lin.get("tracked")
+                        else {}
+                    ),
                     **({"music_icon": icon} if icon is not None else {}),
                     **provenance,
                 }

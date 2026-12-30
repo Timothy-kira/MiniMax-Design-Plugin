@@ -580,6 +580,136 @@ class CanonicalWorkspaceAndReloadTests(unittest.TestCase):
             str(Path(bound["suggested_canonical_path"]).resolve()).startswith(str(proj_root.resolve()))
         )
 
+    def test_multi_generation_root_source_lineage_survives_intermediate_cleanup(self):
+        import asset_vault
+        import audio_separation
+        import studio_deliverables
+
+        work_dir = self.base / "ep01_work"
+        tmp_sub = work_dir / ".mmd_tmp"
+        tmp_sub.mkdir(parents=True)
+
+        # Gen 0: Upstream character portrait anchor in Studio Vault -> Master A ("源片的源片 A") + raw Master B ("源片的源片 B")
+        portrait = self.base / "hero_portrait.png"
+        Image.new("RGB", (64, 64), (200, 140, 100)).save(portrait)
+        reg_port = asset_vault.studio_asset(action="register", path=str(portrait), asset_tier="origin", title="HeroPortrait")
+
+        master_a = work_dir / "master_scene1_orig.mp4"
+        master_b = work_dir / "master_scene2_orig.mp4"
+        _make_test_clip(master_a, width=320, height=180, fps=24, frames=24, codec="libx264",
+                        color_fn=lambda a, i: a.__setitem__(slice(None), (200, 50, 50)), freq_hz=440.0, sr=48000)
+        _make_test_clip(master_b, width=320, height=180, fps=24, frames=24, codec="libx264",
+                        color_fn=lambda a, i: a.__setitem__(slice(None), (50, 120, 210)), freq_hz=550.0, sr=48000)
+        reg_ma = asset_vault.studio_asset(
+            action="register",
+            path=str(master_a),
+            asset_tier="origin",
+            title="MasterScene1",
+            parents=[reg_port["id"]],
+        )
+
+        # Gen 1 ("中间源片 M1"): assemble cut from Master A [0..12] + Master B [6..18] with static letterbox
+        m1_cut = tmp_sub / "m1_letterbox_cut.mp4"
+        rep_m1 = media_tools.assemble_edit_video(
+            output=str(m1_cut),
+            clips=[
+                {"source": str(master_a), "start_frame": 0, "end_frame": 12},
+                {"source": str(master_b), "start_frame": 6, "end_frame": 18},
+            ],
+            letterbox=16,
+            encoder="libx264",
+        )
+        self.assertIn("source_lineage", rep_m1)
+
+        # Gen 2 ("中间源片 M2"): burn ASS subtitles onto M1
+        ass_p = work_dir / "ep01.ass"
+        ass_p.write_text(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n"
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+            "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+            "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Arial,40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:00.80,Default,,0,0,0,,Hello!\n",
+            encoding="utf-8",
+        )
+        m2_sub = tmp_sub / "m2_subtitled.mp4"
+        rep_m2 = media_tools.export_subtitles(
+            source=str(m1_cut),
+            ass=str(ass_p),
+            output=str(m2_sub),
+            user_request="加字幕",
+            encoder="libx264",
+        )
+        self.assertEqual(rep_m2["source_lineage"]["max_generation_depth"], 2)
+
+        # Gen 3 ("最终成片 Final"): mix BGM onto M2 via process_audio_bgm(mode='mix_bgm')
+        bgm_wav = self.base / "score_bgm.wav"
+        _write_sine_wav(bgm_wav, freq_hz=261.6, duration_s=1.5, sr=48000, amp=0.2)
+        final_mp4 = work_dir / "ep01_final.mp4"
+        audio_separation.process_audio_bgm(
+            mode="mix_bgm",
+            source=str(m2_sub),
+            new_bgm_path=str(bgm_wav),
+            output_video=str(final_mp4),
+            bgm_gain_db=-12.0,
+        )
+
+        # Record commit, finalize, and DELETE intermediates M1 & M2!
+        sess_id = studio_deliverables.studio_deliverable("start_session", work_dir=str(work_dir), title="EP01")["session"]["id"]
+        cmt = studio_deliverables.studio_deliverable(
+            "record_commit",
+            session_id=sess_id,
+            message="Cut + subtitles + BGM",
+            output_path=str(final_mp4),
+            intermediates=[str(m1_cut), str(m2_sub)],
+        )
+        self.assertEqual(cmt["source_lineage"]["max_generation_depth"], 3)
+
+        prev = studio_deliverables.studio_deliverable(
+            "preview_finalize",
+            session_id=sess_id,
+            finals=[str(final_mp4)],
+            policy="final_and_ledger_only",
+        )
+        fin = studio_deliverables.studio_deliverable(
+            "finalize_and_clean",
+            session_id=sess_id,
+            finals=[str(final_mp4)],
+            preview_id=prev["preview_id"],
+            user_request="确认定稿并清理中间稿",
+            policy="final_and_ledger_only",
+        )
+
+        # Intermediates M1 & M2 are deleted, while root masters ("源片的源片") Master A & Master B are protected!
+        self.assertFalse(m1_cut.exists())
+        self.assertFalse(m2_sub.exists())
+        self.assertTrue(master_a.is_file())
+        self.assertTrue(master_b.is_file())
+
+        final_asset_id = fin["finals"][0]["asset_id"]
+        dlv_id = fin["finals"][0]["deliverable_id"]
+
+        # Query version management AFTER intermediate deletion via BOTH studio_deliverable & studio_asset:
+        dlv_lin = studio_deliverables.studio_deliverable("lineage", deliverable_id=dlv_id)
+        root_paths = {Path(r["path"]).resolve() for r in dlv_lin["source_lineage"]["root_sources"]}
+        self.assertIn(master_a.resolve(), root_paths)
+        self.assertIn(master_b.resolve(), root_paths)
+        self.assertIn(bgm_wav.resolve(), root_paths)
+        self.assertIn(ass_p.resolve(), root_paths)
+
+        # Verify exact frame intervals on root sources survived 3 generations + deletion of M1 & M2!
+        mb_entry = next(r for r in dlv_lin["source_lineage"]["root_sources"] if Path(r["path"]).resolve() == master_b.resolve())
+        self.assertIn({"start_frame": 6, "end_frame": 18}, mb_entry["intervals"])
+
+        # Verify Studio Vault `lineage_edges` walks from Final -> Master A & auto-registered Master B -> Gen-0 Portrait Anchor!
+        vault_lin = asset_vault.studio_asset(action="lineage", asset=final_asset_id, depth=6)
+        anc_asset_ids = {a["asset_id"] for a in vault_lin["ancestors"]}
+        anc_paths = {Path(a["path"]).resolve() for a in vault_lin["ancestors"] if a.get("path")}
+        self.assertIn(reg_ma["id"], anc_asset_ids)
+        self.assertIn(reg_port["id"], anc_asset_ids)  # Gen-0 "源片的源片的源片" (character portrait)!
+        self.assertIn(master_b.resolve(), anc_paths)  # Auto-captured & registered as origin!
+
 
 class NativeAudioQualityAndOpticalSubtitleTests(unittest.TestCase):
     def setUp(self):

@@ -2529,6 +2529,22 @@ def cmd_process(args: argparse.Namespace) -> dict:
             elapsed = round(time.perf_counter() - t_start, 3)
             result["elapsed_seconds"] = elapsed
             result["peak_rss_mb"] = tracker.peak_rss_mb()
+            try:
+                edit_scripts = Path(__file__).resolve().parents[2] / "edit-from-source" / "scripts"
+                if str(edit_scripts) not in sys.path:
+                    sys.path.insert(0, str(edit_scripts))
+                from media_input import record_media_provenance
+
+                prov_parents = [{"path": str(source), "role": "audio_video_source"}]
+                if spec.get("clean_audio") and Path(spec["clean_audio"]).is_file() and Path(spec["clean_audio"]).resolve() != source:
+                    prov_parents.append({"path": str(Path(spec["clean_audio"]).resolve()), "role": "clean_audio"})
+                if spec.get("new_bgm_path") and Path(spec["new_bgm_path"]).is_file():
+                    prov_parents.append({"path": str(Path(spec["new_bgm_path"]).resolve()), "role": "bgm"})
+                for out_p_str in (result.get("outputs") or {}).values():
+                    if isinstance(out_p_str, str) and Path(out_p_str).is_file():
+                        record_media_provenance(out_p_str, operation=f"process_audio_bgm:{mode}", parents=prov_parents)
+            except Exception:
+                pass
             tracker.emit("completed", 1, 1)
             return result
     finally:

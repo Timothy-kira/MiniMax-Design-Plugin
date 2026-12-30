@@ -1302,6 +1302,27 @@ def mix_cinematic_stems(
             result["video_reencoded"] = False
             result["video_remux"] = remux_info
 
+        try:
+            edit_scripts = Path(__file__).resolve().parents[2] / "edit-from-source" / "scripts"
+            if str(edit_scripts) not in sys.path:
+                sys.path.insert(0, str(edit_scripts))
+            from media_input import record_media_provenance
+
+            prov_parents: list[dict[str, Any]] = []
+            for p_cand, role in (
+                (source_video, "video_source"),
+                (source_audio, "audio_source"),
+                (bgm_path, "bgm"),
+            ):
+                if p_cand and Path(p_cand).expanduser().is_file():
+                    prov_parents.append({"path": str(Path(p_cand).expanduser().resolve()), "role": role})
+            if prov_parents:
+                record_media_provenance(out_wav_path, operation="mix_cinematic_stems", parents=prov_parents)
+                if output_video and Path(output_video).expanduser().is_file():
+                    record_media_provenance(output_video, operation="mix_cinematic_stems_video", parents=prov_parents)
+        except Exception:
+            pass
+
         return result
     finally:
         trim_process_memory()

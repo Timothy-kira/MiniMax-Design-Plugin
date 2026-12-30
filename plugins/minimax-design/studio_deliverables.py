@@ -149,6 +149,129 @@ def _resolve_rel(base: Path, raw: str | None) -> Path | None:
     return (p if p.is_absolute() else (base / raw.replace("\\", "/"))).resolve()
 
 
+_SCRATCH_DIR_NAMES = frozenset({".mmd_tmp", ".subtitle_work", "inspect_tmp", "__pycache__"})
+
+
+def _is_scratch_intermediate_path(path: Path) -> bool:
+    return any(part.lower() in _SCRATCH_DIR_NAMES for part in path.parts)
+
+
+def _match_vault_version(conn, raw_path: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT v.id AS version_id, v.asset_id, v.version_no, v.sha256, a.title, a.asset_tier, a.kind, a.category "
+        "FROM asset_versions v JOIN assets a ON a.id = v.asset_id "
+        "WHERE v.path_norm = ? ORDER BY v.version_no DESC LIMIT 1",
+        (vault.path_key(raw_path),),
+    ).fetchone()
+    if row is not None:
+        return dict(row)
+    p = Path(raw_path)
+    if _is_regular_non_link(p) and p.stat().st_size <= 256 * 1024 * 1024:
+        try:
+            sha = vault.file_sha256(p)
+            row2 = conn.execute(
+                "SELECT v.id AS version_id, v.asset_id, v.version_no, v.sha256, a.title, a.asset_tier, a.kind, a.category "
+                "FROM asset_versions v JOIN assets a ON a.id = v.asset_id "
+                "WHERE v.sha256 = ? ORDER BY v.created_at DESC LIMIT 1",
+                (sha,),
+            ).fetchone()
+            if row2 is not None:
+                return dict(row2)
+        except OSError:
+            pass
+    return None
+
+
+def resolve_deliverable_ancestry(
+    conn,
+    targets: list[Path],
+    *,
+    work_dir: Path | None = None,
+    recipe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Trace multi-generation editing provenance ('源片的源片' -> 中间片 -> 成片) and join Studio Vault lineage_edges."""
+    import sys as _sys
+
+    edit_scripts = Path(__file__).resolve().parent / "skills" / "edit-from-source" / "scripts"
+    if str(edit_scripts) not in _sys.path:
+        _sys.path.insert(0, str(edit_scripts))
+    from media_input import trace_media_provenance
+
+    seed_paths: list[Path] = []
+    seen_seeds: set[str] = set()
+    for t in targets or []:
+        if t is None:
+            continue
+        pk = vault.path_key(t)
+        if pk not in seen_seeds:
+            seen_seeds.add(pk)
+            seed_paths.append(t)
+
+    if isinstance(recipe, dict) and work_dir is not None:
+        for sinfo in (recipe.get("sources") or {}).values():
+            if isinstance(sinfo, dict) and sinfo.get("path"):
+                sp = _resolve_rel(work_dir, sinfo["path"])
+                if sp and vault.path_key(sp) not in seen_seeds:
+                    seen_seeds.add(vault.path_key(sp))
+                    seed_paths.append(sp)
+
+    direct_all: list[dict[str, Any]] = []
+    inter_map: dict[str, dict[str, Any]] = {}
+    root_map: dict[str, dict[str, Any]] = {}
+    all_edges: list[dict[str, Any]] = []
+    vault_upstream: list[dict[str, Any]] = []
+    seen_vault_up: set[str] = set()
+    max_depth = 0
+    any_tracked = False
+
+    for sp in seed_paths:
+        tr = trace_media_provenance(sp)
+        if not tr.get("tracked"):
+            continue
+        any_tracked = True
+        max_depth = max(max_depth, int(tr.get("max_generation_depth") or 0))
+        all_edges.extend(tr.get("edges") or [])
+        for ds in tr.get("direct_sources") or []:
+            vmatch = _match_vault_version(conn, ds["path"])
+            direct_all.append({**ds, **({"vault": vmatch} if vmatch else {})})
+        for im in tr.get("intermediate_sources") or []:
+            pk = vault.path_key(im["path"])
+            if pk not in inter_map:
+                vmatch = _match_vault_version(conn, im["path"])
+                inter_map[pk] = {**im, **({"vault": vmatch} if vmatch else {})}
+        for rs in tr.get("root_sources") or []:
+            pk = vault.path_key(rs["path"])
+            vmatch = _match_vault_version(conn, rs["path"])
+            rec = root_map.get(pk)
+            if rec is None:
+                rec = {**rs, **({"vault": vmatch} if vmatch else {})}
+                root_map[pk] = rec
+            else:
+                for role in rs.get("roles") or []:
+                    if role not in rec["roles"]:
+                        rec["roles"].append(role)
+                for iv in rs.get("intervals") or []:
+                    if iv not in rec["intervals"]:
+                        rec["intervals"].append(iv)
+                rec["max_level"] = max(int(rec.get("max_level", 1)), int(rs.get("max_level", 1)))
+            if vmatch and vmatch.get("version_id"):
+                vlin = vault.lineage(conn, vmatch["version_id"], depth=6)
+                for anc in vlin.get("ancestors") or []:
+                    if anc["id"] not in seen_vault_up:
+                        seen_vault_up.add(anc["id"])
+                        vault_upstream.append({**anc, "downstream_root_path": rs["path"]})
+
+    return {
+        "tracked": any_tracked or bool(vault_upstream),
+        "max_generation_depth": max_depth,
+        "direct_sources": direct_all,
+        "intermediate_sources": list(inter_map.values()),
+        "root_sources": list(root_map.values()),
+        "vault_upstream_ancestors": vault_upstream,
+        "edges": all_edges,
+    }
+
+
 def _compute_recipe_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(prev, dict):
         return {"initial": True, "video_clips": len((curr.get("timeline") or {}).get("video") or []),
@@ -505,6 +628,15 @@ def record_commit(
             doc["output"] = {**(doc.get("output") or {}), "path": str(out_abs)}
         if quality_report:
             doc["quality_report"] = quality_report
+        ancestry = resolve_deliverable_ancestry(conn, [out_abs] if out_abs else [], work_dir=wd, recipe=doc)
+        if ancestry.get("tracked"):
+            doc["source_lineage"] = {
+                "max_generation_depth": ancestry["max_generation_depth"],
+                "root_sources": ancestry["root_sources"],
+                "intermediate_sources": ancestry["intermediate_sources"],
+                "direct_sources": ancestry["direct_sources"],
+                "vault_upstream_ancestors": ancestry["vault_upstream_ancestors"],
+            }
         # Backward-compatible ledger block — ignored by align_edit_timeline / music_timeline.py!
         doc["ledger"] = {"schema": LEDGER_SCHEMA, "session_id": session_id, "head_commit_id": cid, "branch": br}
 
@@ -529,6 +661,20 @@ def record_commit(
         if out_abs and _is_regular_non_link(out_abs):
             cands[vault.path_key(out_abs)] = {"path": str(out_abs), "label": f"{vlabel}: {out_abs.name}", "commit_id": cid}
         merged_sources = {**(sess.get("sources") or {}), **(doc.get("sources") or {})}
+        # Protect discovered root masters ("源片的源片") as shared_origin & mark intermediate hops for optional cleanup
+        for r_idx, rs in enumerate(ancestry.get("root_sources") or []):
+            rp = Path(rs["path"])
+            if _is_regular_non_link(rp) and not _is_scratch_intermediate_path(rp):
+                already = any(
+                    isinstance(v, dict) and v.get("path") and vault.path_key(v["path"]) == vault.path_key(rp)
+                    for v in merged_sources.values()
+                )
+                if not already:
+                    merged_sources[f"auto_root_{r_idx + 1}_{rp.stem[:24]}"] = {
+                        "path": str(rp),
+                        "disposition": "shared_origin",
+                        "roles": rs.get("roles") or ["root_source"],
+                    }
         merged_inter = set(sess.get("intermediates") or [])
         for inter in intermediates or []:
             iabs = _resolve_rel(wd, inter)
@@ -546,6 +692,7 @@ def record_commit(
             _atomic_write_json(ep, doc)
         ledger_path = _write_disk_ledger(conn, session_id)
         return {"commit_id": cid, "version_label": vlabel, "diff": diff,
+                **({"source_lineage": doc["source_lineage"]} if "source_lineage" in doc else {}),
                 "edit_project_path": str(ep) if write_head_edit_project else None,
                 "ledger_path": str(ledger_path), "session": _session_view(conn, session_id)}
 
@@ -663,9 +810,17 @@ def _build_cleanup_plan(conn, session_id: str, finals: list[str], policy: str) -
                 continue
             to_check.setdefault(vault.path_key(sp), (sp, f"disposable_source:{skey}"))
 
+    resolved_final_paths = [Path(f["path"]) for f in resolved_finals]
+    final_ancestry = resolve_deliverable_ancestry(conn, resolved_final_paths, work_dir=wd) if resolved_final_paths else {}
+    protected_root_keys = {
+        vault.path_key(rs["path"])
+        for rs in (final_ancestry.get("root_sources") or [])
+        if rs.get("path") and not _is_scratch_intermediate_path(Path(rs["path"]))
+    }
+
     delete_items, protected_kept = [], []
     for pk, (path, category) in sorted(to_check.items()):
-        reason = _check_protection(conn, path, session_id, finals_keys, wd)
+        reason = "root_ancestor_master_source" if pk in protected_root_keys else _check_protection(conn, path, session_id, finals_keys, wd)
         if reason is not None:
             protected_kept.append({"path": str(path), "category": category, "reason": reason})
         else:
@@ -723,21 +878,72 @@ def finalize_and_clean(
             raise ValueError(f"Preview mismatch (files or selection changed since preview): "
                              f"expected {plan['preview_id']}, got {preview_id}")
         sess = _session_view(conn, session_id)
+        wd = Path(sess["work_dir"]).resolve()
         sid = sess.get("script_id")
         pid = sess.get("project_id")
         head_cid = sess.get("head_commit_id")
 
-        # Register & bind every selected final deliverable BEFORE deleting anything!
+        # Register & bind every selected final deliverable (and link every root/parent source into Vault lineage_edges!) BEFORE deleting anything!
+        head_recipe = None
+        if head_cid:
+            hr = conn.execute("SELECT recipe_json FROM edit_commits WHERE id = ?", (head_cid,)).fetchone()
+            if hr and hr[0]:
+                head_recipe = vault._loads(hr[0], {})
+
         bound_finals = []
         for idx, item in enumerate(plan["finals"]):
             fp = Path(item["path"])
             sha = vault.file_sha256(fp)
             label = (labels[idx] if labels and idx < len(labels) else None) or ("primary_final" if idx == 0 else f"final_{idx + 1}")
+            ancestry = resolve_deliverable_ancestry(conn, [fp], work_dir=wd, recipe=head_recipe)
+            if not ancestry.get("tracked") and isinstance(head_recipe, dict) and head_recipe.get("source_lineage"):
+                ancestry = dict(head_recipe["source_lineage"], tracked=True)
+
+            parent_ver_ids: list[str] = []
+            seen_pvers: set[str] = set()
+            for rs in ancestry.get("root_sources") or []:
+                rp = Path(rs["path"])
+                p_vid = (rs.get("vault") or {}).get("version_id")
+                p_aid = (rs.get("vault") or {}).get("asset_id")
+                if not p_vid and _is_regular_non_link(rp) and not _is_scratch_intermediate_path(rp):
+                    # Auto-register untouched root master ("源片的源片") as protected origin reference in Studio Vault!
+                    p_aid, p_vid, _ = vault.register_asset(
+                        conn, rp, title=rp.stem, asset_tier="origin",
+                        project_id=pid, script_id=sid,
+                        tags=["auto_captured_root_source"], usage_role="source_master",
+                    )
+                    rs["vault"] = {"asset_id": p_aid, "version_id": p_vid, "asset_tier": "origin"}
+                if p_vid and p_vid not in seen_pvers:
+                    seen_pvers.add(p_vid)
+                    parent_ver_ids.append(p_vid)
+
+            for src_node in [*(ancestry.get("direct_sources") or []), *(ancestry.get("intermediate_sources") or [])]:
+                svid = (src_node.get("vault") or {}).get("version_id")
+                if svid and svid not in seen_pvers:
+                    seen_pvers.add(svid)
+                    parent_ver_ids.append(svid)
+
+            prov_payload: dict[str, Any] = {
+                "session_id": session_id,
+                "head_commit_id": head_cid,
+                "user_request": user_request,
+            }
+            if ancestry.get("tracked"):
+                prov_payload["source_lineage"] = {
+                    "max_generation_depth": ancestry.get("max_generation_depth", 0),
+                    "root_sources": ancestry.get("root_sources", []),
+                    "intermediate_sources": ancestry.get("intermediate_sources", []),
+                    "direct_sources": ancestry.get("direct_sources", []),
+                    "vault_upstream_ancestors": ancestry.get("vault_upstream_ancestors", []),
+                    "edges": ancestry.get("edges", []),
+                }
+
             aid, vid, _ = vault.register_asset(
                 conn, fp, title=f"{sess['title']} ({label})", asset_tier="output",
                 reuse_scope="script_only", project_id=pid, script_id=sid,
                 tags=["final_deliverable", label], usage_role="final_deliverable",
-                provenance={"session_id": session_id, "head_commit_id": head_cid, "user_request": user_request},
+                parents=parent_ver_ids or None,
+                provenance=prov_payload,
             )
             if sid:
                 vault.bind_asset(conn, sid, aid, usage_role="final_deliverable", selection_state="final",
@@ -748,8 +954,16 @@ def finalize_and_clean(
                 (did, session_id, sid, aid, vid, head_cid, label, str(fp), vault.path_key(fp), sha, None,
                  1 if idx == 0 else 0, vault.now_iso()),
             )
-            bound_finals.append({"deliverable_id": did, "asset_id": aid, "version_id": vid,
-                                 "label": label, "path": str(fp), "sha256": sha})
+            bound_finals.append({
+                "deliverable_id": did,
+                "asset_id": aid,
+                "version_id": vid,
+                "label": label,
+                "path": str(fp),
+                "sha256": sha,
+                "parent_version_ids": parent_ver_ids,
+                **({"source_lineage": prov_payload["source_lineage"]} if "source_lineage" in prov_payload else {}),
+            })
 
         # Tag head commit as final
         if head_cid:
@@ -899,4 +1113,61 @@ def studio_deliverable(action: str, **kw) -> dict[str, Any]:
         )
     if action == "list_finals":
         return list_finals(script_id=kw.get("script_id"), session_id=kw.get("session_id"))
+    if action == "lineage":
+        with vault.connect() as conn:
+            target_paths: list[Path] = []
+            wd: Path | None = None
+            recipe_doc: dict[str, Any] | None = None
+            vault_lin: dict[str, Any] | None = None
+
+            if kw.get("deliverable_id"):
+                drow = conn.execute("SELECT * FROM deliverables WHERE id = ?", (kw["deliverable_id"],)).fetchone()
+                if not drow:
+                    raise ValueError(f"Unknown deliverable_id: {kw['deliverable_id']}")
+                target_paths.append(Path(drow["path"]))
+                if drow["version_id"]:
+                    vault_lin = vault.lineage(conn, drow["version_id"], depth=int(kw.get("depth") or 6))
+                    prow = conn.execute("SELECT provenance_json FROM asset_versions WHERE id = ?", (drow["version_id"],)).fetchone()
+                    if prow and prow[0]:
+                        saved_p = vault._loads(prow[0], {})
+                        if isinstance(saved_p, dict) and saved_p.get("source_lineage"):
+                            return {"deliverable_id": drow["id"], "path": drow["path"],
+                                    "vault_lineage": vault_lin, "source_lineage": saved_p["source_lineage"]}
+            if kw.get("path") or kw.get("output_path"):
+                raw_p = str(kw.get("path") or kw.get("output_path"))
+                p_obj = Path(raw_p).expanduser()
+                if not p_obj.is_absolute():
+                    raise ValueError("path must be an absolute file path")
+                target_paths.append(p_obj.resolve() if p_obj.exists() else p_obj)
+                vrow = conn.execute(
+                    "SELECT id FROM asset_versions WHERE path_norm = ? ORDER BY version_no DESC LIMIT 1",
+                    (vault.path_key(p_obj),),
+                ).fetchone()
+                if vrow:
+                    vault_lin = vault.lineage(conn, vrow[0], depth=int(kw.get("depth") or 6))
+            if kw.get("session_id"):
+                sess = _session_view(conn, vault._text(kw.get("session_id"), "session_id"))
+                wd = Path(sess["work_dir"])
+                cid = kw.get("commit_id") or sess.get("head_commit_id")
+                if cid:
+                    crow = conn.execute("SELECT recipe_json, output_path FROM edit_commits WHERE id = ?", (cid,)).fetchone()
+                    if crow:
+                        recipe_doc = vault._loads(crow["recipe_json"], {})
+                        if crow["output_path"] and not target_paths:
+                            target_paths.append(Path(crow["output_path"]))
+                if not target_paths:
+                    for frow in conn.execute("SELECT path, version_id FROM deliverables WHERE session_id = ?", (sess["id"],)):
+                        target_paths.append(Path(frow["path"]))
+                        if frow["version_id"] and vault_lin is None:
+                            vault_lin = vault.lineage(conn, frow["version_id"], depth=int(kw.get("depth") or 6))
+            if not target_paths and not recipe_doc:
+                raise ValueError("Provide path, deliverable_id, or session_id for studio_deliverable(action='lineage')")
+            anc = resolve_deliverable_ancestry(conn, target_paths, work_dir=wd, recipe=recipe_doc)
+            if not anc.get("tracked") and isinstance(recipe_doc, dict) and recipe_doc.get("source_lineage"):
+                anc = dict(recipe_doc["source_lineage"], tracked=True)
+            return {
+                "targets": [str(p) for p in target_paths],
+                "source_lineage": anc,
+                **({"vault_lineage": vault_lin} if vault_lin is not None else {}),
+            }
     raise ValueError(f"Unsupported studio_deliverable action: {action}")
