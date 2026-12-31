@@ -2,6 +2,17 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 修复豆包工作个人插件升级 `skill name already exists` 重名冲突、强化角色换装与从 0 建档分流隔离（0.9.3）
+
+- **根治 `.user_skills` 双写引发的豆包云端独立技能抢名与 `623010003` 后台循环重传（`install_hosts.py` / `test_install_hosts.py`）**：
+  - 豆包桌面端会将 `.user_skills/` 下的每个子目录自动作为独立「个人技能」（`source_type=USER`）上传至豆包云端「我的技能」，与个人插件 ZIP 内的 `skills/<name>` 共享账号全局唯一命名空间；此前 `0.8.2` 在 `plugin_zip` 模式下自动向 `.user_skills/` 同步技能，导致插件新增技能（如 `studio-vault`、`continue-video-prompt`）被提前注册为独立个人技能，进而在点「更新个人插件」时触发 `Error: skill name already exists` 拦截，且旧技能每 30s 触发 `api_code=623010003` 后台重传；
+  - 默认 `plugin_zip` 模式（`install.py --all-hosts` / `--doubao-work` 未显式指定 `SKILLS_DIR`）现已彻底停用 `.user_skills/` 自动双写，自动清除历史残留的 `doubao-skills.txt`，并安全退役本机豆包各 Profile `.user_skills/` 中纯插件托管的重复技能目录（严格校验 `SKILL.md` `name` 且存在任何用户自定义文件或非本插件技能时 100% 原样保留），并在 `stale_installed_plugins` 回执中给出明确排障指引。
+- **对齐豆包官方插件包体积与条目上限校验（`doubao_plugin_zip.py`）**：
+  - 将本地校验器的 ZIP 压缩体积、解压总大小上限从 `80 MiB` 收紧为豆包官方 `release.md` 规定的 **`16 MiB`**，ZIP 条目数上限从 `10240` 收紧为 **`1024`**，并补充豆包总控 `SKILL.md` 与 `README.md` 的重名恢复指引。
+- **严格隔离「已有角色整套换装」与「新角色从 0 建档」路由并加固局部换装重叠区防接缝（`design-character-lookup` / `partial-wardrobe`）**：
+  - 重排 `design-character-lookup/SKILL.md` 顶部硬分流表，将「已有母版角色整套换装（必须整张图一次重画，禁止套用 1:1 大头照拆裁/本地拼图）」前置并明确与「尚无母版新角色从 0 建档」互斥，消除强禁令串味；
+  - 在 `partial-wardrobe/SKILL.md` 补充防接缝规范：当旧母版左侧大头像羽化肩部与右侧正面小人袖口在水平方向重叠时，严禁全高直线竖切压过左肩羽化边，仅精确回贴实际改动的矩形子区（如裤腿/鞋履）并核查拼缝像素连续性。
+
 ## 多代「源片的源片」剪辑血缘全自动穿透、原片防误删保护与 Studio Vault 血缘挂接（0.9.2）
 
 - **剪辑全链路内容指纹级多代血缘自动记录与上游预嵌入（`media_input.py` / `fast_media.py` / `burn_subtitles.py` / `separate_audio.py` / `cloud_cinematic_sep.py`）**：

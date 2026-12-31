@@ -436,7 +436,7 @@ class HostInstallTests(unittest.TestCase):
         self.assertTrue((self.targets[2] / skill_md).is_file())
         self.assertTrue((self.targets[2] / skill_ref).is_file())
 
-    def test_doubao_plugin_zip_mode_auto_syncs_active_user_skills_and_flags_stale_plugin(self):
+    def test_doubao_plugin_zip_mode_retires_conflicting_user_skills_and_flags_stale_plugin(self):
         user_data = self.storage / "Doubao/User Data"
         ws = user_data / "Default/.doubao/agent_mode/workspace"
         user_skills = ws / ".user_skills"
@@ -454,13 +454,28 @@ class HostInstallTests(unittest.TestCase):
         entry_source.parent.mkdir(parents=True, exist_ok=True)
         entry_source.write_text("---\nname: minimax-design\ndescription: Entry v2\n---\nUpdated entry v2\n", encoding="utf-8")
 
-        # Existing stale .user_skills in active Default profile (even though doubao-skills.txt is absent)
+        # Legacy doubao-skills.txt + duplicate .user_skills folders that previously caused
+        # Doubao Desktop to upload standalone cloud skills and fail 'Update Personal Plugin'
+        # with 'Error: skill name already exists'.
+        installer_state = self.storage / "MiniMaxDesign/installer"
+        installer_state.mkdir(parents=True, exist_ok=True)
+        (installer_state / "doubao-skills.txt").write_text(str(user_skills) + "\n", encoding="utf-8")
         old_cam = user_skills / "camera-movement/SKILL.md"
         old_cam.parent.mkdir(parents=True, exist_ok=True)
         old_cam.write_text("---\nname: camera-movement\ndescription: Old\n---\nOld camera\n", encoding="utf-8")
         old_entry = user_skills / "minimax-design/SKILL.md"
         old_entry.parent.mkdir(parents=True, exist_ok=True)
         old_entry.write_text("---\nname: minimax-design\ndescription: Old\n---\nOld entry\n", encoding="utf-8")
+        # A managed skill with a custom user file ('notes.md') and an unrelated user skill ('gemma4-custom')
+        # must NEVER be deleted.
+        custom_dcl = user_skills / "design-character-lookup/SKILL.md"
+        custom_dcl.parent.mkdir(parents=True, exist_ok=True)
+        custom_dcl.write_text("---\nname: design-character-lookup\ndescription: Old\n---\nOld dcl\n", encoding="utf-8")
+        (user_skills / "design-character-lookup/notes.md").write_text("keep my note\n", encoding="utf-8")
+        personal = user_skills / "gemma4-custom/SKILL.md"
+        personal.parent.mkdir(parents=True, exist_ok=True)
+        personal.write_text("---\nname: gemma4-custom\n---\nkeep me\n", encoding="utf-8")
+
         # Stale cloud-imported personal plugin in plugins/495579668738 missing design-character-lookup
         (stale_plugin / "skills/camera-movement").mkdir(parents=True, exist_ok=True)
         (stale_plugin / "plugin.json").write_text(json.dumps({"name": "minimax-design"}), encoding="utf-8")
@@ -468,20 +483,21 @@ class HostInstallTests(unittest.TestCase):
 
         result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=None, doubao_only=True)
         dw = result["doubao_work"]
-        self.assertEqual(dw["mode"], "plugin_zip_and_legacy_skills")
-        self.assertTrue(dw["auto_detected_skills_dir"])
-        self.assertEqual(dw["skills_dir"], str(user_skills.resolve()))
-        self.assertEqual(old_cam.read_text(encoding="utf-8"),
-                         "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n")
-        self.assertEqual((user_skills / "design-character-lookup/SKILL.md").read_text(encoding="utf-8"),
-                         "---\nname: design-character-lookup\ndescription: v2\n---\nFrom zero workflow\n")
-        self.assertEqual(old_entry.read_text(encoding="utf-8"),
-                         "---\nname: minimax-design\ndescription: Entry v2\n---\nUpdated entry v2\n")
+        self.assertEqual(dw["mode"], "plugin_zip")
+        self.assertNotIn("skills_dir", dw)
+        self.assertFalse((installer_state / "doubao-skills.txt").exists())
+        self.assertFalse((user_skills / "camera-movement").exists())
+        self.assertFalse((user_skills / "minimax-design").exists())
+        self.assertTrue(personal.is_file())
+        self.assertTrue((user_skills / "design-character-lookup/notes.md").is_file())
+        self.assertEqual(len(dw["retired_conflicting_user_skills"]), 2)
+        self.assertEqual(len(dw["preserved_custom_user_skills"]), 1)
         stale_list = dw["stale_installed_plugins"]
         self.assertEqual(len(stale_list), 1)
         self.assertEqual(stale_list[0]["plugin_id"], "495579668738")
         self.assertIn("design-character-lookup", stale_list[0]["missing_skills"])
         self.assertIn("minimax-design-doubao-plugin-v0.1.46.zip", stale_list[0]["action_required"])
+        self.assertIn("skill name already exists", stale_list[0]["action_required"])
 
     def test_repo_package_passes_minimax_v1_validation(self):
         repo_root = Path(__file__).resolve().parent

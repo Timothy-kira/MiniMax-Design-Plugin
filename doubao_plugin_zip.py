@@ -55,8 +55,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "用于短剧灵感讨论、写剧本与改剧本，以及短片与 AI 视频分镜的机位、构图、调度、跟拍、焦点与剪辑衔接设计。",
     },
     "design-character-lookup": {
-        "display_name": "角色从 0 建档与整套换装",
-        "display_description": "支持从 0 新建人物资产（可用照片直接作左侧 1:1 大头照免重绘、确需清理仅最小改动 → 三视图 → 本地 Pillow 无损合图），以及已有角色母版核查、整套换装与本地打码归档。",
+        "display_name": "角色换装与从 0 建档",
+        "display_description": "严格分流两类角色资产任务：① 已有角色母版核查、整套换装三视图（整图一次生成不拆裁旧大头照）与本地打码归档；② 无母版新角色从 0 建档（1:1 人脸原图直用/最小改动 → 三视图 → 本地 Pillow 无损合图）。",
     },
     "edit-from-source": {
         "display_name": "本地高画质与互动短剧剪辑",
@@ -120,8 +120,8 @@ SKILL_META: dict[str, dict[str, object]] = {
     },
 }
 
-MAX_ZIP_BYTES = 80 * 1024 * 1024
-MAX_ZIP_ENTRIES = 10240
+MAX_ZIP_BYTES = 16 * 1024 * 1024
+MAX_ZIP_ENTRIES = 1024
 MAX_ICON_BYTES = 500 * 1024
 TEXT_SUFFIXES = {".md", ".py", ".txt", ".json", ".yaml", ".yml", ".csv", ".sh"}
 STANDARD_SKILL_SUBDIRS = {"references", "scripts", "assets"}
@@ -363,17 +363,17 @@ def build_doubao_plugin_zip_bytes(
 def validate_doubao_plugin_zip_bytes(data: bytes) -> dict[str, object]:
     """Validate Doubao Work personal plugin ZIP against official package rules."""
     if len(data) > MAX_ZIP_BYTES:
-        raise ValueError(f"Doubao plugin ZIP exceeds 80 MiB: {len(data)}")
+        raise ValueError(f"Doubao plugin ZIP exceeds 16 MiB: {len(data)}")
     with ZipFile(BytesIO(data), "r") as zf:
         corrupt = zf.testzip()
         if corrupt is not None:
             raise ValueError(f"Corrupt ZIP entry: {corrupt}")
         infos = zf.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
-            raise ValueError(f"Too many ZIP entries: {len(infos)}")
+            raise ValueError(f"Too many ZIP entries (max 1024): {len(infos)}")
         uncompressed = sum(item.file_size for item in infos)
         if uncompressed > MAX_ZIP_BYTES:
-            raise ValueError(f"Uncompressed size exceeds 80 MiB: {uncompressed}")
+            raise ValueError(f"Uncompressed size exceeds 16 MiB: {uncompressed}")
         names = [item.filename for item in infos]
         if len(names) != len(set(names)):
             raise ValueError("Duplicate ZIP entries")

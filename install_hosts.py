@@ -641,8 +641,7 @@ def doubao_active_profile_warning(doubao_skills):
     return None
 
 
-def doubao_active_workspace():
-    """Locate Doubao Desktop's active profile agent workspace, if present."""
+def _doubao_user_data_candidates():
     candidates = []
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
@@ -651,9 +650,12 @@ def doubao_active_workspace():
         candidates.append(Path.home() / "Library/Application Support/Doubao/User Data")
     elif sys.platform != "win32":
         candidates.append(Path.home() / ".config/Doubao/User Data")
-    for user_data in candidates:
-        if not user_data.is_dir():
-            continue
+    return [p for p in candidates if p.is_dir()]
+
+
+def doubao_active_workspace():
+    """Locate Doubao Desktop's active profile agent workspace, if present."""
+    for user_data in _doubao_user_data_candidates():
         profile_name = "Default"
         local_state = user_data / "Local State"
         if local_state.is_file():
@@ -670,23 +672,99 @@ def doubao_active_workspace():
     return None
 
 
-def detect_doubao_managed_skills_dir(workspace, release):
-    """Return active .user_skills when it already hosts any minimax-design skill."""
+def doubao_all_workspaces():
+    """Return all Doubao profile agent workspaces present on this machine."""
+    workspaces = []
+    seen = set()
+    for user_data in _doubao_user_data_candidates():
+        try:
+            entries = sorted(user_data.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            ws = entry / ".doubao/agent_mode/workspace"
+            if ws.is_dir():
+                resolved = ws.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    workspaces.append(ws)
+    return workspaces
+
+
+def has_doubao_personal_plugin(workspace, plugin_name="minimax-design"):
+    """Return True if Doubao Work's workspace/plugins/ holds an installed personal plugin named plugin_name."""
     if workspace is None:
-        return None
-    skills_dir = workspace / ".user_skills"
-    if not skills_dir.is_dir():
-        return None
+        return False
+    plugins_root = workspace / "plugins"
+    if not plugins_root.is_dir():
+        return False
+    for plugin_dir in sorted(plugins_root.iterdir()):
+        if not plugin_dir.is_dir():
+            continue
+        manifest_bytes = read_file(plugin_dir / "plugin.json")
+        if manifest_bytes is None:
+            continue
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if manifest.get("name") == plugin_name:
+            return True
+    return False
+
+
+_MANAGED_SKILL_ALLOWED_TOP = {"SKILL.md", "meta.yaml", "agents", "references", "scripts", "assets"}
+
+
+def plan_retire_doubao_conflicting_user_skills(workspaces, release):
+    """Find MiniMax-Design duplicate skill dirs in .user_skills that would hijack Doubao Cloud skill names.
+
+    Doubao Desktop automatically uploads every folder inside `.user_skills/` to Doubao Cloud as a
+    standalone personal skill (`source_type=USER`). Those standalone cloud skills share one namespace
+    with personal plugin skills, causing Doubao's 'Update Personal Plugin' ZIP uploader to fail with
+    `Error: skill name already exists` and causing an endless 30s background upload retry loop (`623010003`).
+    Only pure managed copies (matching frontmatter name and containing zero custom user files) are retired.
+    """
     managed = {"minimax-design"} | {
         PurePosixPath(name.removeprefix("skills/")).parts[0]
         for name in release
         if name.startswith("skills/")
     }
-    for skill in managed:
-        skill_md = read_file(skills_dir / skill / "SKILL.md")
-        if skill_md is not None and skill_frontmatter_name(skill_md) == skill:
-            return skills_dir
-    return None
+    retire_dirs = []
+    preserved_custom = []
+    seen_dirs = set()
+    for workspace in workspaces:
+        if workspace is None:
+            continue
+        skills_dir = workspace / ".user_skills"
+        if not skills_dir.is_dir() or is_link(skills_dir):
+            continue
+        for skill in sorted(managed):
+            candidate = skills_dir / skill
+            if not candidate.is_dir() or is_link(candidate):
+                continue
+            resolved = candidate.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            skill_md = read_file(candidate / "SKILL.md")
+            if skill_md is None or skill_frontmatter_name(skill_md) != skill:
+                continue
+            try:
+                pkg = read_package(candidate)
+            except ValueError:
+                continue
+            custom = [
+                rel for rel in pkg
+                if PurePosixPath(rel).parts[0] not in _MANAGED_SKILL_ALLOWED_TOP
+            ]
+            if custom:
+                preserved_custom.append({"path": str(candidate), "skill": skill, "custom_files": sorted(custom)})
+            else:
+                retire_dirs.append(candidate)
+    return retire_dirs, preserved_custom
 
 
 def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_path):
@@ -730,14 +808,21 @@ def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_p
             elif cur_bytes != exp_bytes and cur_bytes.replace(b"\r\n", b"\n") != exp_bytes.replace(b"\r\n", b"\n"):
                 outdated_files.append(rel)
         if missing_skills or outdated_files:
+            conflict_hint = (
+                " If Doubao reports 'skill name already exists' when updating, first delete conflicting "
+                "standalone duplicate skills (such as "
+                + ", ".join(missing_skills or ["studio-vault", "continue-video-prompt"])
+                + ") under '插件·技能·伙伴 → 技能 → 我的技能', then click '更新个人插件' on MiniMax Design."
+            )
             stale.append({
                 "plugin_id": plugin_dir.name,
                 "path": str(plugin_dir),
                 "missing_skills": missing_skills,
                 "outdated_files": len(outdated_files),
                 "action_required": (
-                    f"Re-import {doubao_zip_path} in Doubao Work Plugin Manager "
-                    f"to update installed plugin {plugin_dir.name}."
+                    f"Update installed personal plugin {plugin_dir.name} in Doubao Work Plugin Manager "
+                    f"with {doubao_zip_path} (use '更新个人插件', not '新建个人插件' or the single-Skill uploader)."
+                    + conflict_hint
                 ),
             })
     return stale
@@ -817,31 +902,51 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     saved_skills = read_file(doubao_preference)
     saved_doubao_mode = read_file(doubao_mode_file)
     explicit_doubao = doubao_skills is not None
-    auto_detected_doubao_skills = False
     skipped_doubao = None
-    if doubao_skills is None and saved_skills:
-        doubao_skills = Path(saved_skills.decode("utf-8").strip())
+    clear_saved_skills = False
     active_doubao_ws = doubao_active_workspace()
+    all_doubao_ws = doubao_all_workspaces()
     doubao_plugin = storage / "doubao-work"
     doubao_enabled = False
-    if doubao_skills is not None:
+    retire_user_skill_dirs = []
+    preserved_custom_user_skills = []
+
+    candidate_ws = list(all_doubao_ws)
+    if active_doubao_ws is not None and all(active_doubao_ws.resolve() != w.resolve() for w in candidate_ws):
+        candidate_ws.append(active_doubao_ws)
+    saved_skills_path = Path(saved_skills.decode("utf-8", errors="replace").strip()) if saved_skills else None
+    if saved_skills_path is not None and saved_skills_path.name == ".user_skills" and saved_skills_path.parent.is_dir():
+        if all(saved_skills_path.parent.resolve() != w.resolve() for w in candidate_ws):
+            candidate_ws.append(saved_skills_path.parent)
+    plugin_workspaces = [w for w in candidate_ws if has_doubao_personal_plugin(w)]
+
+    if explicit_doubao:
         doubao_skills = doubao_skills.resolve()
         if doubao_skills.is_dir():
             doubao_enabled = True
-        elif explicit_doubao:
+        else:
             raise ValueError(f"Doubao Work skill directory does not exist: {doubao_skills}")
+    elif plugin_workspaces:
+        # Personal plugin 'minimax-design' is installed in Doubao Work: stay strictly in plugin-zip mode
+        # and NEVER sync `.user_skills/`, because Doubao Desktop auto-uploads `.user_skills/*` to Doubao
+        # Cloud as standalone personal skills that collide with plugin updates (`skill name already exists`).
+        doubao_enabled = True
+        doubao_skills = None
+        clear_saved_skills = saved_skills is not None
+        retire_user_skill_dirs, preserved_custom_user_skills = plan_retire_doubao_conflicting_user_skills(
+            plugin_workspaces, release
+        )
+    elif saved_skills_path is not None:
+        if saved_skills_path.is_dir():
+            doubao_skills = saved_skills_path.resolve()
+            doubao_enabled = True
         elif doubao_only or saved_doubao_mode:
-            skipped_doubao, doubao_skills = doubao_skills, None
+            skipped_doubao, doubao_skills = saved_skills_path, None
             doubao_enabled = True
         else:
-            skipped_doubao, doubao_skills = doubao_skills, None
+            skipped_doubao, doubao_skills = saved_skills_path, None
     elif doubao_only or saved_doubao_mode:
         doubao_enabled = True
-    if doubao_enabled and doubao_skills is None:
-        detected_skills = detect_doubao_managed_skills_dir(active_doubao_ws, release)
-        if detected_skills is not None:
-            doubao_skills = detected_skills.resolve()
-            auto_detected_doubao_skills = True
     if doubao_enabled:
         targets["Doubao Work"] = doubao_plugin
     planned = {}
@@ -881,7 +986,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
                 planned["Doubao Work skills"] = (
                     doubao_skill_changes(
                         doubao_skills, release, baseline,
-                        adopt_existing=(explicit_doubao or auto_detected_doubao_skills) and not same_profile,
+                        adopt_existing=explicit_doubao and not same_profile,
                     )
                     + doubao_entry_skill_changes(root, doubao_skills)
                 )
@@ -900,11 +1005,23 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         }
         if doubao_skills is not None:
             doubao_receipt["skills_dir"] = str(doubao_skills)
-            if auto_detected_doubao_skills:
-                doubao_receipt["auto_detected_skills_dir"] = True
             profile_warning = doubao_active_profile_warning(doubao_skills)
             if profile_warning is not None:
                 doubao_receipt["active_profile_warning"] = profile_warning
+            if doubao_skills.name == ".user_skills" and has_doubao_personal_plugin(doubao_skills.parent):
+                doubao_receipt["skill_conflict_warning"] = (
+                    "Syncing .user_skills while personal plugin 'minimax-design' is installed causes Doubao "
+                    "Cloud standalone skill name collisions ('skill name already exists'). Prefer pure plugin_zip mode."
+                )
+        if retire_user_skill_dirs:
+            doubao_receipt["retired_conflicting_user_skills"] = [str(p) for p in retire_user_skill_dirs]
+            doubao_receipt["cloud_conflict_cleanup_hint"] = (
+                "Local duplicate .user_skills copies were retired so Doubao Desktop stops re-uploading them. "
+                "If Doubao Plugin Manager still reports 'skill name already exists', delete the duplicate "
+                "standalone skills under '插件·技能·伙伴 → 技能 → 我的技能', then click '更新个人插件' on MiniMax Design."
+            )
+        if preserved_custom_user_skills:
+            doubao_receipt["preserved_custom_user_skills"] = preserved_custom_user_skills
         inspect_ws = (
             doubao_skills.parent
             if (doubao_skills is not None and doubao_skills.name == ".user_skills")
@@ -965,6 +1082,8 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
                 apply(Change(doubao_zip_path, read_file(doubao_zip_path), doubao_zip_payload))
             if doubao_skills is not None:
                 apply(Change(doubao_preference, saved_skills, skills_path))
+            elif clear_saved_skills and saved_skills is not None:
+                apply(Change(doubao_preference, saved_skills, None))
             connectors_file = storage / "doubao-work-connectors.json"
             connectors_payload = json.dumps(receipt["doubao_work"], indent=2, ensure_ascii=False)
             apply(Change(connectors_file, read_file(connectors_file), (connectors_payload + "\n").encode()))
@@ -972,6 +1091,9 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         for change in reversed(written):
             replace(change.path, change.before)
         raise
+    for stale_skill_dir in retire_user_skill_dirs:
+        if stale_skill_dir.is_dir() and not is_link(stale_skill_dir):
+            shutil.rmtree(stale_skill_dir)
     pruned = {}
     for name, path in targets.items():
         removed_dirs = prune_empty_dirs(path, release)

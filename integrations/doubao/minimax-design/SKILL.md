@@ -42,3 +42,4 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 - **确认运行模式**：本地自定义 STDIO 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 挂载；手机远程或云端沙箱会话不会挂载桌面端连接器。
 - **确认 STDIO 表单字段**：「命令」栏只填 Python 可执行文件路径，「参数」栏按行分别填写 `-B` 与对应脚本路径（`studio_server.py` 与 `server.py`）。
+- **个人插件升级与 `skill name already exists` 重名排障**：使用个人插件 ZIP（`minimax-design-doubao-plugin-v<版本>.zip`）时，**不要**再把同包技能放进 `.user_skills`（豆包客户端会自动把 `.user_skills/*` 上传成账号下的独立「个人技能」，与插件内技能重名冲突）。若更新插件时报 `skill name already exists`：① 先运行 `python install.py --doubao-work` 自动清理本机 `.user_skills` 重复副本以停止客户端后台重传；② 在豆包工作「插件 · 技能 · 伙伴 → 技能 → 我的技能」中删除冲突的同名独立个人技能（尤其是新增技能如 `studio-vault`、`continue-video-prompt` 等）；③ 回到「插件」对已有 **MiniMax Design** 点「更新个人插件」上传该 ZIP（切勿点「新建个人插件」或到「技能」页上传插件整包）。
