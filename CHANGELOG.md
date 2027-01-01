@@ -2,6 +2,14 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 迪士尼动画总入口并入插件、十二原则改读作者原文、镜头节奏规则去重（0.9.5）
+
+- **新增 `skills/animation-director`（迪士尼动画总入口）**：把原先装在项目级 `.agents/skills` 的 `animation-director` 收进插件，成为 `minimax-design:animation-director`。入口自身承载导演工作流（第 1–5 步）、角色动势分级与「画面内容／时间线／全局约束」三项交付格式。
+- **镜头节奏规则去重**：第 4、5 步原先重复写死的规则——每镜一个主要任务、景别选择、运镜五要素、摄影重音的起幅到落幅、镜头预备与到位减速、甩摇的触发与落点、切点服务动作与信息、动态细节的观看方式、慢动作与变速的进入退出、光影沿用场景光源动机、跨镜动作接续——全部删除，改为引用同插件 `camera-movement` 的 `references/animation-rhythm.md`（动画专属节奏层）与通用部分（`SKILL.md`、`references/shot-library.md`、`references/continuity.md`）。正文与分册不再存在两份同源规则。
+- **十二原则改读作者原文**：第 3 步不再读本技能内的重建件，改读 `design-disney-animation-prompts` 的 `references/prompt-framework.md` 第 2 节（先拆动作、再分配原则；含动作层与全片层分层、按动作类型分配必选原则、可形变与跟随部位、夸张强度、密度控制、写法对照表）。重建件 `references/animation-principles.md` 一并移除。
+- **仍为重建件的部分**：`references/character-motion.md`（角色动势分级与逐动作约束）保留，文件开头已标明来源与适用边界。
+- `.minimax-plugin/plugin.json` 的 `skills` 数组由 16 项增至 17 项；三份清单版本号统一升到 0.9.5。
+
 ## 调用级审计日志、通用叠加/遮罩合成引擎、缓存回收与进程去重、检索补齐与豆包重复技能闭环（0.9.4）
 
 - **新增 append-only 调用级审计日志（`call_log.py` / `call_log_summary.py` / `skills/edit-from-source/scripts/call_log_cli.py`）**：两个 MCP 服务器（`minimax-design` 与 `minimax-design-compute`）的每次 `tools/call`、进程内直调的媒体工具、以及以子进程或 Agent 沙箱直接启动的媒体脚本，各写一行 JSON，回答「谁在什么时候调了什么、耗时多久、有没有失败」，不依赖会轮转消失的宿主日志。日志写在已部署插件之外，不随安装覆盖。写日志全程 best-effort：任何失败都被吞掉，绝不改变工具返回值。`MINIMAX_DESIGN_CALL_LOG=0` 整体关闭，`MINIMAX_DESIGN_CALL_LOG_DIR` 改目录；`run_media_tool` 会设 `MINIMAX_DESIGN_CALL_LOG_PARENT`，避免父进程与子 CLI 把同一次调用记两遍。`call_log_summary.py` 是纯只读汇总（按天、按工具 Top-N、耗时分位），不写不删。

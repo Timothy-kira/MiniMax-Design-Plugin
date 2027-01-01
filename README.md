@@ -3,7 +3,7 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.9.4）
+## 更新日志（0.9.5）
 
 - **修复豆包工作个人插件升级 `skill name already exists` 重名冲突、强化角色换装/建档分流隔离（`install_hosts.py` / `doubao_plugin_zip.py` / `design-character-lookup` / `partial-wardrobe`）**：`install.py --all-hosts` / `--doubao-work` 在默认 `plugin_zip` 模式下彻底停用向豆包 `.user_skills/` 的双写，自动退役残留 `doubao-skills.txt` 并安全清理 `.user_skills/` 中纯插件托管的重复技能副本（100% 保留用户自建技能与自定义文件），阻断豆包桌面端自动上传独立技能抢占全局技能名及后台 30s 循环重传（`623010003`），同步收紧本地包校验至豆包官方 `≤ 16 MiB` / `≤ 1024` 条目；并严格隔离 `design-character-lookup` 中「已有角色整套换装（一次整图生成）」与「新角色从 0 建档（1:1 大头照拆分合图）」路线，补齐 `partial-wardrobe` 左右肩袖重叠时的防硬缝回贴规范。
 - **多代「源片的源片」剪辑血缘全自动捕获与入库（`studio_deliverable(action="lineage")` / `studio_asset(action="lineage")`）**：剪辑、拼接、烧字幕、去/混配乐全链路自动预嵌入上游祖先链（含原始母片帧区间），定稿时自动保护未入库的原始母片并挂入 Studio Vault `lineage_edges` 血缘图；即便中间过程片被安全清理，仍可随时一键追溯到全部祖父级源片与更上游设定图。
