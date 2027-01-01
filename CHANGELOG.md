@@ -2,6 +2,12 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 技能正文清稿：删掉自我免责写法、补齐来源边界（0.9.7）
+
+- **清掉 6 处自我免责式表述**：`animation-director/SKILL.md` 的交付边界与入口说明、`minimax-h3-design/SKILL.md` 的交付层级与边界清单、`minimax-h3-design/references/production-templates.md` 的模板出处说明、`minimax-h3-design/references/sources.md` 的手册能力摘要，逐条改成直接陈述做了什么、覆盖什么。
+- **通读全部 17 个技能正文后补清 7 处同类写法**（此前按关键词扫描没命中）：`camera-movement/references/animation-rhythm.md` 第 6、8 节的章节标注与文末小节说明、`animation-director/SKILL.md` 的时长规范句、`minimax-h3-design/references/sources.md` 的核查清单小节、`minimax-h3-design/references/design-workflow.md` 的部署教程与安装命令两条、`minimax-h3-design/references/h3-guide.md` 的开源扩写指南条目、`minimax-h3-design/SKILL.md` 的参考目录说明、`camera-movement/references/source-analysis.md` 的取证依据句。改写后正文只保留可直接执行的规则与使用约束。
+- **修复 `animation-director/SKILL.md` 第 4 步整段重复**：同一条运镜规范说明在同一小节里出现两次，删除重复的一次。
+- 三份清单版本号统一升到 0.9.7。
 ## 清除技能内的防御性表述与来源标记，迪士尼动画规则去重收尾（0.9.6）
 
 - **移除技能正文里的防御性表述**：`camera-movement/SKILL.md` 的来源声明段改写为一句直接说明；`animation-director/SKILL.md` 的「范围与来源」说明段、第 2 步的「不宣称是迪士尼官方角色分类」从句、第 4 步的「原包…未取得」从句全部删除或改写，正文只留规则本身与适用范围。
