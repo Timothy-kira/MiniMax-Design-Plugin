@@ -3,14 +3,20 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.9.8）
+## 更新日志（0.9.9）
+
+- **豆包工作个人插件升级闭环打通**：豆包桌面端「插件·技能 → 添加 → 上传插件」上传 `minimax-design-doubao-plugin-v<版本>.zip`，在提示里选「上传并替换」即可替换已安装的个人插件；实测替换 0.9.8 包成功，插件目录与上传包 132 个文件逐一校验一致。
+
+- **不再删除豆包放置的插件技能副本**：豆包会把已装个人插件的技能原样写进 `.user_skills/`，安装器过去把这些目录当重名副本退役掉，等于删掉插件自己的技能。现在只有内容与已装插件不同的残留副本才退役，与插件逐字节一致的目录保留（回执列为 `kept_plugin_skill_copies`）。
+
+- **云端重名判定改为按错误证据**：日志里的 `skill=<名>, id=<数字>` 是同步器在列举已装技能（内置技能与插件技能都在内），不是重名证据；现在只有同一行还报出 623010003 重名错误码时才判定为重名，没有错误证据时不再给出指向「我的技能」的删除指引。
 
 - **镜头节奏分册文末说明再精简**：`camera-movement/references/animation-rhythm.md` 里关于第 6、7、8、9 节归属的那行说明，删掉末尾一句对效力范围的限定，只保留这几节是按 `animation-director` 正文做的操作化。
 
 - **技能正文清稿**：清掉 6 处自我免责式表述，并在通读全部 17 个技能正文后补清 7 处同类写法（章节来源标注、核查清单、部署与安装命令说明、取证依据句等），改写后正文只留可直接执行的规则与使用约束。
 - **修复 `animation-director/SKILL.md` 第 4 步整段重复**：同一条运镜规范说明在同一小节里出现两次，删除重复的一次。
 
-- **修复豆包工作个人插件升级 `skill name already exists` 重名冲突、强化角色换装/建档分流隔离（`install_hosts.py` / `doubao_plugin_zip.py` / `design-character-lookup` / `partial-wardrobe`）**：`install.py --all-hosts` / `--doubao-work` 在默认 `plugin_zip` 模式下彻底停用向豆包 `.user_skills/` 的双写，自动退役残留 `doubao-skills.txt` 并安全清理 `.user_skills/` 中纯插件托管的重复技能副本（100% 保留用户自建技能与自定义文件），阻断豆包桌面端自动上传独立技能抢占全局技能名及后台 30s 循环重传（`623010003`），同步收紧本地包校验至豆包官方 `≤ 16 MiB` / `≤ 1024` 条目；并严格隔离 `design-character-lookup` 中「已有角色整套换装（一次整图生成）」与「新角色从 0 建档（1:1 大头照拆分合图）」路线，补齐 `partial-wardrobe` 左右肩袖重叠时的防硬缝回贴规范。
+- **修复豆包工作个人插件升级 `skill name already exists` 重名冲突、强化角色换装/建档分流隔离（`install_hosts.py` / `doubao_plugin_zip.py` / `design-character-lookup` / `partial-wardrobe`）**：`install.py --all-hosts` / `--doubao-work` 在默认 `plugin_zip` 模式下彻底停用向豆包 `.user_skills/` 的双写，自动退役残留 `doubao-skills.txt` 并清理 `.user_skills/` 中与已装插件内容不一致的残留副本（与插件逐字节一致的目录保留，100% 保留用户自建技能与自定义文件），阻断豆包桌面端自动上传独立技能抢占全局技能名及后台 30s 循环重传（`623010003`），同步收紧本地包校验至豆包官方 `≤ 16 MiB` / `≤ 1024` 条目；并严格隔离 `design-character-lookup` 中「已有角色整套换装（一次整图生成）」与「新角色从 0 建档（1:1 大头照拆分合图）」路线，补齐 `partial-wardrobe` 左右肩袖重叠时的防硬缝回贴规范。
 - **多代「源片的源片」剪辑血缘全自动捕获与入库（`studio_deliverable(action="lineage")` / `studio_asset(action="lineage")`）**：剪辑、拼接、烧字幕、去/混配乐全链路自动预嵌入上游祖先链（含原始母片帧区间），定稿时自动保护未入库的原始母片并挂入 Studio Vault `lineage_edges` 血缘图；即便中间过程片被安全清理，仍可随时一键追溯到全部祖父级源片与更上游设定图。
 
 - **零波形图结构化声音感知 `inspect_edit_audio`、零配置加速 Whisper、VLM 画面检视与分镜切点持久化复用**：新增 `inspect_edit_audio`（内置 Silero VAD ONNX + 10ms 多频段分析，`<0.15s` 直出人声起止、`breath_or_mouth` 气口、`transient_sfx` 动作声及对齐过零点与帧边界的静音下刀帧 `best_cut_frame`，0 张波形图）；`extract_edit_dialogue` 免传 `model`/`cache` 路径，自动启用 VAD 防静音幻觉、跨平台自适应 CUDA `float16` / Apple Silicon / 多物理核 CPU `int8` 与温热模型缓存，支持直出 `.srt`/`.ass`；`inspect_edit_media` 输出固定 `≤1536×1152` 大字号 `.jpg` 故事板并按视频内容指纹自动持久化 `cut_frames` 与 `shots`（支持 `save_cuts=True` 固化精修切点、`probe_edit_media` 直读 `cached_shots`、`assemble_edit_video` 直接按 `shot`/`shots` 镜号剪辑复用）。

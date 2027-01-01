@@ -693,13 +693,13 @@ def doubao_all_workspaces():
     return workspaces
 
 
-def has_doubao_personal_plugin(workspace, plugin_name="minimax-design"):
-    """Return True if Doubao Work's workspace/plugins/ holds an installed personal plugin named plugin_name."""
+def _doubao_installed_plugin_dir(workspace, plugin_name="minimax-design"):
+    """Return the installed personal plugin directory inside Doubao Work's workspace, if present."""
     if workspace is None:
-        return False
-    plugins_root = workspace / "plugins"
+        return None
+    plugins_root = Path(workspace) / "plugins"
     if not plugins_root.is_dir():
-        return False
+        return None
     for plugin_dir in sorted(plugins_root.iterdir()):
         if not plugin_dir.is_dir():
             continue
@@ -711,8 +711,13 @@ def has_doubao_personal_plugin(workspace, plugin_name="minimax-design"):
         except (UnicodeDecodeError, ValueError):
             continue
         if manifest.get("name") == plugin_name:
-            return True
-    return False
+            return plugin_dir
+    return None
+
+
+def has_doubao_personal_plugin(workspace, plugin_name="minimax-design"):
+    """Return True if Doubao Work's workspace/plugins/ holds an installed personal plugin named plugin_name."""
+    return _doubao_installed_plugin_dir(workspace, plugin_name) is not None
 
 
 _MANAGED_SKILL_ALLOWED_TOP = {"SKILL.md", "meta.yaml", "agents", "references", "scripts", "assets"}
@@ -751,13 +756,43 @@ def _classify_doubao_user_skill_dir(candidate, skill):
     return "pure_managed", []
 
 
-def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=None):
-    """Find MiniMax-Design duplicate skill dirs in .user_skills that would hijack Doubao Cloud skill names.
+def _doubao_dir_files(directory):
+    """Map every file under `directory` to its bytes keyed by relative posix path (None if unreadable)."""
+    if directory is None or not directory.is_dir():
+        return None
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        blob = read_file(path)
+        if blob is None:
+            return None
+        files[str(path.relative_to(directory)).replace(os.sep, "/")] = blob
+    return files
 
-    Doubao Desktop automatically uploads every folder inside `.user_skills/` to Doubao Cloud as a
-    standalone personal skill (`source_type=USER`). Those standalone cloud skills share one namespace
-    with personal plugin skills, causing Doubao's 'Update Personal Plugin' ZIP uploader to fail with
-    `Error: skill name already exists` and causing an endless 30s background upload retry loop (`623010003`).
+
+def _doubao_user_skill_matches_plugin(candidate, plugin_skill_dir):
+    """True when `.user_skills/<skill>` is an exact copy of the installed personal plugin's own skill.
+
+    Doubao Desktop materialises the skills of an installed personal plugin into `.user_skills/`.
+    Those folders are the plugin's local copy, so removing them deletes the plugin's own skill
+    instead of a stray duplicate.
+    """
+    expected = _doubao_dir_files(plugin_skill_dir)
+    actual = _doubao_dir_files(candidate)
+    if not expected or actual is None:
+        return False
+    if set(expected) != set(actual):
+        return False
+    return all(actual[key] == expected[key] for key in expected)
+
+
+def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=None):
+    """Find stale MiniMax-Design skill copies in .user_skills that shadow the installed plugin.
+
+    Doubao Desktop keeps the skills of an installed personal plugin in `.user_skills/`, so a folder
+    that matches the installed plugin byte for byte is the plugin's own local copy and is kept.
+    A folder whose content differs from the installed plugin is a leftover duplicate and is retired.
     Only pure managed copies (matching frontmatter name and containing zero custom user files) are retired.
     Paths listed in `exclude` (previously retired folders that Doubao Cloud re-downloaded) are never retired again.
     """
@@ -765,6 +800,7 @@ def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=N
     exclude_keys = {_doubao_skill_path_key(path) for path in (exclude or ())}
     retire_dirs = []
     preserved_custom = []
+    kept_plugin_copies = []
     seen_dirs = set()
     for workspace in workspaces:
         if workspace is None:
@@ -772,12 +808,12 @@ def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=N
         skills_dir = workspace / ".user_skills"
         if not skills_dir.is_dir() or is_link(skills_dir):
             continue
+        plugin_dir = _doubao_installed_plugin_dir(workspace)
         for skill in managed:
             candidate = skills_dir / skill
             if not candidate.is_dir() or is_link(candidate):
                 continue
-            if _doubao_skill_path_key(candidate) in exclude_keys:
-                continue
+            excluded = _doubao_skill_path_key(candidate) in exclude_keys
             resolved = candidate.resolve()
             if resolved in seen_dirs:
                 continue
@@ -786,8 +822,15 @@ def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=N
             if kind == "custom":
                 preserved_custom.append({"path": str(candidate), "skill": skill, "custom_files": custom})
             elif kind == "pure_managed":
+                if plugin_dir is not None and _doubao_user_skill_matches_plugin(
+                    candidate, plugin_dir / "skills" / skill
+                ):
+                    kept_plugin_copies.append({"path": str(candidate), "skill": skill})
+                    continue
+                if excluded:
+                    continue
                 retire_dirs.append(candidate)
-    return retire_dirs, preserved_custom
+    return retire_dirs, preserved_custom, kept_plugin_copies
 
 
 def inspect_doubao_conflicting_user_skills(workspaces, release):
@@ -840,24 +883,26 @@ def _doubao_retired_user_skill_paths(storage):
 
 
 DOUBAO_CLOUD_DUPLICATE_SKILL_ACTION = (
-    "到豆包「插件·技能·伙伴 → 技能 → 我的技能」删除同名技能，再回「插件」页点「更新个人插件」，然后重启豆包桌面端。"
+    "豆包云端已存在同名独立技能（日志报出 623010003 重名错误）。请到豆包「插件·技能·伙伴 → 技能 → 我的技能」"
+    "确认它是独立技能、不是 MiniMax Design 提供的技能，确认后删除；再回「插件」页「添加 → 上传插件」，"
+    "在提示里选「上传并替换」，最后重启豆包桌面端。"
 )
 
 
 def doubao_reappeared_warning(paths):
     names = ", ".join(sorted({Path(path).name for path in paths}))
     return (
-        "退役后豆包云端又把同名技能回灌到 .user_skills（只报告、不自动删除）："
-        + ", ".join(paths)
-        + "。请到豆包「插件·技能·伙伴 → 技能 → 我的技能」删除同名技能（"
+        "豆包把已安装个人插件的技能写回 .user_skills（"
         + names
-        + "），再回「插件」页点「更新个人插件」，然后重启豆包桌面端。"
+        + "）：这是豆包放置插件技能本地副本的正常行为，下次上传个人插件会覆盖成新版本，"
+        "不需要在「插件·技能·伙伴 → 技能 → 我的技能」里删除。"
     )
 
 
 _DOUBAO_SDK_LOG_FILE = re.compile(r"^saman_\d{4}\.\d{4}\.\d+\.log$")
 _DOUBAO_CLOUD_API_CODE_TOKEN = b"api_code=623010003"
 _DOUBAO_CLOUD_SKILL_ID_PATTERN = re.compile(rb"(?:^|[\s,])skill=([A-Za-z0-9._-]+),\s*id=(\d+)(?=[,\s]|$)")
+_DOUBAO_CLOUD_SKILL_NAME_PATTERN = re.compile(rb"(?:^|[\s,])skill(?:_name)?=([A-Za-z0-9._-]+)")
 _DOUBAO_CLOUD_LOG_MESSAGE_PATTERNS = (
     ("dirty_hash_changed", b"IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk"),
     ("start_user_skill_upload", b"StartUserSkillUpload: Prepare USER skill upload snapshot"),
@@ -892,6 +937,11 @@ def probe_doubao_cloud_duplicate_skills(skill_names, *, log_dir=None, files=None
     and `plugin_skills` (lines containing any release skill name). `api_code=623010003` is counted
     both inside each scope and file-wide (`file_api_code_623010003`). Missing directories or files
     return an empty report with an explicit status/reason and never raise.
+
+    `cloud_skill_ids` only lists skills seen on a line that also reports the duplicate-skill error
+    (`api_code=623010003`). A bare `skill=<name>, id=<id>` pair is the agent workspace sync planner
+    listing the skills it has installed - including the ones the personal plugin provides - and is
+    never evidence that a duplicate exists.
     """
     names = sorted({str(name) for name in (skill_names or ()) if name}) or ["minimax-design"]
     name_set = set(names)
@@ -937,7 +987,7 @@ def probe_doubao_cloud_duplicate_skills(skill_names, *, log_dir=None, files=None
             return report
     else:
         files = [Path(path) for path in files]
-    cloud_ids = set()
+    cloud_ids = {}
     scanned = 0
     for path in files:
         try:
@@ -954,11 +1004,16 @@ def probe_doubao_cloud_duplicate_skills(skill_names, *, log_dir=None, files=None
                     matches = [key for key, token in _DOUBAO_CLOUD_LOG_MESSAGE_PATTERNS if token in line]
                     if not matches and not api_hits and b", id=" not in line:
                         continue
-                    if b"skill=" in line and b", id=" in line:
+                    if api_hits:
+                        # Only a line that reports the duplicate-skill error counts as evidence.
                         for match in _DOUBAO_CLOUD_SKILL_ID_PATTERN.finditer(line):
                             skill = match.group(1).decode("utf-8", errors="replace")
                             if skill in name_set:
-                                cloud_ids.add((skill, match.group(2).decode("ascii")))
+                                cloud_ids.setdefault(skill, set()).add(match.group(2).decode("ascii"))
+                        for match in _DOUBAO_CLOUD_SKILL_NAME_PATTERN.finditer(line):
+                            skill = match.group(1).decode("utf-8", errors="replace")
+                            if skill in name_set:
+                                cloud_ids.setdefault(skill, set())
                     in_minimax = b"minimax-design" in line
                     in_plugin = in_minimax or any(name in line for name in encoded_names)
                     if not (in_minimax or in_plugin):
@@ -980,23 +1035,33 @@ def probe_doubao_cloud_duplicate_skills(skill_names, *, log_dir=None, files=None
     if not scanned and report["unreadable_files"]:
         report["status"] = "scan_failed"
         report["reason"] = "None of the Doubao SDK log files could be read"
-    report["cloud_skill_ids"] = [
-        {"skill": skill, "cloud_id": cloud_id} for skill, cloud_id in sorted(cloud_ids)
-    ]
+    report["cloud_skill_ids"] = []
+    for skill, ids in sorted(cloud_ids.items()):
+        observed = sorted(value for value in ids if value)
+        report["cloud_skill_ids"].append({"skill": skill, "cloud_id": observed[0] if observed else None})
     return report
 
 
 def _doubao_cloud_duplicate_skill_entries(skill_names, cloud_skill_ids):
-    """Name + observed cloud id (or None when unavailable) + recommended manual action for each skill."""
+    """Name + observed cloud id (or None when unavailable) + recommended manual action for each skill.
+
+    Only skills that the log actually flagged with the duplicate-skill error are listed: a skill
+    that only shows up in the agent workspace skill registry is provided by the personal plugin
+    itself and must not be deleted from the account.
+    """
     observed = {}
     for item in cloud_skill_ids:
         skill = item.get("skill")
-        if skill in skill_names:
-            observed.setdefault(skill, set()).add(str(item.get("cloud_id")))
+        if skill not in skill_names:
+            continue
+        cloud_id = item.get("cloud_id")
+        observed.setdefault(skill, set())
+        if cloud_id:
+            observed[skill].add(str(cloud_id))
     entries = []
-    for skill in sorted(skill_names):
-        ids = sorted(observed.get(skill, ())) or [None]
-        for cloud_id in ids:
+    for skill in sorted(observed):
+        ids = sorted(observed[skill])
+        for cloud_id in (ids or [None]):
             entries.append({
                 "skill": skill,
                 "cloud_id": cloud_id,
@@ -1213,6 +1278,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     doubao_enabled = False
     retire_user_skill_dirs = []
     preserved_custom_user_skills = []
+    kept_plugin_skill_copies = []
     retired_reappeared_user_skills = []
 
     candidate_ws = list(all_doubao_ws)
@@ -1243,15 +1309,21 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             item["path"] for item in preexisting_conflicts
             if _doubao_skill_path_key(item["path"]) in previous_retired_user_skills
         ]
-        retire_user_skill_dirs, preserved_custom_user_skills = plan_retire_doubao_conflicting_user_skills(
+        (
+            retire_user_skill_dirs,
+            preserved_custom_user_skills,
+            kept_plugin_skill_copies,
+        ) = plan_retire_doubao_conflicting_user_skills(
             plugin_workspaces, release, exclude=reappeared_protected
         )
         retire_keys = {_doubao_skill_path_key(path) for path in retire_user_skill_dirs}
         preserved_keys = {_doubao_skill_path_key(item["path"]) for item in preserved_custom_user_skills}
+        kept_keys = {_doubao_skill_path_key(item["path"]) for item in kept_plugin_skill_copies}
         retired_reappeared_user_skills = sorted({
             item["path"] for item in preexisting_conflicts
             if _doubao_skill_path_key(item["path"]) not in retire_keys
             and _doubao_skill_path_key(item["path"]) not in preserved_keys
+            and _doubao_skill_path_key(item["path"]) not in kept_keys
         })
     elif saved_skills_path is not None:
         if saved_skills_path.is_dir():
@@ -1333,10 +1405,15 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         if retire_user_skill_dirs:
             doubao_receipt["retired_conflicting_user_skills"] = [str(p) for p in retire_user_skill_dirs]
             doubao_receipt["cloud_conflict_cleanup_hint"] = (
-                "Local duplicate .user_skills copies were retired so Doubao Desktop stops re-uploading them. "
-                "If Doubao Plugin Manager still reports 'skill name already exists', delete the duplicate "
-                "standalone skills under '插件·技能·伙伴 → 技能 → 我的技能', then click '更新个人插件' on MiniMax Design."
+                "Stale .user_skills copies that differ from the installed personal plugin were retired. "
+                "Folders that match the installed plugin are kept: Doubao Desktop stores the plugin's "
+                "skills there, and deleting them removes the plugin's own local copy. If Doubao still "
+                "reports 'skill name already exists', delete only the standalone skill under "
+                "'插件·技能·伙伴 → 技能 → 我的技能', then re-upload the personal plugin from "
+                "'插件 → 添加 → 上传插件' and choose '上传并替换'."
             )
+        if kept_plugin_skill_copies:
+            doubao_receipt["kept_plugin_skill_copies"] = kept_plugin_skill_copies
         if preserved_custom_user_skills:
             doubao_receipt["preserved_custom_user_skills"] = preserved_custom_user_skills
         if doubao_skills is None:

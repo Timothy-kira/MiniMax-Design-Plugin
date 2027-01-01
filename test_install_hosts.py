@@ -564,14 +564,12 @@ class HostInstallTests(unittest.TestCase):
         )
         self.assertEqual(self.snapshot_tree(user_skills), before)
         self.assertTrue((user_skills / "camera-movement/SKILL.md").is_file())
-        self.assertIn("不自动删除", dw2["retired_conflicting_user_skills_warning"])
+        self.assertIn(".user_skills", dw2["retired_conflicting_user_skills_warning"])
+        self.assertIn("不需要在", dw2["retired_conflicting_user_skills_warning"])
         self.assertIn("我的技能", dw2["retired_conflicting_user_skills_warning"])
         self.assertEqual(json.loads((installer_state / "doubao-work-connectors.json").read_bytes()), dw2)
-        cloud_entries = {entry["skill"]: entry for entry in dw2["doubao_cloud_duplicate_skills"]}
-        self.assertIn("camera-movement", cloud_entries)
-        self.assertIn("我的技能", cloud_entries["camera-movement"]["action_required"])
-        self.assertIn("更新个人插件", cloud_entries["camera-movement"]["action_required"])
-        self.assertIn("重启豆包桌面端", cloud_entries["camera-movement"]["action_required"])
+        # Without a duplicate-skill error in the log no skill is reported as a cloud duplicate.
+        self.assertEqual(dw2["doubao_cloud_duplicate_skills"], [])
         self.assertEqual(dw2["doubao_cloud_skill_log"]["status"], "no_log_dir")
 
         # Repeated installs stay idempotent and never delete the re-downloaded copy.
@@ -580,6 +578,47 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(
             third["doubao_work"]["retired_conflicting_user_skills_reappeared"],
             [str(user_skills / "camera-movement")],
+        )
+
+    def test_doubao_plugin_zip_mode_keeps_the_installed_plugin_skill_copies(self):
+        user_data = self.storage / "Doubao/User Data"
+        ws = user_data / "Default/.doubao/agent_mode/workspace"
+        user_skills = ws / ".user_skills"
+        plugin_dir = ws / "plugins/495579668738"
+        user_data.mkdir(parents=True)
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n",
+        )
+        entry_source = self.release / "integrations/doubao/minimax-design/SKILL.md"
+        entry_source.parent.mkdir(parents=True, exist_ok=True)
+        entry_source.write_text("---\nname: minimax-design\ndescription: Entry\n---\nEntry v2\n", encoding="utf-8")
+
+        # Doubao Desktop materialises the personal plugin's skills into .user_skills.
+        (plugin_dir / "skills/camera-movement").mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(json.dumps({"name": "minimax-design"}), encoding="utf-8")
+        plugin_copy = plugin_dir / "skills/camera-movement/SKILL.md"
+        plugin_copy.write_text(
+            "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n", encoding="utf-8"
+        )
+        materialised = user_skills / "camera-movement/SKILL.md"
+        materialised.parent.mkdir(parents=True)
+        materialised.write_bytes(plugin_copy.read_bytes())
+        # A leftover copy that differs from the installed plugin is still retired.
+        stale = user_skills / "minimax-design/SKILL.md"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("---\nname: minimax-design\ndescription: Old\n---\nOld entry\n", encoding="utf-8")
+
+        result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=None, doubao_only=True)
+        dw = result["doubao_work"]
+        self.assertTrue(materialised.is_file())
+        self.assertFalse(stale.exists())
+        kept = {item["skill"] for item in dw["kept_plugin_skill_copies"]}
+        self.assertEqual(kept, {"camera-movement"})
+        self.assertEqual(
+            [Path(path).name for path in dw["retired_conflicting_user_skills"]],
+            ["minimax-design"],
         )
 
     def test_doubao_cloud_log_probe_reports_scopes_ids_and_handles_missing_dir(self):
@@ -635,13 +674,16 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(plugin_counts["enter_cooldown"], 1)
         self.assertEqual(plugin_counts["skip_during_cooldown"], 1)
         self.assertEqual(plugin_counts["api_code_623010003"], 2)
+        # Only skills seen on a line that reports the duplicate-skill error count as duplicates.
         self.assertEqual(
             report["cloud_skill_ids"],
             [
-                {"skill": "camera-movement", "cloud_id": "488990216450"},
-                {"skill": "minimax-design", "cloud_id": "490002442498"},
+                {"skill": "camera-movement", "cloud_id": None},
+                {"skill": "studio-vault", "cloud_id": None},
             ],
         )
+        # A bare skill=... registry entry is not duplicate evidence.
+        self.assertNotIn("minimax-design", [entry["skill"] for entry in report["cloud_skill_ids"]])
 
         missing = installers.probe_doubao_cloud_duplicate_skills(names, files=[log_dir / "nope.log"])
         self.assertEqual(missing["status"], "scan_failed")
@@ -695,8 +737,8 @@ class HostInstallTests(unittest.TestCase):
         self.assertEqual(counts["external_save_failed"], 1)
         self.assertEqual(report["cloud_skill_log"]["file_api_code_623010003"], 1)
         entries = {entry["skill"]: entry for entry in report["cloud_duplicate_skills"]}
-        self.assertEqual(entries["camera-movement"]["cloud_id"], "488990216450")
-        self.assertIsNone(entries["minimax-design"]["cloud_id"])
+        self.assertIsNone(entries["camera-movement"]["cloud_id"])
+        self.assertNotIn("minimax-design", entries)
         self.assertIn("我的技能", entries["camera-movement"]["action_required"])
         self.assertEqual(self.snapshot_tree(self.storage), before)
 
@@ -737,7 +779,9 @@ class DoubaoCloudLogRealFileTests(unittest.TestCase):
         self.assertEqual(counts["enter_cooldown"], 68)
         self.assertEqual(counts["skip_during_cooldown"], 602)
         self.assertEqual(report["file_api_code_623010003"], 2040)
-        self.assertEqual(len(report["cloud_skill_ids"]), 17)
+        # 15 of the release skills are named on a line that carries the duplicate-skill error.
+        self.assertEqual(len(report["cloud_skill_ids"]), 15)
+        self.assertTrue(all(entry["skill"] in names for entry in report["cloud_skill_ids"]))
 
     @unittest.skipUnless(
         (_REAL_DOUBAO_LOG_DIR / "saman_2026.1231.4.log").is_file(),
