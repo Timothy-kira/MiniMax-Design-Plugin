@@ -91,6 +91,13 @@ def dispatch(packet, *, progress=None):
     if method != "tools/call":
         raise NotImplementedError(method)
     try:
+        import call_log
+
+        entry = call_log.timed(source="mcp", server="minimax-design-compute",
+                               tool=params.get("name"), args=params.get("arguments"))
+    except Exception:
+        entry = None
+    try:
         name = params["name"]
         if local_notifications and name in NATIVE_CHAT_TOOLS:
             raise ValueError("This connector uses local job notifications. Use video_status or job_report.")
@@ -108,10 +115,18 @@ def dispatch(packet, *, progress=None):
             raise ValueError(arg_err)
         result = tool(**args)
         structured = result if isinstance(result, dict) else {"items": result}
-        return {"structuredContent": structured,
-                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+        payload = {"structuredContent": structured,
+                   "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+        if entry is not None:
+            entry.ok()
+        return payload
     except Exception as error:
+        if entry is not None:
+            entry.fail(error)
         return {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+    finally:
+        if entry is not None:
+            entry.close()
 
 
 def is_local_read(packet):

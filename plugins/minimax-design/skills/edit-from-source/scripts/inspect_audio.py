@@ -508,4 +508,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        from call_log_cli import run_logged
+    except Exception:
+        raise SystemExit(main())
+    raise SystemExit(run_logged("inspect_audio.py", main, subcommand=False))

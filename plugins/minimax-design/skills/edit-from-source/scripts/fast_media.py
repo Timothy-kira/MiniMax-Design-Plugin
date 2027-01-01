@@ -3955,4 +3955,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        from call_log_cli import run_logged
+    except Exception:
+        main()
+    else:
+        raise SystemExit(run_logged("fast_media.py", main))

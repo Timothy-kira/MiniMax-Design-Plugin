@@ -43,6 +43,9 @@ ENTITY_KINDS = ("character", "scene", "prop", "voice", "style", "theme", "group"
 SCRIPT_KINDS = ("series", "season", "episode", "special", "au", "draft", "other")
 PROJECT_KINDS = ("universe", "workspace", "shared_pool")
 SEARCH_SCOPES = ("all", "current_script", "universe", "reusable")
+FTS_REF_KINDS = ("asset", "entity", "script", "relation", "collection", "project", "prompt")
+PROMPT_REF_PREFIX = "prm:"
+_PROMPT_INDEX_MAX_CHARS = 262144
 SELECTION_STATES = ("candidate", "selected", "rejected", "final")
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif"}
@@ -1858,21 +1861,57 @@ def _add_items(conn, cid: str, refs: list) -> None:
 # Search
 # --------------------------------------------------------------------------------------------------
 
+def _prompt_search_view(conn: sqlite3.Connection, prompt_path: str) -> dict[str, Any]:
+    rows = conn.execute("SELECT * FROM prompt_links WHERE prompt_path = ? ORDER BY slot_tag", (prompt_path,)).fetchall()
+    return {
+        "ref_id": prompt_ref_id(prompt_path),
+        "prompt_path": prompt_path,
+        "title": Path(prompt_path).stem,
+        "slot_tags": [r["slot_tag"] for r in rows],
+        "asset_ids": sorted({r["asset_id"] for r in rows if r["asset_id"]}),
+        "updated_at": max((r["updated_at"] for r in rows), default=None),
+    }
+
+
 def studio_search(query: str | None = None, *, types: list[str] | None = None, asset_tier: str | None = None,
                   kind: str | None = None, category: str | None = None, reuse_scope: str | None = None,
-                  entity: str | None = None, script_id: str | None = None, scope: str = "all",
+                  entity: str | None = None, script_id: str | None = None, scope: str | None = None,
                   exclude_script_id: str | None = None, co_appears_with: list[str] | None = None,
                   project_id: str | None = None, tags: list[str] | None = None, include_inactive: bool = False,
                   limit: int = 30, offset: int = 0) -> dict[str, Any]:
+    """Search the vault. ``scope=None`` keeps the historical behavior (equivalent to ``scope="all"``).
+
+    Additional ``scope`` values: ``"prompts"`` searches only indexed prompt Markdown documents and returns them
+    under ``out["prompts"]``; an FTS ref_kind (asset/entity/script/relation/collection/project) restricts the
+    full-text matches to that kind.
+    """
     limit, offset = _limit(limit, offset, maximum=200)
-    _choice(scope, SEARCH_SCOPES, "scope")
+    scope = "all" if scope is None else scope
+    prompt_scope = scope in ("prompts", "prompt")
+    ref_kind_scope = scope if (not prompt_scope and scope in FTS_REF_KINDS) else None
+    if not prompt_scope and ref_kind_scope is None:
+        _choice(scope, SEARCH_SCOPES, "scope")
     types = types or ["asset", "entity", "script"]
     out: dict[str, Any] = {"query": query, "scope": scope}
     with connect() as conn:
         sid = resolve_script(conn, script_id)
         if scope in ("current_script", "universe") and not sid:
             raise ValueError(f"scope={scope} needs script_id")
-        matched = set(fts_ids(conn, query, None, limit=5000)) if query else None
+        if prompt_scope:
+            matched = set(fts_ids(conn, query, ["prompt"], limit=5000)) if query else None
+            if matched is None:
+                rows = conn.execute("SELECT prompt_path, MAX(updated_at) AS ts FROM prompt_links GROUP BY prompt_path "
+                                    "ORDER BY ts DESC, prompt_path LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+            else:
+                keys = [rid[len(PROMPT_REF_PREFIX):] for rid in matched if rid.startswith(PROMPT_REF_PREFIX)]
+                rows = [] if not keys else conn.execute(
+                    "SELECT prompt_path, MAX(updated_at) AS ts FROM prompt_links "
+                    "WHERE prompt_path IN (SELECT value FROM json_each(?)) GROUP BY prompt_path "
+                    "ORDER BY ts DESC, prompt_path LIMIT ? OFFSET ?",
+                    (json.dumps(keys), limit, offset)).fetchall()
+            out["prompts"] = [_prompt_search_view(conn, r["prompt_path"]) for r in rows]
+            return out
+        matched = set(fts_ids(conn, query, [ref_kind_scope] if ref_kind_scope else None, limit=5000)) if query else None
         if "asset" in types:
             clauses, params = [], []
             if not include_inactive:
@@ -1947,6 +1986,12 @@ def studio_search(query: str | None = None, *, types: list[str] | None = None, a
         if "relation" in types and matched is not None:
             out["relations"] = [_rel_view(conn, conn.execute("SELECT * FROM entity_relations WHERE id = ?", (i,)).fetchone())
                                 for i in matched if i.startswith("rel-")][:limit]
+        if ref_kind_scope in ("collection", "project") and matched is not None:
+            prefix, table = (("col-", "collections") if ref_kind_scope == "collection"
+                             else ("prj-", "projects"))
+            ids = [i for i in matched if i.startswith(prefix)]
+            out[table] = [dict(r) for r in conn.execute(
+                f"SELECT * FROM {table} WHERE id IN ({','.join('?' * len(ids))})", ids)] if ids else []
         for hook in _SEARCH_HOOKS:
             try:
                 out.update(hook(conn, matched, types, limit) or {})
@@ -1966,6 +2011,60 @@ def register_search_hook(fn) -> None:
 # --------------------------------------------------------------------------------------------------
 # Prompt links (bidirectional with <prompt>.assets.json)
 # --------------------------------------------------------------------------------------------------
+
+def prompt_ref_id(prompt_path: str | Path) -> str:
+    """Stable vault_fts ref_id for a prompt Markdown document (never collides with ast-/ent-/scr-/rel- ids)."""
+    return PROMPT_REF_PREFIX + path_key(prompt_path)
+
+
+def _drop_prompt_doc(conn: sqlite3.Connection, prompt_path: str | Path) -> None:
+    conn.execute("DELETE FROM vault_fts WHERE ref_id = ?", (prompt_ref_id(prompt_path),))
+
+
+def _index_prompt_doc(conn: sqlite3.Connection, prompt_path: str | Path) -> str | None:
+    """(Re)index one prompt Markdown document under ref_kind='prompt'; drop the entry when the file is unreadable."""
+    rid = prompt_ref_id(prompt_path)
+    doc_path = Path(prompt_path)
+    try:
+        body = doc_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        conn.execute("DELETE FROM vault_fts WHERE ref_id = ?", (rid,))
+        return None
+    _reindex(conn, "prompt", rid, [doc_path.stem, body[:_PROMPT_INDEX_MAX_CHARS]])
+    return rid
+
+
+def refresh_prompt_index(prompt_path: str | Path | None = None) -> dict[str, Any]:
+    """Backfill/reconcile vault_fts rows for prompt_links prompt documents.
+
+    With ``prompt_path`` only that document is refreshed; otherwise every prompt referenced by prompt_links is
+    re-indexed and orphan ``ref_kind='prompt'`` rows (unlinked or deleted Markdown) are pruned.
+    """
+    with connect(True) as conn:
+        if prompt_path is not None:
+            keys = [path_key(prompt_path)]
+        else:
+            keys = [r[0] for r in conn.execute("SELECT DISTINCT prompt_path FROM prompt_links")]
+        indexed, unlinked, missing = [], [], []
+        for key in keys:
+            linked = conn.execute("SELECT 1 FROM prompt_links WHERE prompt_path = ? LIMIT 1", (key,)).fetchone()
+            if not linked:
+                _drop_prompt_doc(conn, key)
+                unlinked.append(key)
+                continue
+            if _index_prompt_doc(conn, key):
+                indexed.append(key)
+            else:
+                missing.append(key)
+        orphans: list[str] = []
+        if prompt_path is None:
+            known = {prompt_ref_id(k) for k in keys}
+            orphans = [r[0] for r in conn.execute("SELECT ref_id FROM vault_fts WHERE ref_kind = 'prompt'")
+                       if r[0] not in known]
+            for rid in orphans:
+                conn.execute("DELETE FROM vault_fts WHERE ref_id = ?", (rid,))
+        return {"indexed": indexed, "unlinked": unlinked, "missing_files": missing, "orphans_removed": orphans}
+
 
 def sync_prompt_links(prompt_path: str, slots: list[dict[str, Any]], *, script_id: str | None = None,
                       register_missing: bool = True) -> dict[str, Any]:
@@ -2008,10 +2107,16 @@ def sync_prompt_links(prompt_path: str, slots: list[dict[str, Any]], *, script_i
                     old = conn.execute("SELECT version_no FROM asset_versions WHERE id = ?", (vid,)).fetchone()
                     outdated.append({"tag": tag, "asset_id": aid, "bound_version": f"v{old[0]}" if old else vid,
                                      "current_version": f"v{cur[1]}", "current_path": cur[2]})
+        prompt_key = path_key(prompt_path)
         stale = [r[0] for r in conn.execute("SELECT slot_tag FROM prompt_links WHERE prompt_path = ?",
-                                            (path_key(prompt_path),)) if r[0] not in keep]
+                                            (prompt_key,)) if r[0] not in keep]
         for tag in stale:
-            conn.execute("DELETE FROM prompt_links WHERE prompt_path = ? AND slot_tag = ?", (path_key(prompt_path), tag))
+            conn.execute("DELETE FROM prompt_links WHERE prompt_path = ? AND slot_tag = ?", (prompt_key, tag))
+        # Keep the prompt Markdown document indexed alongside its prompt_links rows (drop it once fully unlinked).
+        if conn.execute("SELECT 1 FROM prompt_links WHERE prompt_path = ? LIMIT 1", (prompt_key,)).fetchone():
+            _index_prompt_doc(conn, prompt_key)
+        else:
+            _drop_prompt_doc(conn, prompt_key)
     return {"linked": linked, "outdated_assets": outdated}
 
 
@@ -2059,6 +2164,7 @@ def scan_folder(root_path: str | None, *, project_id: str | None = None, registe
         for series in found["series"]:
             series_scripts += _import_series(conn, Path(series), pid)
         prompt_links = 0
+        prompt_docs: set[str] = set()
         for binding in found["prompt_bindings"]:
             try:
                 doc = json.loads(Path(binding).read_text(encoding="utf-8"))
@@ -2072,7 +2178,10 @@ def scan_folder(root_path: str | None, *, project_id: str | None = None, registe
                     prompt_md = binding[: -len(".assets.json")] + ".md"
                     conn.execute("INSERT OR REPLACE INTO prompt_links VALUES (?,?,?,?,?,?)",
                                  (path_key(prompt_md), slot.get("tag") or "", aid, vid, slot.get("sha256"), now_iso()))
+                    prompt_docs.add(path_key(prompt_md))
                     prompt_links += 1
+        for prompt_md in sorted(prompt_docs):
+            _index_prompt_doc(conn, prompt_md)
         media = 0
         if register_media:
             for cur, dirs, files in os.walk(root):

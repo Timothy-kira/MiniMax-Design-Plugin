@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -54,6 +55,12 @@ class HostInstallTests(unittest.TestCase):
         source = {"mcpServers": {"minimax-design-compute": {"command": "uvw"}}}
         (plugin / ".mcp.json").write_text(json.dumps(source), encoding="utf-8")
         (plugin / "mcp_config.json").write_text("{}", encoding="utf-8")
+
+    def snapshot_tree(self, directory):
+        return {
+            path.relative_to(directory).as_posix(): path.read_bytes()
+            for path in sorted(directory.rglob("*")) if path.is_file()
+        }
 
     def deploy(self, activate, **options):
         output = StringIO()
@@ -350,6 +357,14 @@ class HostInstallTests(unittest.TestCase):
             "---\nname: camera-movement\ndescription: Camera v1\n---\nCamera instructions v1\n",
         )
         prior = [installers.read_package(target) for target in self.targets]
+        user_data = self.storage / "Doubao/User Data"
+        ws = user_data / "Default/.doubao/agent_mode/workspace"
+        user_skills = ws / ".user_skills"
+        personal = user_skills / "private-skill/SKILL.md"
+        personal.parent.mkdir(parents=True)
+        personal.write_text("---\nname: private-skill\n---\nkeep me\n", encoding="utf-8")
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        user_skills_before = self.snapshot_tree(user_skills)
 
         result = self.deploy(lambda *_: self.fail("registered Codex"), doubao_skills=None, doubao_only=True)
 
@@ -357,6 +372,9 @@ class HostInstallTests(unittest.TestCase):
         dw = result["doubao_work"]
         self.assertEqual(dw["mode"], "plugin_zip")
         self.assertNotIn("skills_dir", dw)
+        self.assertEqual(self.snapshot_tree(user_skills), user_skills_before)
+        self.assertFalse((user_skills / "camera-movement").exists())
+        self.assertEqual(dw["doubao_cloud_skill_log"]["status"], "no_log_dir")
         zip_v1 = Path(dw["plugin_zip"])
         self.assertTrue(zip_v1.is_file())
         self.assertEqual(zip_v1.name, "minimax-design-doubao-plugin-v0.1.46.zip")
@@ -383,6 +401,7 @@ class HostInstallTests(unittest.TestCase):
         self.assertTrue(zip_v2.is_file())
         self.assertEqual(zip_v2.name, "minimax-design-doubao-plugin-v0.1.47.zip")
         self.assertNotEqual(dw2["plugin_zip_sha256"], dw["plugin_zip_sha256"])
+        self.assertEqual(self.snapshot_tree(user_skills), user_skills_before)
 
     def test_repo_doubao_plugin_zip_builds_with_all_skills_and_512_icon(self):
         from doubao_plugin_zip import build_doubao_plugin_zip_bytes, validate_doubao_plugin_zip_bytes
@@ -499,11 +518,239 @@ class HostInstallTests(unittest.TestCase):
         self.assertIn("minimax-design-doubao-plugin-v0.1.46.zip", stale_list[0]["action_required"])
         self.assertIn("skill name already exists", stale_list[0]["action_required"])
 
+    def test_doubao_reappeared_user_skills_are_reported_without_deletion(self):
+        user_data = self.storage / "Doubao/User Data"
+        ws = user_data / "Default/.doubao/agent_mode/workspace"
+        user_skills = ws / ".user_skills"
+        user_data.mkdir(parents=True)
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        self.write_doubao_release(
+            self.release,
+            "---\nname: camera-movement\ndescription: Camera v2\n---\nNew camera skill v2\n",
+        )
+        entry_source = self.release / "integrations/doubao/minimax-design/SKILL.md"
+        entry_source.parent.mkdir(parents=True, exist_ok=True)
+        entry_source.write_text("---\nname: minimax-design\ndescription: Entry\n---\nEntry v2\n", encoding="utf-8")
+        plugin_dir = ws / "plugins/495579668738"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(json.dumps({"name": "minimax-design"}), encoding="utf-8")
+        old_cam = user_skills / "camera-movement/SKILL.md"
+        old_cam.parent.mkdir(parents=True)
+        old_cam.write_text("---\nname: camera-movement\ndescription: Old\n---\nOld camera\n", encoding="utf-8")
+        installer_state = self.storage / "MiniMaxDesign/installer"
+        installer_state.mkdir(parents=True, exist_ok=True)
+        (installer_state / "doubao-skills.txt").write_text(str(user_skills) + "\n", encoding="utf-8")
+
+        first = self.deploy(lambda *_: self.fail("registered Codex"), doubao_only=True)
+        dw1 = first["doubao_work"]
+        self.assertEqual(dw1["mode"], "plugin_zip")
+        self.assertFalse((user_skills / "camera-movement").exists())
+        self.assertEqual(len(dw1["retired_conflicting_user_skills"]), 1)
+        self.assertNotIn("retired_conflicting_user_skills_reappeared", dw1)
+        self.assertEqual(json.loads((installer_state / "doubao-work-connectors.json").read_bytes()), dw1)
+
+        # Cloud re-download simulation: Doubao Desktop restores the duplicate folder after retirement.
+        revived = user_skills / "camera-movement/SKILL.md"
+        revived.parent.mkdir(parents=True)
+        revived.write_text("---\nname: camera-movement\ndescription: Cloud\n---\nCloud copy\n", encoding="utf-8")
+        before = self.snapshot_tree(user_skills)
+
+        second = self.deploy(lambda *_: self.fail("registered Codex"), doubao_only=True)
+        dw2 = second["doubao_work"]
+        self.assertNotIn("retired_conflicting_user_skills", dw2)
+        self.assertEqual(
+            dw2["retired_conflicting_user_skills_reappeared"],
+            [str(user_skills / "camera-movement")],
+        )
+        self.assertEqual(self.snapshot_tree(user_skills), before)
+        self.assertTrue((user_skills / "camera-movement/SKILL.md").is_file())
+        self.assertIn("不自动删除", dw2["retired_conflicting_user_skills_warning"])
+        self.assertIn("我的技能", dw2["retired_conflicting_user_skills_warning"])
+        self.assertEqual(json.loads((installer_state / "doubao-work-connectors.json").read_bytes()), dw2)
+        cloud_entries = {entry["skill"]: entry for entry in dw2["doubao_cloud_duplicate_skills"]}
+        self.assertIn("camera-movement", cloud_entries)
+        self.assertIn("我的技能", cloud_entries["camera-movement"]["action_required"])
+        self.assertIn("更新个人插件", cloud_entries["camera-movement"]["action_required"])
+        self.assertIn("重启豆包桌面端", cloud_entries["camera-movement"]["action_required"])
+        self.assertEqual(dw2["doubao_cloud_skill_log"]["status"], "no_log_dir")
+
+        # Repeated installs stay idempotent and never delete the re-downloaded copy.
+        third = self.deploy(lambda *_: self.fail("registered Codex"), doubao_only=True)
+        self.assertEqual(self.snapshot_tree(user_skills), before)
+        self.assertEqual(
+            third["doubao_work"]["retired_conflicting_user_skills_reappeared"],
+            [str(user_skills / "camera-movement")],
+        )
+
+    def test_doubao_cloud_log_probe_reports_scopes_ids_and_handles_missing_dir(self):
+        names = ["minimax-design", "camera-movement", "studio-vault"]
+        empty = installers.probe_doubao_cloud_duplicate_skills(names)
+        self.assertEqual(empty["status"], "no_log_dir")
+        self.assertIn("not found", empty["reason"])
+        self.assertEqual(empty["file_api_code_623010003"], 0)
+        self.assertEqual(empty["cloud_skill_ids"], [])
+        for scope in empty["scopes"].values():
+            self.assertTrue(all(value == 0 for value in scope["counts"].values()))
+
+        user_data = self.storage / "Doubao/User Data"
+        log_dir = user_data / "sdk_storage/log"
+        log_dir.mkdir(parents=True)
+        no_files = installers.probe_doubao_cloud_duplicate_skills(names)
+        self.assertEqual(no_files["status"], "no_log_files")
+        self.assertIn("No saman_", no_files["reason"])
+
+        lines = [
+            "[1:2:1231/150000.000:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk, workspace_hash=ABC, skill=camera-movement, id=488990216450",
+            "[1:2:1231/150000.001:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk, workspace_hash=ABC, skill=camera-movement, id=488990216450",
+            "[1:2:1231/150000.002:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: Trust unchanged installed USER skill baseline, workspace_hash=ABC, skill=camera-movement",
+            "[1:2:1231/150000.003:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk, workspace_hash=ABC, skill=minimax-design, id=490002442498",
+            "[1:2:1231/150000.004:INFO:agent_workspace] StartUserSkillUpload: Prepare USER skill upload snapshot, workspace_hash=ABC, skill=camera-movement, install_id=uuid",
+            "[1:2:1231/150000.005:WARNING:agent_workspace] OnUserSkillSaveDone: USER skill external save failed, workspace_hash=ABC, skill=camera-movement, install_id=uuid, api_code=623010003, error=API_ERROR",
+            "[1:2:1231/150000.006:INFO:agent_workspace] OnUserSkillSaveDone: Schedule USER skill save retry, workspace_hash=ABC, skill_name=camera-movement, install_id=uuid, retry_count=1, action=save",
+            "[1:2:1231/150000.007:INFO:agent_workspace] OnUserSkillSaveDone: Enter USER skill save retry cooldown, workspace_hash=ABC, skill_name=camera-movement, install_id=uuid, retry_count=3, action=save",
+            "[1:2:1231/150000.008:INFO:agent_workspace] OnUserSkillUploadPrepared: Skip USER skill save during retry cooldown, workspace_hash=ABC, skill_name=camera-movement, install_id=uuid, retry_count=3, action=save",
+            "[1:2:1231/150000.009:WARNING:agent_workspace] OnUserSkillSaveDone: USER skill external save failed, workspace_hash=ABC, skill=studio-vault, install_id=uuid, api_code=623010003, error=API_ERROR",
+            "[1:2:1231/150000.010:INFO:other] mention minimax-design but no sync message",
+            "[1:2:1231/150000.011:WARNING:other] api_code=623010003 unrelated component",
+            "[1:2:1231/150000.012:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk, workspace_hash=ABC, skill=personal-skill, id=111",
+        ]
+        (log_dir / "saman_2026.1231.3.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (log_dir / "saman_frontend_2026.1231.0.log").write_text("api_code=623010003 minimax-design\n", encoding="utf-8")
+        (log_dir / "saman_crashpad_handler_2026.1231.log").write_text("api_code=623010003\n", encoding="utf-8")
+
+        report = installers.probe_doubao_cloud_duplicate_skills(names)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual([Path(path).name for path in report["log_files"]], ["saman_2026.1231.3.log"])
+        self.assertEqual(report["file_api_code_623010003"], 3)
+        minimax_counts = report["scopes"]["minimax-design"]["counts"]
+        self.assertEqual(minimax_counts["dirty_hash_changed"], 1)
+        self.assertEqual(minimax_counts["start_user_skill_upload"], 0)
+        self.assertEqual(minimax_counts["external_save_failed"], 0)
+        self.assertEqual(minimax_counts["api_code_623010003"], 0)
+        plugin_counts = report["scopes"]["plugin_skills"]["counts"]
+        self.assertEqual(plugin_counts["dirty_hash_changed"], 3)
+        self.assertEqual(plugin_counts["start_user_skill_upload"], 1)
+        self.assertEqual(plugin_counts["external_save_failed"], 2)
+        self.assertEqual(plugin_counts["schedule_retry"], 1)
+        self.assertEqual(plugin_counts["enter_cooldown"], 1)
+        self.assertEqual(plugin_counts["skip_during_cooldown"], 1)
+        self.assertEqual(plugin_counts["api_code_623010003"], 2)
+        self.assertEqual(
+            report["cloud_skill_ids"],
+            [
+                {"skill": "camera-movement", "cloud_id": "488990216450"},
+                {"skill": "minimax-design", "cloud_id": "490002442498"},
+            ],
+        )
+
+        missing = installers.probe_doubao_cloud_duplicate_skills(names, files=[log_dir / "nope.log"])
+        self.assertEqual(missing["status"], "scan_failed")
+        self.assertEqual(len(missing["unreadable_files"]), 1)
+
+    def test_verify_doubao_skills_subcommand_is_read_only_and_reports_json(self):
+        repo_root = Path(__file__).resolve().parent
+        user_data = self.storage / "Doubao/User Data"
+        ws = user_data / "Default/.doubao/agent_mode/workspace"
+        user_skills = ws / ".user_skills"
+        log_dir = user_data / "sdk_storage/log"
+        user_data.mkdir(parents=True)
+        (user_data / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8")
+        dup = user_skills / "camera-movement/SKILL.md"
+        dup.parent.mkdir(parents=True)
+        dup.write_text("---\nname: camera-movement\n---\nUser copy\n", encoding="utf-8")
+        personal = user_skills / "my-private/SKILL.md"
+        personal.parent.mkdir(parents=True)
+        personal.write_text("---\nname: my-private\n---\nkeep\n", encoding="utf-8")
+        plugin_dir = ws / "plugins/123"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text(json.dumps({"name": "minimax-design"}), encoding="utf-8")
+        log_dir.mkdir(parents=True)
+        (log_dir / "saman_2026.1231.3.log").write_text(
+            "[1:2:1231/150000.000:INFO:agent_workspace] IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk, workspace_hash=ABC, skill=camera-movement, id=488990216450\n"
+            "[1:2:1231/150000.001:WARNING:agent_workspace] OnUserSkillSaveDone: USER skill external save failed, workspace_hash=ABC, skill=camera-movement, install_id=uuid, api_code=623010003, error=API_ERROR\n",
+            encoding="utf-8",
+        )
+        before = self.snapshot_tree(self.storage)
+        env = {**os.environ, "LOCALAPPDATA": str(self.storage), "PYTHONDONTWRITEBYTECODE": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-B", str(repo_root / "install.py"), "--verify-doubao-skills"],
+            capture_output=True, text=True, encoding="utf-8", env=env, cwd=str(repo_root), timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["read_only"])
+        self.assertIn("camera-movement", report["skill_names"])
+        self.assertEqual(report["active_workspace"], str(ws))
+        self.assertEqual(report["local_conflicting_user_skills"], [str(user_skills / "camera-movement")])
+        self.assertEqual(report["retired_conflicting_user_skills_reappeared"], [])
+        self.assertEqual(len(report["workspaces"]), 1)
+        info = report["workspaces"][0]
+        self.assertTrue(info["active"])
+        self.assertTrue(info["has_personal_plugin"])
+        self.assertEqual(info["user_skills_entries"], ["camera-movement", "my-private"])
+        self.assertEqual(info["plugin_named_skills"][0]["skill"], "camera-movement")
+        self.assertEqual(info["plugin_named_skills"][0]["classification"], "pure_managed")
+        counts = report["cloud_skill_log"]["scopes"]["plugin_skills"]["counts"]
+        self.assertEqual(counts["dirty_hash_changed"], 1)
+        self.assertEqual(counts["external_save_failed"], 1)
+        self.assertEqual(report["cloud_skill_log"]["file_api_code_623010003"], 1)
+        entries = {entry["skill"]: entry for entry in report["cloud_duplicate_skills"]}
+        self.assertEqual(entries["camera-movement"]["cloud_id"], "488990216450")
+        self.assertIsNone(entries["minimax-design"]["cloud_id"])
+        self.assertIn("我的技能", entries["camera-movement"]["action_required"])
+        self.assertEqual(self.snapshot_tree(self.storage), before)
+
+        help_proc = subprocess.run(
+            [sys.executable, "-B", str(repo_root / "install.py"), "--help"],
+            capture_output=True, text=True, encoding="utf-8", env=env, cwd=str(repo_root), timeout=60,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("--verify-doubao-skills", help_proc.stdout)
+
     def test_repo_package_passes_minimax_v1_validation(self):
         repo_root = Path(__file__).resolve().parent
         files = installers.read_package(repo_root / installers.PLUGIN)
         errors = installers.validate_minimax_v1_package(files, root_name="minimax-design")
         self.assertEqual(errors, [])
+
+
+_REAL_DOUBAO_LOG_DIR = Path(os.environ.get("LOCALAPPDATA", "")) / "Doubao/User Data/sdk_storage/log"
+
+
+class DoubaoCloudLogRealFileTests(unittest.TestCase):
+    @unittest.skipUnless(
+        (_REAL_DOUBAO_LOG_DIR / "saman_2026.1231.3.log").is_file(),
+        "real Doubao log saman_2026.1231.3.log is not present",
+    )
+    def test_real_1231_3_log_counts(self):
+        repo_root = Path(__file__).resolve().parent
+        names = installers.doubao_plugin_skill_names(installers.read_package(repo_root / installers.PLUGIN))
+        report = installers.probe_doubao_cloud_duplicate_skills(
+            names, files=[_REAL_DOUBAO_LOG_DIR / "saman_2026.1231.3.log"]
+        )
+        self.assertEqual(report["status"], "ok")
+        counts = report["scopes"]["minimax-design"]["counts"]
+        self.assertEqual(counts["dirty_hash_changed"], 874)
+        self.assertEqual(counts["start_user_skill_upload"], 874)
+        self.assertEqual(counts["external_save_failed"], 272)
+        self.assertEqual(counts["schedule_retry"], 204)
+        self.assertEqual(counts["enter_cooldown"], 68)
+        self.assertEqual(counts["skip_during_cooldown"], 602)
+        self.assertEqual(report["file_api_code_623010003"], 2040)
+        self.assertEqual(len(report["cloud_skill_ids"]), 17)
+
+    @unittest.skipUnless(
+        (_REAL_DOUBAO_LOG_DIR / "saman_2026.1231.4.log").is_file(),
+        "real Doubao log saman_2026.1231.4.log is not present",
+    )
+    def test_real_1231_4_log_api_code_count(self):
+        repo_root = Path(__file__).resolve().parent
+        names = installers.doubao_plugin_skill_names(installers.read_package(repo_root / installers.PLUGIN))
+        report = installers.probe_doubao_cloud_duplicate_skills(
+            names, files=[_REAL_DOUBAO_LOG_DIR / "saman_2026.1231.4.log"]
+        )
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["file_api_code_623010003"], 556)
 
 
 if __name__ == "__main__":

@@ -466,8 +466,11 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
         {
             "name": "studio_search",
             "description": (
-                "Fast read-only FTS5 Trigram + orthogonal faceted search across assets, entities, scripts and "
-                "relations, with cross-script reuse filters (scope, exclude_script_id, co_appears_with)."
+                "Fast read-only FTS5 Trigram + orthogonal faceted search across assets, entities, scripts, "
+                "relations and bound prompt documents, with cross-script reuse filters (scope, "
+                "exclude_script_id, co_appears_with). scope='prompts' searches only prompt Markdown "
+                "documents; scope='asset'|'entity'|'script'|'relation'|'collection'|'project' restricts "
+                "full-text hits to that record kind."
             ),
             "inputSchema": _obj({
                 "query": {"type": "string"},
@@ -478,7 +481,9 @@ STUDIO_TOOLS: dict[str, tuple[Any, dict[str, Any]]] = {
                 "reuse_scope": {"type": "string", "enum": ["global", "universe", "script_only"]},
                 "entity": {"type": "string"},
                 "script_id": {"type": "string"},
-                "scope": {"type": "string", "enum": ["all", "current_script", "universe", "reusable"]},
+                "scope": {"type": "string", "enum": ["all", "current_script", "universe", "reusable",
+                                                   "prompts", "asset", "entity", "script", "relation",
+                                                   "collection", "project"]},
                 "exclude_script_id": {"type": "string"},
                 "co_appears_with": {"type": "array", "items": {"type": "string"}},
                 "project_id": {"type": "string"},
@@ -575,6 +580,13 @@ def dispatch(packet: dict[str, Any]) -> dict[str, Any]:
     if method != "tools/call":
         raise NotImplementedError(method)
     try:
+        import call_log
+
+        entry = call_log.timed(source="mcp", server="minimax-design",
+                               tool=params.get("name"), args=params.get("arguments"))
+    except Exception:
+        entry = None
+    try:
         name = params["name"]
         if name not in STUDIO_TOOLS:
             raise ValueError(f"Unknown Studio tool {name!r}. Available: {', '.join(sorted(STUDIO_TOOLS))}")
@@ -586,12 +598,20 @@ def dispatch(packet: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(arg_err)
         result = tool(**args)
         structured = result if isinstance(result, dict) else {"items": result}
-        return {
+        payload = {
             "structuredContent": structured,
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
         }
+        if entry is not None:
+            entry.ok()
+        return payload
     except Exception as error:
+        if entry is not None:
+            entry.fail(error)
         return {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+    finally:
+        if entry is not None:
+            entry.close()
 
 
 def main() -> None:

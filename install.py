@@ -153,6 +153,8 @@ def main():
                              "(optional legacy SKILLS_DIR also syncs .user_skills)")
     parser.add_argument("--doubao-plugin-zip", nargs="?", const="", metavar="OUTPUT_ZIP",
                         help="Build and validate the Doubao Work personal plugin ZIP only (default: ./minimax-design-doubao-plugin-v<version>.zip)")
+    parser.add_argument("--verify-doubao-skills", action="store_true",
+                        help="Read-only report of Doubao Cloud duplicate skills, local .user_skills state and Doubao SDK log counts")
     parser.add_argument("--previous", type=Path, action="append", default=[], metavar="PACKAGE_ROOT",
                         help="Provide a previous unpacked release when its baseline is not cached")
     parser.add_argument("--parallel-launcher", type=Path, metavar="CMD",
@@ -177,6 +179,13 @@ def main():
         else:
             summary = write_doubao_plugin_zip(root, target, release_files, require_icon=True)
             print(json.dumps({"version": ver, **summary}, ensure_ascii=False, indent=2))
+        return
+    if args.verify_doubao_skills:
+        if args.doubao_plugin_zip is not None or args.all_hosts or args.doubao_work is not None or args.parallel_launcher:
+            parser.error("--verify-doubao-skills cannot be combined with installation flags")
+        from install_hosts import verify_doubao_skills
+
+        print(json.dumps(verify_doubao_skills(root), ensure_ascii=False, indent=2))
         return
     include_standard_hosts = args.all_hosts or args.doubao_work is None
     command = codex_launcher() if include_standard_hosts else ("uvw" if os.name == "nt" else "uv")

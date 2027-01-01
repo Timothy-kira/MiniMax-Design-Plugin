@@ -718,7 +718,40 @@ def has_doubao_personal_plugin(workspace, plugin_name="minimax-design"):
 _MANAGED_SKILL_ALLOWED_TOP = {"SKILL.md", "meta.yaml", "agents", "references", "scripts", "assets"}
 
 
-def plan_retire_doubao_conflicting_user_skills(workspaces, release):
+def doubao_plugin_skill_names(release):
+    """Return every skill name owned by this plugin release (entry skill + skills/* packages)."""
+    return sorted({"minimax-design"} | {
+        PurePosixPath(name.removeprefix("skills/")).parts[0]
+        for name in release
+        if name.startswith("skills/")
+    })
+
+
+def _doubao_skill_path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _classify_doubao_user_skill_dir(candidate, skill):
+    """Classify a `.user_skills/<skill>` folder: pure managed copy, custom-modified managed copy, or unrelated."""
+    if not candidate.is_dir() or is_link(candidate):
+        return "unmanaged", []
+    skill_md = read_file(candidate / "SKILL.md")
+    if skill_md is None or skill_frontmatter_name(skill_md) != skill:
+        return "unmanaged", []
+    try:
+        pkg = read_package(candidate)
+    except ValueError:
+        return "unmanaged", []
+    custom = [
+        rel for rel in pkg
+        if PurePosixPath(rel).parts[0] not in _MANAGED_SKILL_ALLOWED_TOP
+    ]
+    if custom:
+        return "custom", sorted(custom)
+    return "pure_managed", []
+
+
+def plan_retire_doubao_conflicting_user_skills(workspaces, release, *, exclude=None):
     """Find MiniMax-Design duplicate skill dirs in .user_skills that would hijack Doubao Cloud skill names.
 
     Doubao Desktop automatically uploads every folder inside `.user_skills/` to Doubao Cloud as a
@@ -726,12 +759,10 @@ def plan_retire_doubao_conflicting_user_skills(workspaces, release):
     with personal plugin skills, causing Doubao's 'Update Personal Plugin' ZIP uploader to fail with
     `Error: skill name already exists` and causing an endless 30s background upload retry loop (`623010003`).
     Only pure managed copies (matching frontmatter name and containing zero custom user files) are retired.
+    Paths listed in `exclude` (previously retired folders that Doubao Cloud re-downloaded) are never retired again.
     """
-    managed = {"minimax-design"} | {
-        PurePosixPath(name.removeprefix("skills/")).parts[0]
-        for name in release
-        if name.startswith("skills/")
-    }
+    managed = doubao_plugin_skill_names(release)
+    exclude_keys = {_doubao_skill_path_key(path) for path in (exclude or ())}
     retire_dirs = []
     preserved_custom = []
     seen_dirs = set()
@@ -741,30 +772,302 @@ def plan_retire_doubao_conflicting_user_skills(workspaces, release):
         skills_dir = workspace / ".user_skills"
         if not skills_dir.is_dir() or is_link(skills_dir):
             continue
-        for skill in sorted(managed):
+        for skill in managed:
             candidate = skills_dir / skill
             if not candidate.is_dir() or is_link(candidate):
+                continue
+            if _doubao_skill_path_key(candidate) in exclude_keys:
                 continue
             resolved = candidate.resolve()
             if resolved in seen_dirs:
                 continue
             seen_dirs.add(resolved)
-            skill_md = read_file(candidate / "SKILL.md")
-            if skill_md is None or skill_frontmatter_name(skill_md) != skill:
-                continue
-            try:
-                pkg = read_package(candidate)
-            except ValueError:
-                continue
-            custom = [
-                rel for rel in pkg
-                if PurePosixPath(rel).parts[0] not in _MANAGED_SKILL_ALLOWED_TOP
-            ]
-            if custom:
-                preserved_custom.append({"path": str(candidate), "skill": skill, "custom_files": sorted(custom)})
-            else:
+            kind, custom = _classify_doubao_user_skill_dir(candidate, skill)
+            if kind == "custom":
+                preserved_custom.append({"path": str(candidate), "skill": skill, "custom_files": custom})
+            elif kind == "pure_managed":
                 retire_dirs.append(candidate)
     return retire_dirs, preserved_custom
+
+
+def inspect_doubao_conflicting_user_skills(workspaces, release):
+    """Read-only list of `.user_skills` folders whose name matches one of this plugin's skills."""
+    managed = doubao_plugin_skill_names(release)
+    found = []
+    seen = set()
+    for workspace in workspaces:
+        if workspace is None:
+            continue
+        skills_dir = Path(workspace) / ".user_skills"
+        if not skills_dir.is_dir() or is_link(skills_dir):
+            continue
+        for skill in managed:
+            candidate = skills_dir / skill
+            if not candidate.is_dir():
+                continue
+            key = _doubao_skill_path_key(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({
+                "skill": skill,
+                "path": str(candidate),
+                "workspace": str(workspace),
+                "link": is_link(candidate),
+            })
+    return found
+
+
+def _doubao_retired_user_skill_paths(storage):
+    """Paths retired in the previous install receipt (plus already-reappeared ones) so re-downloads are detected."""
+    data = read_file(Path(storage) / "doubao-work-connectors.json")
+    if data is None:
+        return set()
+    try:
+        receipt = json.loads(data.decode("utf-8", errors="replace"))
+    except ValueError:
+        return set()
+    if not isinstance(receipt, dict):
+        return set()
+    keys = set()
+    for field in ("retired_conflicting_user_skills", "retired_conflicting_user_skills_reappeared"):
+        value = receipt.get(field)
+        if isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, str) and entry:
+                    keys.add(_doubao_skill_path_key(entry))
+    return keys
+
+
+DOUBAO_CLOUD_DUPLICATE_SKILL_ACTION = (
+    "到豆包「插件·技能·伙伴 → 技能 → 我的技能」删除同名技能，再回「插件」页点「更新个人插件」，然后重启豆包桌面端。"
+)
+
+
+def doubao_reappeared_warning(paths):
+    names = ", ".join(sorted({Path(path).name for path in paths}))
+    return (
+        "退役后豆包云端又把同名技能回灌到 .user_skills（只报告、不自动删除）："
+        + ", ".join(paths)
+        + "。请到豆包「插件·技能·伙伴 → 技能 → 我的技能」删除同名技能（"
+        + names
+        + "），再回「插件」页点「更新个人插件」，然后重启豆包桌面端。"
+    )
+
+
+_DOUBAO_SDK_LOG_FILE = re.compile(r"^saman_\d{4}\.\d{4}\.\d+\.log$")
+_DOUBAO_CLOUD_API_CODE_TOKEN = b"api_code=623010003"
+_DOUBAO_CLOUD_SKILL_ID_PATTERN = re.compile(rb"(?:^|[\s,])skill=([A-Za-z0-9._-]+),\s*id=(\d+)(?=[,\s]|$)")
+_DOUBAO_CLOUD_LOG_MESSAGE_PATTERNS = (
+    ("dirty_hash_changed", b"IsUserRemoteSkillLocallyDirty: USER remote skill hash changed on disk"),
+    ("start_user_skill_upload", b"StartUserSkillUpload: Prepare USER skill upload snapshot"),
+    ("external_save_failed", b"OnUserSkillSaveDone: USER skill external save failed"),
+    ("schedule_retry", b"OnUserSkillSaveDone: Schedule USER skill save retry"),
+    ("enter_cooldown", b"OnUserSkillSaveDone: Enter USER skill save retry cooldown"),
+    ("skip_during_cooldown", b"OnUserSkillUploadPrepared: Skip USER skill save during retry cooldown"),
+)
+
+
+def doubao_sdk_log_dir():
+    """Locate Doubao Desktop's sdk_storage/log directory, if present."""
+    for user_data in _doubao_user_data_candidates():
+        log_dir = user_data / "sdk_storage/log"
+        if log_dir.is_dir():
+            return log_dir
+    return None
+
+
+def _doubao_log_file_list(log_dir):
+    try:
+        entries = sorted(Path(log_dir).iterdir())
+    except OSError:
+        return []
+    return [entry for entry in entries if entry.is_file() and _DOUBAO_SDK_LOG_FILE.match(entry.name)]
+
+
+def probe_doubao_cloud_duplicate_skills(skill_names, *, log_dir=None, files=None, tail_bytes=None, max_files=None):
+    """Read-only scan of Doubao Desktop `saman_*.log` files for USER remote skill sync failures.
+
+    Counts are reported for two scopes per line: `minimax-design` (lines containing that substring)
+    and `plugin_skills` (lines containing any release skill name). `api_code=623010003` is counted
+    both inside each scope and file-wide (`file_api_code_623010003`). Missing directories or files
+    return an empty report with an explicit status/reason and never raise.
+    """
+    names = sorted({str(name) for name in (skill_names or ()) if name}) or ["minimax-design"]
+    name_set = set(names)
+    encoded_names = [name.encode("utf-8") for name in names]
+    counts_template = {key: 0 for key, _ in _DOUBAO_CLOUD_LOG_MESSAGE_PATTERNS}
+    counts_template["api_code_623010003"] = 0
+    report = {
+        "status": "ok",
+        "reason": None,
+        "log_dir": None,
+        "log_files": [],
+        "unreadable_files": [],
+        "file_api_code_623010003": 0,
+        "scopes": {
+            "minimax-design": {
+                "description": "lines containing substring 'minimax-design'",
+                "counts": dict(counts_template),
+            },
+            "plugin_skills": {
+                "description": "lines containing any release skill name",
+                "counts": dict(counts_template),
+            },
+        },
+        "cloud_skill_ids": [],
+    }
+    if files is None:
+        resolved_dir = Path(log_dir) if log_dir is not None else doubao_sdk_log_dir()
+        if resolved_dir is None:
+            report["status"] = "no_log_dir"
+            report["reason"] = "Doubao Desktop User Data directory not found"
+            return report
+        report["log_dir"] = str(resolved_dir)
+        if not resolved_dir.is_dir():
+            report["status"] = "no_log_dir"
+            report["reason"] = f"Doubao SDK log directory not found: {resolved_dir}"
+            return report
+        files = _doubao_log_file_list(resolved_dir)
+        if max_files:
+            files = files[-max_files:]
+        if not files:
+            report["status"] = "no_log_files"
+            report["reason"] = f"No saman_<date>.<n>.log files in {resolved_dir}"
+            return report
+    else:
+        files = [Path(path) for path in files]
+    cloud_ids = set()
+    scanned = 0
+    for path in files:
+        try:
+            size = path.stat().st_size
+            start = max(0, size - tail_bytes) if tail_bytes else 0
+            with path.open("rb") as handle:
+                if start:
+                    handle.seek(start)
+                    handle.readline()
+                for line in handle:
+                    api_hits = line.count(_DOUBAO_CLOUD_API_CODE_TOKEN)
+                    if api_hits:
+                        report["file_api_code_623010003"] += api_hits
+                    matches = [key for key, token in _DOUBAO_CLOUD_LOG_MESSAGE_PATTERNS if token in line]
+                    if not matches and not api_hits and b", id=" not in line:
+                        continue
+                    if b"skill=" in line and b", id=" in line:
+                        for match in _DOUBAO_CLOUD_SKILL_ID_PATTERN.finditer(line):
+                            skill = match.group(1).decode("utf-8", errors="replace")
+                            if skill in name_set:
+                                cloud_ids.add((skill, match.group(2).decode("ascii")))
+                    in_minimax = b"minimax-design" in line
+                    in_plugin = in_minimax or any(name in line for name in encoded_names)
+                    if not (in_minimax or in_plugin):
+                        continue
+                    if in_minimax:
+                        scope = report["scopes"]["minimax-design"]["counts"]
+                        for key in matches:
+                            scope[key] += 1
+                        scope["api_code_623010003"] += api_hits
+                    if in_plugin:
+                        scope = report["scopes"]["plugin_skills"]["counts"]
+                        for key in matches:
+                            scope[key] += 1
+                        scope["api_code_623010003"] += api_hits
+            scanned += 1
+            report["log_files"].append(str(path))
+        except OSError as error:
+            report["unreadable_files"].append({"path": str(path), "error": str(error)})
+    if not scanned and report["unreadable_files"]:
+        report["status"] = "scan_failed"
+        report["reason"] = "None of the Doubao SDK log files could be read"
+    report["cloud_skill_ids"] = [
+        {"skill": skill, "cloud_id": cloud_id} for skill, cloud_id in sorted(cloud_ids)
+    ]
+    return report
+
+
+def _doubao_cloud_duplicate_skill_entries(skill_names, cloud_skill_ids):
+    """Name + observed cloud id (or None when unavailable) + recommended manual action for each skill."""
+    observed = {}
+    for item in cloud_skill_ids:
+        skill = item.get("skill")
+        if skill in skill_names:
+            observed.setdefault(skill, set()).add(str(item.get("cloud_id")))
+    entries = []
+    for skill in sorted(skill_names):
+        ids = sorted(observed.get(skill, ())) or [None]
+        for cloud_id in ids:
+            entries.append({
+                "skill": skill,
+                "cloud_id": cloud_id,
+                "action_required": DOUBAO_CLOUD_DUPLICATE_SKILL_ACTION,
+            })
+    return entries
+
+
+def verify_doubao_skills(root):
+    """Read-only diagnosis: cloud duplicate skills, local `.user_skills` state and Doubao SDK log counts."""
+    release = read_package(Path(root) / PLUGIN)
+    skill_names = doubao_plugin_skill_names(release)
+    storage = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache"))) / "MiniMaxDesign/installer"
+    active = doubao_active_workspace()
+    ordered = []
+    seen = set()
+    for workspace in list(doubao_all_workspaces()) + ([active] if active is not None else []):
+        if workspace is None:
+            continue
+        key = _doubao_skill_path_key(workspace)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(workspace)
+    active_key = _doubao_skill_path_key(active) if active is not None else None
+    prior_retired = _doubao_retired_user_skill_paths(storage)
+    local_conflicts = inspect_doubao_conflicting_user_skills(ordered, release)
+    workspaces = []
+    for workspace in ordered:
+        skills_dir = workspace / ".user_skills"
+        entries = []
+        if skills_dir.is_dir() and not is_link(skills_dir):
+            try:
+                entries = sorted(entry.name for entry in skills_dir.iterdir())
+            except OSError:
+                entries = []
+        plugin_named = []
+        for item in local_conflicts:
+            if _doubao_skill_path_key(item["workspace"]) != _doubao_skill_path_key(workspace):
+                continue
+            kind, custom_files = _classify_doubao_user_skill_dir(Path(item["path"]), item["skill"])
+            plugin_named.append({
+                "skill": item["skill"],
+                "path": item["path"],
+                "classification": kind,
+                "custom_files": custom_files,
+            })
+        workspaces.append({
+            "workspace": str(workspace),
+            "active": active_key == _doubao_skill_path_key(workspace),
+            "has_personal_plugin": has_doubao_personal_plugin(workspace),
+            "user_skills_dir": str(skills_dir),
+            "user_skills_exists": skills_dir.is_dir(),
+            "user_skills_entries": entries,
+            "plugin_named_skills": plugin_named,
+        })
+    probe = probe_doubao_cloud_duplicate_skills(skill_names)
+    return {
+        "read_only": True,
+        "skill_names": skill_names,
+        "active_workspace": str(active) if active is not None else None,
+        "workspaces": workspaces,
+        "local_conflicting_user_skills": [item["path"] for item in local_conflicts],
+        "retired_conflicting_user_skills_reappeared": sorted(
+            item["path"] for item in local_conflicts
+            if _doubao_skill_path_key(item["path"]) in prior_retired
+        ),
+        "previous_retired_user_skills": sorted(prior_retired),
+        "cloud_duplicate_skills": _doubao_cloud_duplicate_skill_entries(skill_names, probe["cloud_skill_ids"]),
+        "cloud_skill_log": probe,
+    }
 
 
 def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_path):
@@ -910,6 +1213,7 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     doubao_enabled = False
     retire_user_skill_dirs = []
     preserved_custom_user_skills = []
+    retired_reappeared_user_skills = []
 
     candidate_ws = list(all_doubao_ws)
     if active_doubao_ws is not None and all(active_doubao_ws.resolve() != w.resolve() for w in candidate_ws):
@@ -933,9 +1237,22 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
         doubao_enabled = True
         doubao_skills = None
         clear_saved_skills = saved_skills is not None
+        previous_retired_user_skills = _doubao_retired_user_skill_paths(storage)
+        preexisting_conflicts = inspect_doubao_conflicting_user_skills(candidate_ws, release)
+        reappeared_protected = [
+            item["path"] for item in preexisting_conflicts
+            if _doubao_skill_path_key(item["path"]) in previous_retired_user_skills
+        ]
         retire_user_skill_dirs, preserved_custom_user_skills = plan_retire_doubao_conflicting_user_skills(
-            plugin_workspaces, release
+            plugin_workspaces, release, exclude=reappeared_protected
         )
+        retire_keys = {_doubao_skill_path_key(path) for path in retire_user_skill_dirs}
+        preserved_keys = {_doubao_skill_path_key(item["path"]) for item in preserved_custom_user_skills}
+        retired_reappeared_user_skills = sorted({
+            item["path"] for item in preexisting_conflicts
+            if _doubao_skill_path_key(item["path"]) not in retire_keys
+            and _doubao_skill_path_key(item["path"]) not in preserved_keys
+        })
     elif saved_skills_path is not None:
         if saved_skills_path.is_dir():
             doubao_skills = saved_skills_path.resolve()
@@ -1022,6 +1339,26 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
             )
         if preserved_custom_user_skills:
             doubao_receipt["preserved_custom_user_skills"] = preserved_custom_user_skills
+        if doubao_skills is None:
+            cloud_skill_names = doubao_plugin_skill_names(release)
+            cloud_probe = probe_doubao_cloud_duplicate_skills(
+                cloud_skill_names, tail_bytes=8 * 1024 * 1024, max_files=1
+            )
+            doubao_receipt["doubao_cloud_skill_log"] = {
+                "status": cloud_probe["status"],
+                "reason": cloud_probe["reason"],
+                "log_dir": cloud_probe["log_dir"],
+                "log_files": cloud_probe["log_files"],
+                "file_api_code_623010003": cloud_probe["file_api_code_623010003"],
+            }
+            doubao_receipt["doubao_cloud_duplicate_skills"] = _doubao_cloud_duplicate_skill_entries(
+                cloud_skill_names, cloud_probe["cloud_skill_ids"]
+            )
+        if retired_reappeared_user_skills:
+            doubao_receipt["retired_conflicting_user_skills_reappeared"] = retired_reappeared_user_skills
+            doubao_receipt["retired_conflicting_user_skills_warning"] = doubao_reappeared_warning(
+                retired_reappeared_user_skills
+            )
         inspect_ws = (
             doubao_skills.parent
             if (doubao_skills is not None and doubao_skills.name == ".user_skills")
@@ -1094,6 +1431,31 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
     for stale_skill_dir in retire_user_skill_dirs:
         if stale_skill_dir.is_dir() and not is_link(stale_skill_dir):
             shutil.rmtree(stale_skill_dir)
+    if doubao_enabled and doubao_skills is None and "doubao_work" in receipt:
+        # Post-install read-only check of active/all profiles: anything plugin-named left in
+        # .user_skills is reported (never auto-deleted here) so cloud re-downloads stay visible.
+        preserved_keys = {_doubao_skill_path_key(item["path"]) for item in preserved_custom_user_skills}
+        remaining_conflicts = sorted({
+            item["path"]
+            for item in inspect_doubao_conflicting_user_skills(candidate_ws, release)
+            if _doubao_skill_path_key(item["path"]) not in preserved_keys
+        })
+        doubao_work = receipt["doubao_work"]
+        reported = sorted(doubao_work.get("retired_conflicting_user_skills_reappeared", []))
+        if reported != remaining_conflicts:
+            if remaining_conflicts:
+                doubao_work["retired_conflicting_user_skills_reappeared"] = remaining_conflicts
+                doubao_work["retired_conflicting_user_skills_warning"] = doubao_reappeared_warning(
+                    remaining_conflicts
+                )
+            else:
+                doubao_work.pop("retired_conflicting_user_skills_reappeared", None)
+                doubao_work.pop("retired_conflicting_user_skills_warning", None)
+            connectors_file = storage / "doubao-work-connectors.json"
+            replace(
+                connectors_file,
+                (json.dumps(doubao_work, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
     pruned = {}
     for name, path in targets.items():
         removed_dirs = prune_empty_dirs(path, release)

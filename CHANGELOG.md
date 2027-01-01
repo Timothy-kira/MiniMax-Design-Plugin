@@ -2,6 +2,17 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 调用级审计日志、通用叠加/遮罩合成引擎、缓存回收与进程去重、检索补齐与豆包重复技能闭环（0.9.4）
+
+- **新增 append-only 调用级审计日志（`call_log.py` / `call_log_summary.py` / `skills/edit-from-source/scripts/call_log_cli.py`）**：两个 MCP 服务器（`minimax-design` 与 `minimax-design-compute`）的每次 `tools/call`、进程内直调的媒体工具、以及以子进程或 Agent 沙箱直接启动的媒体脚本，各写一行 JSON，回答「谁在什么时候调了什么、耗时多久、有没有失败」，不依赖会轮转消失的宿主日志。日志写在已部署插件之外，不随安装覆盖。写日志全程 best-effort：任何失败都被吞掉，绝不改变工具返回值。`MINIMAX_DESIGN_CALL_LOG=0` 整体关闭，`MINIMAX_DESIGN_CALL_LOG_DIR` 改目录；`run_media_tool` 会设 `MINIMAX_DESIGN_CALL_LOG_PARENT`，避免父进程与子 CLI 把同一次调用记两遍。`call_log_summary.py` 是纯只读汇总（按天、按工具 Top-N、耗时分位），不写不删。
+- **新增通用叠加/遮罩合成引擎（`skills/edit-from-source/scripts/overlay_engine.py` / `overlay_track.py`）**：用图层 JSON 描述叠加与遮罩，逐帧合成，整段视频不读进内存；跟踪复用 `overlay_track`，OpenCV 保持可选，缺依赖时抛 `DependencyMissing` 交由上层询问，不静默降级。**本版只作为 CLI 脚本提供，尚未接入 MCP 工具。**
+- **新增只读缓存盘点与显式清理（`cache_maintenance.py`）**：除 `apply_prune` 外全部只读；只有显式 `apply_prune(plan)`（或 CLI `--apply`）才删，且只删 `plan["candidates"]` 中仍位于 `<cache_root>/segments`、大小与 mtime 仍与计划一致、且是普通非链接文件的条目。`<cache_root>/shot_index` 永不扫描、永不清理。引用判定是全有或全无：只要有任一已知项目根无法完全解析（缺 `edit-project.json`、账本缺失或不可读、渲染参数不全、键方案不支持、`fast_media` 导入失败等），`plan_prune` 直接返回零候选并在 `notes` 说明原因；一个已知项目根都没有时同样返回零候选。清理不会造成二次重编码或画质损失。
+- **新增重复 MCP 进程只读检测（`process_dedupe.py`）**：只枚举与分组，不终止、不发信号、不挂起、不改任何进程，也不写文件；Windows 走 PowerShell `Get-CimInstance Win32_Process`（wmic 兜底），POSIX 走 `ps`；枚举失败降级为空结果加原因，不抛异常。
+- **新增可移植 FFmpeg/FFprobe 定位（`skills/edit-from-source/scripts/ffmpeg_locator.py`）**：按 `FFMPEG_BINARY`/`FFPROBE_BINARY` → `MINIMAX_DESIGN_FFMPEG_DIR` → `PATH` → `imageio_ffmpeg` 自带二进制（仅 FFmpeg）→ MiniMax Design 桌面应用自带目录的顺序解析，候选全部来自环境变量、平台或本文件位置，不含机器专属路径。
+- **Studio 检索补齐（`asset_vault.py` / `studio_server.py`）**：`studio_search` 的 `scope` 新增 `prompts`、`asset`、`entity`、`script`、`relation`、`collection`、`project`；`prompts` 只搜提示词 Markdown，其余把全文命中限制在对应记录类型。
+- **豆包重复技能只读体检与冲突退役（`install.py` / `install_hosts.py` / `test_install_hosts.py`）**：新增 `install.py --verify-doubao-skills`，只读报告豆包云端重复技能、本机 `.user_skills` 状态与豆包 SDK 日志计数；部署时按「纯插件托管 / 被用户改过 / 无关」三类判定 `.user_skills/<skill>`，只退役纯托管副本，被用户改过的原样保留并在回执列出自定义文件；此前已退役又被云端重新下载回来的目录不会再次退役。
+- **运镜规范新增动画专属分册（`skills/camera-movement/references/animation-rhythm.md`）**：镜头强度曲线、摄影重音起幅到落幅、阅读停顿、多层运动里的单一焦点、慢动作与变速、切点、跨镜动作接续与光源动机。整份文件带闸门，只在动画分镜任务启用，真人短剧与实拍感分镜不读；`camera-movement/SKILL.md` 第 6 步已加对应入口。该文件是重建件，非原作者原文。
+
 ## 修复豆包工作个人插件升级 `skill name already exists` 重名冲突、强化角色换装与从 0 建档分流隔离（0.9.3）
 
 - **根治 `.user_skills` 双写引发的豆包云端独立技能抢名与 `623010003` 后台循环重传（`install_hosts.py` / `test_install_hosts.py`）**：

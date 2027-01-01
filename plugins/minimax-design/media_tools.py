@@ -15,6 +15,27 @@ if str(SCRIPTS) not in sys.path:
     sys.path.append(str(SCRIPTS))
 
 
+def _call_log():
+    """Return the call log module, or None when it cannot be imported."""
+    try:
+        import call_log
+    except Exception:
+        return None
+    return call_log
+
+
+def _timed_inprocess(tool, args):
+    """Timed log entry for a media tool that ran in this process."""
+    log = _call_log()
+    if log is None:
+        return None
+    try:
+        return log.timed(source="tool_inprocess", server="minimax-design-compute",
+                         tool=tool, args=args)
+    except Exception:
+        return None
+
+
 @lru_cache(maxsize=8)
 def media_python(required):
     override = os.environ.get("MINIMAX_MEDIA_PYTHON")
@@ -115,29 +136,51 @@ def python_for(script, action=None):
 def run_media_tool(script, args, timeout=55, *, resource_mode=None):
     from media_input import subprocess_priority_kwargs, wrap_polite_command
 
-    env = None
+    log = _call_log()
+    entry = None
+    if log is not None:
+        try:
+            entry = log.timed(source="skill_script", server="minimax-design-compute",
+                              tool=script, args=args, via="mcp_tool")
+        except Exception:
+            entry = None
+    env = dict(os.environ)
     if resource_mode is not None:
-        env = dict(os.environ)
         env["MINIMAX_RESOURCE_MODE"] = str(resource_mode)
+    if entry is not None:
+        # The child CLI must not log the same script a second time.
+        env[log.ENV_PARENT] = "1"
     cmd = wrap_polite_command(
         [python_for(script, args[0] if args else None), "-X", "utf8", "-B", str(SCRIPTS / script), *args],
         resource_mode,
     )
-    process = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-        **subprocess_priority_kwargs(resource_mode),
-    )
-    if process.returncode:
-        summary = f"{script} exited with code {process.returncode}"
-        details = process.stderr.strip()
-        raise ValueError(f"{summary}\n{details}" if details else summary)
-    return json.loads(process.stdout)
+    try:
+        process = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=timeout,
+            **subprocess_priority_kwargs(resource_mode),
+        )
+        if process.returncode:
+            summary = f"{script} exited with code {process.returncode}"
+            details = process.stderr.strip()
+            raise ValueError(f"{summary}\n{details}" if details else summary)
+        result = json.loads(process.stdout)
+    except Exception as error:
+        if entry is not None:
+            entry.fail(error)
+        raise
+    else:
+        if entry is not None:
+            entry.ok()
+        return result
+    finally:
+        if entry is not None:
+            entry.close()
 
 
 def probe_edit_media(source):
@@ -149,11 +192,21 @@ def probe_edit_media(source):
     rep = None
     if same_python:
         from fast_media import metadata
+        entry = _timed_inprocess("probe_edit_media", {"source": source})
         try:
             rep = metadata(resolved)
+            if entry is not None:
+                entry.ok()
         except ValueError as error:
             if "Metadata requires ffprobe or PyAV" not in str(error):
+                if entry is not None:
+                    entry.fail(error)
                 raise
+            if entry is not None:
+                entry.skipped("in-process metadata unavailable; falling back to the CLI")
+        finally:
+            if entry is not None:
+                entry.close()
     if rep is None:
         rep = run_media_tool("fast_media.py", ["metadata", resolved])
     try:
@@ -197,20 +250,37 @@ def inspect_edit_audio(
     if same_python and all(importlib.util.find_spec(m) is not None for m in needed_mods):
         import inspect_audio
 
-        return inspect_audio.inspect_edit_audio(
-            resolved,
-            start_s=start_s,
-            end_s=end_s,
-            start_frame=start_frame,
-            end_frame=end_frame,
-            audio_stream=audio_stream,
-            min_silence_ms=min_silence_ms,
-            transcribe=bool(transcribe),
-            language=language,
-            model=model,
-            trim_silences=bool(trim_silences),
-            keep_pad_ms=keep_pad_ms,
-        )
+        entry = _timed_inprocess("inspect_edit_audio", {
+            "source": source, "start_s": start_s, "end_s": end_s,
+            "start_frame": start_frame, "end_frame": end_frame,
+            "transcribe": bool(transcribe),
+        })
+        try:
+            result = inspect_audio.inspect_edit_audio(
+                resolved,
+                start_s=start_s,
+                end_s=end_s,
+                start_frame=start_frame,
+                end_frame=end_frame,
+                audio_stream=audio_stream,
+                min_silence_ms=min_silence_ms,
+                transcribe=bool(transcribe),
+                language=language,
+                model=model,
+                trim_silences=bool(trim_silences),
+                keep_pad_ms=keep_pad_ms,
+            )
+        except Exception as error:
+            if entry is not None:
+                entry.fail(error)
+            raise
+        else:
+            if entry is not None:
+                entry.ok()
+            return result
+        finally:
+            if entry is not None:
+                entry.close()
 
     cli_args = [resolved, "--audio-stream", str(audio_stream), "--min-silence-ms", str(min_silence_ms), "--keep-pad-ms", str(keep_pad_ms)]
     if start_s is not None:
@@ -258,24 +328,40 @@ def inspect_edit_media(
     if same_python and all(importlib.util.find_spec(m) is not None for m in ("av", "numpy", "PIL")):
         import inspect_media
 
-        return inspect_media.inspect_edit_media(
-            source=source,
-            view=view,
-            start_frame=start_frame,
-            end_frame=end_frame,
-            start_s=start_s,
-            end_s=end_s,
-            step=step,
-            frames=frames,
-            crop=crop,
-            cut_frames=cut_frames,
-            save_cuts=bool(save_cuts),
-            reset_cuts=bool(reset_cuts),
-            refresh_cuts=bool(refresh_cuts),
-            expected_frames=expected_frames,
-            max_pages=max_pages,
-            output_dir=output_dir,
-        )
+        entry = _timed_inprocess("inspect_edit_media", {
+            "source": source, "view": view, "start_frame": start_frame, "end_frame": end_frame,
+            "start_s": start_s, "end_s": end_s, "step": step, "frames": frames, "crop": crop,
+        })
+        try:
+            result = inspect_media.inspect_edit_media(
+                source=source,
+                view=view,
+                start_frame=start_frame,
+                end_frame=end_frame,
+                start_s=start_s,
+                end_s=end_s,
+                step=step,
+                frames=frames,
+                crop=crop,
+                cut_frames=cut_frames,
+                save_cuts=bool(save_cuts),
+                reset_cuts=bool(reset_cuts),
+                refresh_cuts=bool(refresh_cuts),
+                expected_frames=expected_frames,
+                max_pages=max_pages,
+                output_dir=output_dir,
+            )
+        except Exception as error:
+            if entry is not None:
+                entry.fail(error)
+            raise
+        else:
+            if entry is not None:
+                entry.ok()
+            return result
+        finally:
+            if entry is not None:
+                entry.close()
 
     payload = {
         "source": source,
@@ -303,18 +389,38 @@ def inspect_edit_media(
         "kw = json.loads(sys.argv[1]); "
         "print(json.dumps(inspect_media.inspect_edit_media(**kw), ensure_ascii=False))"
     )
-    proc = subprocess.run(
-        [py, "-X", "utf8", "-B", "-c", code, json.dumps(payload, ensure_ascii=False)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        timeout=180,
-    )
-    if proc.returncode:
-        raise ValueError(f"inspect_edit_media failed:\n{proc.stderr.strip() or proc.stdout.strip()}")
-    return json.loads(proc.stdout)
+    log = _call_log()
+    entry = None
+    if log is not None:
+        try:
+            entry = log.timed(source="skill_script", server="minimax-design-compute",
+                              tool="inspect_media.py", args=payload, via="mcp_tool")
+        except Exception:
+            entry = None
+    try:
+        proc = subprocess.run(
+            [py, "-X", "utf8", "-B", "-c", code, json.dumps(payload, ensure_ascii=False)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            timeout=180,
+        )
+        if proc.returncode:
+            raise ValueError(f"inspect_edit_media failed:\n{proc.stderr.strip() or proc.stdout.strip()}")
+        result = json.loads(proc.stdout)
+    except Exception as error:
+        if entry is not None:
+            entry.fail(error)
+        raise
+    else:
+        if entry is not None:
+            entry.ok()
+        return result
+    finally:
+        if entry is not None:
+            entry.close()
 
 
 def render_edit_segment(source, output, start=0, duration=None, cache=None, encoder="auto",

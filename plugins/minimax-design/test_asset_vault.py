@@ -188,6 +188,112 @@ class AssetVaultTests(unittest.TestCase):
         median_ms = timings_ms[len(timings_ms) // 2]
         self.assertLess(median_ms, 20.0, f"Expected <20ms FTS5 search on 10k assets, got {median_ms:.2f}ms")
 
+    def test_prompt_documents_are_indexed_scoped_and_pruned(self):
+        entity = vault.studio_entity("upsert", canonical_name="Vaughn", kind="character",
+                                     aliases=["Stapler", "狼王"])["entity"]
+        sheet = _write_png(self.root / "kaelen_sheet.png", 64, 64)
+        asset = vault.studio_asset("register", path=str(sheet), title="Kaelen 清晰设定图 棕灰格纹 声纹图",
+                                   asset_tier="working", category="character_sheet")
+        legacy_terms = ["清晰设定图", "棕灰格纹", "声纹图", "Stapler", "Vaughn"]
+        baseline = {term: vault.studio_search(query=term) for term in legacy_terms}
+        self.assertTrue(baseline["清晰设定图"]["assets"])
+        self.assertTrue(baseline["Stapler"]["entities"])
+        for term in ("夜晚客厅", "葡萄"):
+            self.assertEqual(vault.studio_search(query=term)["assets"], [])
+            self.assertEqual(vault.studio_search(query=term, scope="prompts")["prompts"], [])
+
+        prompt_md = self.root / "prompts" / "春梦_第三场_夜晚客厅.md"
+        prompt_md.parent.mkdir(parents=True)
+        prompt_md.write_text(
+            "# 春梦 第三场\n\n场景：夜晚客厅，茶几上一串葡萄。廊道尽头 @图片1 清晰设定图 棕灰格纹 声纹图 Stapler Vaughn\n",
+            encoding="utf-8",
+        )
+        synced = vault.sync_prompt_links(str(prompt_md), [
+            {"tag": "@图片1", "path": str(sheet)},
+            {"tag": "@图片2", "path": str(self.root / "unregistered_ref.png")},
+        ], register_missing=False)
+        self.assertEqual([s["tag"] for s in synced["linked"]], ["@图片1"])
+
+        # Previously empty hits now match the prompt document, and only it.
+        for term in ("夜晚客厅", "葡萄", "廊道尽头"):
+            hits = vault.studio_search(query=term, scope="prompts")
+            self.assertEqual(set(hits), {"query", "scope", "prompts"})
+            self.assertEqual(hits["scope"], "prompts")
+            self.assertEqual([h["prompt_path"] for h in hits["prompts"]], [vault.path_key(prompt_md)])
+            self.assertEqual(hits["prompts"][0]["title"], prompt_md.stem.lower())
+            self.assertEqual(hits["prompts"][0]["slot_tags"], ["@图片1", "@图片2"])
+            self.assertEqual(hits["prompts"][0]["asset_ids"], [asset["id"]])
+            self.assertNotIn("assets", hits)
+
+        # Previously hitting terms and the default (scope=None) results stay identical.
+        for term in legacy_terms:
+            self.assertEqual(vault.studio_search(query=term), baseline[term])
+            self.assertEqual(vault.studio_search(query=term, scope="all"), baseline[term])
+            self.assertTrue(vault.studio_search(query=term, scope="prompts")["prompts"])
+        default_miss = vault.studio_search(query="夜晚客厅")
+        self.assertNotIn("prompts", default_miss)
+        self.assertEqual(default_miss["assets"], [])
+        self.assertEqual(default_miss["scope"], "all")
+        self.assertEqual(vault.studio_search(query="葡萄", scope="asset")["assets"], [])
+        asset_scope = vault.studio_search(query="清晰设定图", scope="asset")
+        self.assertEqual([a["id"] for a in asset_scope["assets"]], [asset["id"]])
+        self.assertEqual(asset_scope["entities"], [])
+        entity_scope = vault.studio_search(query="Vaughn", scope="entity")
+        self.assertEqual([e["id"] for e in entity_scope["entities"]], [entity["id"]])
+        self.assertEqual(entity_scope["assets"], [])
+        listed = vault.studio_search(scope="prompts")
+        self.assertEqual([h["prompt_path"] for h in listed["prompts"]], [vault.path_key(prompt_md)])
+        with self.assertRaises(ValueError):
+            vault.studio_search(query="Vaughn", scope="bogus")
+        coll = vault.studio_collection("create", name="葡萄素材集合")["collection"]
+        coll_scope = vault.studio_search(query="葡萄素材", scope="collection")
+        self.assertEqual([c["id"] for c in coll_scope["collections"]], [coll["id"]])
+        self.assertEqual(coll_scope["assets"], [])
+
+        # Updating the document re-indexes it (old body replaced, not appended).
+        prompt_md.write_text("# 春梦 第三场\n\n场景：夜晚客厅改成深夜书房，新增关键词。\n", encoding="utf-8")
+        vault.sync_prompt_links(str(prompt_md), [{"tag": "@图片1", "path": str(sheet)}], register_missing=False)
+        self.assertTrue(vault.studio_search(query="深夜书房", scope="prompts")["prompts"])
+        self.assertEqual(vault.studio_search(query="葡萄", scope="prompts")["prompts"], [])
+        self.assertEqual(vault.studio_search(query="葡萄")["assets"], [])
+
+        # Unlinking every slot removes prompt_links rows and the FTS entry.
+        vault.sync_prompt_links(str(prompt_md), [])
+        self.assertEqual(vault.studio_search(scope="prompts")["prompts"], [])
+        self.assertEqual(vault.studio_search(query="深夜书房", scope="prompts")["prompts"], [])
+        with vault.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM prompt_links WHERE prompt_path = ?",
+                                          (vault.path_key(prompt_md),)).fetchone()[0], 0)
+            self.assertIsNone(conn.execute("SELECT 1 FROM vault_fts WHERE ref_kind = 'prompt'").fetchone())
+
+        # Backfill path for prompt_links rows created before documents were indexed.
+        legacy_md = self.root / "prompts" / "旧提示词_葡萄园.md"
+        legacy_md.write_text("旧提示词里写着葡萄园夜景和 Stapler。\n", encoding="utf-8")
+        with vault.connect(True) as conn:
+            conn.execute("INSERT INTO prompt_links VALUES (?,?,?,?,?,?)",
+                         (vault.path_key(legacy_md), "@图片1", None, None, None, vault.now_iso()))
+        self.assertEqual(vault.studio_search(query="葡萄园", scope="prompts")["prompts"], [])
+        refreshed = vault.refresh_prompt_index()
+        self.assertIn(vault.path_key(legacy_md), refreshed["indexed"])
+        self.assertEqual(len(vault.studio_search(query="葡萄园", scope="prompts")["prompts"]), 1)
+        legacy_md.unlink()
+        pruned = vault.refresh_prompt_index()
+        self.assertIn(vault.path_key(legacy_md), pruned["missing_files"])
+        self.assertEqual(vault.studio_search(query="葡萄园", scope="prompts")["prompts"], [])
+
+    def test_scan_folder_indexes_prompt_bindings_documents(self):
+        folder = self.root / "workspace"
+        img = _write_png(folder / "refs" / "ref1.png", 32, 32)
+        md = folder / "第二场_廊道.md"
+        md.write_text("夜间廊道，墙面棕灰格纹，@图片1 出现。\n", encoding="utf-8")
+        (folder / "第二场_廊道.assets.json").write_text(json.dumps({
+            "assets": [{"tag": "@图片1", "path": str(img), "sha256": "0" * 64, "role": "角色设定图"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        res = vault.scan_folder(str(folder))
+        self.assertEqual(res["prompt_links"], 1)
+        hits = vault.studio_search(query="夜间廊道", scope="prompts")
+        self.assertEqual([h["prompt_path"] for h in hits["prompts"]], [vault.path_key(md)])
+
 
 if __name__ == "__main__":
     unittest.main()
