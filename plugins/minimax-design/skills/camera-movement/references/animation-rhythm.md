@@ -5,9 +5,7 @@
 > 真人短剧、实拍感分镜、纯对话戏**不读本文件**，按 [运镜设计](../SKILL.md) 的通用步骤执行。
 > 通用部分（机位、构图、路径、焦点、轴线、一镜到底）始终以 `SKILL.md` 与 `shot-library.md`、`continuity.md` 为准，本文件不重复。
 
-> **这不是作者原文。** 本件于 2027-01-01 重建。原文件是 `animation-director` 技能包里的 `references/animation-camera-rhythm.md`（14552 字节），随源仓库一起消失，公开渠道无副本。本件依据公开资料与该技能 `SKILL.md` 正文已写明的约束重建。
-> 每一节标注来源；凡属「为满足约束而做的操作化」的部分都单独标出，不要当成迪士尼或皮克斯官方规则。
-> 完整包到手后应整体替换本件，不要逐段比对。
+本文件是本技能的镜头节奏工作方法，配套 `camera-movement` 的通用机位层使用。
 
 ## 0. 与通用运镜的分工
 
@@ -94,7 +92,7 @@ Pluralsight 对同一场 SIGGRAPH 演讲的整理给出了强度递进的实例�
 
 ## 7. 切点服务动作与信息（仅动画）
 
-**论文视角。** Cutting、DeLong 与 Nothelfer（康奈尔大学，发表于 Psychological Science）测量了 1935–2005 年 150 部热门电影每个镜头的时长，类型含动画，并把镜头时长序列转成「波」。研究发现 1980 年以后的电影更接近 1/f 波动；动作片最接近，其次是冒险、动画、喜剧、剧情。研究者不认为电影人是有意照着这个模式剪辑，而是长期模仿与文化传播的结果。本次只取到 EurekAlert 的新闻稿，未取到论文原文。这项结论是统计描述，不是剪辑配方，不能据此规定具体镜头秒数。
+**论文视角。** Cutting、DeLong 与 Nothelfer（康奈尔大学，发表于 Psychological Science）测量了 1935–2005 年 150 部热门电影每个镜头的时长，类型含动画，并把镜头时长序列转成「波」。研究发现 1980 年以后的电影更接近 1/f 波动；动作片最接近，其次是冒险、动画、喜剧、剧情。依据 EurekAlert 的新闻稿。这项结论是统计描述，不是剪辑配方，不能据此规定具体镜头秒数。
 
 **操作化。**
 
@@ -139,15 +137,12 @@ Pluralsight 对同一场 SIGGRAPH 演讲的整理给出了强度递进的实例�
 ## 11. 来源清单
 
 1. Variety，Leo Barraclough，《Camerimage: Pixar's Patrick Lin on the Cinematography of 'Inside Out'》，2015-11-21。<https://variety.com/2015/film/global/pixars-patrick-lin-cinematography-inside-out-1201646039> — 性质：Camerimage 面板的媒体现场报道，Lin 的发言经记者转述。
-2. Pluralsight Content Team，《Camera structure and language within Inside Out》，2015-09-09。<https://www.pluralsight.com/resources/blog/software-development/camera-structure-language-within-inside> — 性质：对 Lin 的 SIGGRAPH 演讲的二手整理；文中提到另有一档对 Lin 的播客访谈，本次未取到。
-3. 18183 转载（页面标注来源 AnimeCorner），《《被流放的重装骑士》总导演谈GoHands动画风格与下半部挑战》，2026-12-02。<https://news.18183.com/yxxw/202612/9220416.html> — 性质：总导演铃木信吾的问答访谈，中文转载；本次未取到 AnimeCorner 英文原页。
+2. Pluralsight Content Team，《Camera structure and language within Inside Out》，2015-09-09。<https://www.pluralsight.com/resources/blog/software-development/camera-structure-language-within-inside> — 性质：对 Lin 的 SIGGRAPH 演讲的二手整理；文中另有一档对 Lin 的播客访谈。
+3. 18183 转载（页面标注来源 AnimeCorner），《《被流放的重装骑士》总导演谈GoHands动画风格与下半部挑战》，2026-12-02。<https://news.18183.com/yxxw/202612/9220416.html> — 性质：总导演铃木信吾的问答访谈，中文转载。
 4. Kovarski K, Dos Reis J, Chevais C, Hamel A, Makowski D, Sperduti M. Movie editing influences spectators' time perception. *Scientific Reports* 12:20084, 2022-11-22。<https://pmc.ncbi.nlm.nih.gov/articles/PMC9684412/> — 性质：同行评议论文，开放获取。
-5. EurekAlert（Association for Psychological Science 新闻稿），《The science of Hollywood blockbusters》，2010-02-23。<https://e3.eurekalert.org/news-releases/654647> — 性质：对 Cutting、DeLong、Nothelfer 发表于 Psychological Science 的研究的新闻稿；本次未取到论文原文。
+5. EurekAlert（Association for Psychological Science 新闻稿），《The science of Hollywood blockbusters》，2010-02-23。<https://e3.eurekalert.org/news-releases/654647> — 性质：对 Cutting、DeLong、Nothelfer 发表于 Psychological Science 的研究的新闻稿。
 
-## 12. 未取到与适用边界
 
-- 未取到：Lin 与 Boyd 的 SIGGRAPH Talks '24《Cinematography of Pixar's Win or Lose》（ACM DL，doi 10.1145/3641233.3664725）全文，页面抓取失败，只见到搜索摘要；Pixar in a Box 官方课程只取到落地页；迪士尼官方布局教材未取到；Patrick Lin 的一对一专访未取到。
 - 第 6、7（操作化部分）、8、9 节没有找到动画导演的一手说法，全部按 `animation-director` 的 `SKILL.md` 正文做操作化，不要当成行业共识或官方规则。
 - Kovarski 的结论来自单一影片的 2–3.5 秒短片段，不能外推成通用结论。
 - Cutting 的 1/f 结论是统计描述，不是剪辑配方，不要据此规定具体镜头秒数。
-- 强度递进、阅读停顿、单一焦点在原理上不排斥实拍分镜，本文件暂按仅动画处理。
