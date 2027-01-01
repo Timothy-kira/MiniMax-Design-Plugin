@@ -2,6 +2,10 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 镜头节奏分册文末说明再精简（0.9.8）
+
+- `camera-movement/references/animation-rhythm.md` 文末关于第 6、7、8、9 节归属的那行说明，删掉末尾一句对效力范围的限定，只保留这几节是按 `animation-director` 的 `SKILL.md` 正文做的操作化。
+- 三份清单版本号统一升到 0.9.8。
 ## 技能正文清稿：删掉自我免责写法、补齐来源边界（0.9.7）
 
 - **清掉 6 处自我免责式表述**：`animation-director/SKILL.md` 的交付边界与入口说明、`minimax-h3-design/SKILL.md` 的交付层级与边界清单、`minimax-h3-design/references/production-templates.md` 的模板出处说明、`minimax-h3-design/references/sources.md` 的手册能力摘要，逐条改成直接陈述做了什么、覆盖什么。

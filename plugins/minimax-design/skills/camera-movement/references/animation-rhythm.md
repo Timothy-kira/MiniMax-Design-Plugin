@@ -143,6 +143,6 @@ Pluralsight 对同一场 SIGGRAPH 演讲的整理给出了强度递进的实例�
 5. EurekAlert（Association for Psychological Science 新闻稿），《The science of Hollywood blockbusters》，2010-02-23。<https://e3.eurekalert.org/news-releases/654647> — 性质：对 Cutting、DeLong、Nothelfer 发表于 Psychological Science 的研究的新闻稿。
 
 
-- 第 6、7（操作化部分）、8、9 节是按 `animation-director` 的 `SKILL.md` 正文做的操作化，不作为行业共识或官方规则。
+- 第 6、7（操作化部分）、8、9 节按 `animation-director` 的 `SKILL.md` 正文做操作化。
 - Kovarski 的结论来自单一影片的 2–3.5 秒短片段，不能外推成通用结论。
 - Cutting 的 1/f 结论是统计描述，不是剪辑配方，不要据此规定具体镜头秒数。
