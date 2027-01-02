@@ -1177,10 +1177,10 @@ def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_p
                 outdated_files.append(rel)
         if missing_skills or outdated_files:
             conflict_hint = (
-                " If Doubao reports 'skill name already exists' when updating, first delete conflicting "
-                "standalone duplicate skills (such as "
-                + ", ".join(missing_skills or ["studio-vault", "continue-video-prompt"])
-                + ") under '插件·技能·伙伴 → 技能 → 我的技能', then click '更新个人插件' on MiniMax Design."
+                " If Doubao reports 'skill name already exists' when updating, check the Doubao SDK log"
+                " for the 623010003 error code first: only delete a standalone skill of the same name under"
+                " '插件·技能·伙伴 → 技能 → 我的技能' when that code is present. The folders under '.user_skills'"
+                " are the installed plugin's own local copies and must not be deleted."
             )
             stale.append({
                 "plugin_id": plugin_dir.name,
@@ -1188,8 +1188,9 @@ def inspect_doubao_installed_plugins(workspace, doubao_zip_payload, doubao_zip_p
                 "missing_skills": missing_skills,
                 "outdated_files": len(outdated_files),
                 "action_required": (
-                    f"Update installed personal plugin {plugin_dir.name} in Doubao Work Plugin Manager "
-                    f"with {doubao_zip_path} (use '更新个人插件', not '新建个人插件' or the single-Skill uploader)."
+                    f"Update installed personal plugin {plugin_dir.name} in Doubao Work by opening"
+                    f" '插件·技能 → 添加 → 上传插件', uploading {doubao_zip_path} and choosing '上传并替换'"
+                    " in the prompt (not '新建个人插件' and not the single-Skill uploader)."
                     + conflict_hint
                 ),
             })
@@ -1408,9 +1409,10 @@ def deploy(root, registered, launcher, args, activate_codex, *, setup_dependency
                 "Stale .user_skills copies that differ from the installed personal plugin were retired. "
                 "Folders that match the installed plugin are kept: Doubao Desktop stores the plugin's "
                 "skills there, and deleting them removes the plugin's own local copy. If Doubao still "
-                "reports 'skill name already exists', delete only the standalone skill under "
-                "'插件·技能·伙伴 → 技能 → 我的技能', then re-upload the personal plugin from "
-                "'插件 → 添加 → 上传插件' and choose '上传并替换'."
+                "reports 'skill name already exists', check the Doubao SDK log for the 623010003 error code"
+                " and delete the standalone skill of the same name under '插件·技能·伙伴 → 技能 → 我的技能' only"
+                " when that code is present, then re-upload the personal plugin from '插件 → 添加 → 上传插件'"
+                " and choose '上传并替换'."
             )
         if kept_plugin_skill_copies:
             doubao_receipt["kept_plugin_skill_copies"] = kept_plugin_skill_copies
