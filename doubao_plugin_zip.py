@@ -23,7 +23,7 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 19 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "短剧与视频全流程创作插件包，内置 18 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
         "短剧剧本创作与改稿、角色换装三视图与局部微调、电影感运镜与机位设计（5 维空间路径 + 6 种空间构图 + 10 家族 19 种电影感运镜技法与模型降级替代 + 白模预演）、"
         "迪士尼动画十二原则导演、Seedance 2.5 分镜优化、分时微表情复核、分镜拆段、"
         "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
@@ -32,7 +32,7 @@ PLUGIN_DISPLAY_DESCRIPTION = {
         "本地人声分离与去/换 BGM、拼豆图纸、MiniMax H3 提示词规范与 Colab 云端 ComfyUI 出片）"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 19 skills and native "
+        "MiniMax Design video and short-drama creation plugin bundle with 18 skills and native "
         "Studio Vault knowledge graph, short-drama scriptwriting, cinematic camera-movement technique library & GPU blockout, "
         "Disney animation director, audio-transition music/SFX advanced editing, cinematic transition technique library, open editing SFX/BGM library, Git-like deliverable ledger, "
         "continuation anchor/voice recommender, visually lossless local & interactive short-drama editing, "

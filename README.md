@@ -3,6 +3,11 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
+## 更新日志（0.13.1）
+
+- **更新 `cinematic-transitions`（电影感转场技法库）**：按作者更新版整体替换 `SKILL.md` 与 `references/techniques.md`，新版主口径改为**视频生成提示词**——每张技法卡先给可直接写进提示词的中文画面描述，同一个动作在剪辑侧对应接法与切换点；判断层三问与 30 张技法卡的结构不变，纯音乐 / 音效转场归 `audio-transition`。
+- **豆包插件包展示描述的技能数修正为 18 项**（与合并 `minimax-h3-design` 后的实际技能数一致）。
+
 ## 更新日志（0.13.0）
 
 - **合并 `minimax-h3-design` 进 `minimax-design-colab`**：H3 提示词创作与规范自检（制作简报、三段式多模态提示词、首尾帧/全能参考/局部编辑分镜、输入时长与槽位约束、`#工作方式` 五步流程）与 Colab 云端出片并入同一技能；4 份 H3 参考分册与 `agents/openai.yaml` 一并迁入，`#工作方式` 锚点保留，下游 `camera-movement`、`studio-vault`、`continue-video-prompt`、`script-writing`、`micro-expression-video-generator` 的链接全部改指新位置。
