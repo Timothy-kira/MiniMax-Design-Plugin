@@ -5,7 +5,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 # MiniMax Design
 
-本插件随包内置 MiniMax Design 全部 16 项专业技能（连同本总控入口共 17 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
+本插件随包内置 MiniMax Design 全部 17 项专业技能（连同本总控入口共 18 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
 
 ## 云主机与本机双环境防混乱纪律（开工必读）
 
@@ -23,8 +23,9 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 - 本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧复用检索与类 Git 提示词绑定：`studio-vault`（调用 `studio_entity` / `studio_relation` / `studio_asset` / `studio_search` / `prompt_asset_bindings`）。
 - 角色从 0 新建资产（可用照片直接作 1:1 左侧大头照、确需清理仅最小改动 → 全身三视图 → 本地无损合图）与已有角色英文名核查、整套换装和打码三视图：`design-character-lookup`；仅微调局部单品或配饰：`partial-wardrobe`。
-- 写剧本、改剧本、运镜与调度：`camera-movement`；主角或重要角色亮相：`star-entrance`。
-- 撰写或优化 Seedance 2.5 / 通用视频分镜提示词：`sd25-pe`；场景参考图与跨剧空景静帧：`scene-reference`；已有完整母稿拆段与同步修订：`split-video-draft`；逐段续写下一段分镜、自动推荐垫图与已有声纹/音色：`continue-video-prompt`。
+- 短剧灵感讨论、写剧本与改剧本（含人物关系拉取与 Markdown 版本快照）：`script-writing`。
+- 电影感运镜、机位构图、10 家族 19 种运镜技法与模型降级替代、多镜连续性及白模预演：`camera-movement`；主角或重要角色亮相：`star-entrance`；迪士尼动画十二原则表演与镜头节奏导演：`animation-director`。
+- 撰写或优化 Seedance 2.5 / 通用视频分镜提示词：`sd25-pe`；已有完整母稿拆段与同步修订：`split-video-draft`；逐段续写下一段分镜、自动推荐垫图与已有声纹/音色：`continue-video-prompt`。
 - 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
 - 本地高画质剪辑（VLM 原尺寸直读镜头/声音/局部放大检视 `inspect_edit_media`、自带同步原声与异分辨率适配及单段缓存的 `assemble_edit_video`、无 MCP 时自举 `edit_cli.py`）、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本：`edit-from-source`。
 - 本地离线人声/特效声/纯音乐无损分轨、区间去 BGM、区间去杂音人声（`remove_vocals`）、流式换 BGM 与视频零重编码回填：`audio-separation`。
@@ -42,4 +43,4 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 - **确认运行模式**：本地自定义 STDIO 连接器仅在 **PC 桌面端豆包工作「本地电脑」模式** 挂载；手机远程或云端沙箱会话不会挂载桌面端连接器。
 - **确认 STDIO 表单字段**：「命令」栏只填 Python 可执行文件路径，「参数」栏按行分别填写 `-B` 与对应脚本路径（`studio_server.py` 与 `server.py`）。
-- **个人插件升级与 `skill name already exists` 重名排障**：使用个人插件 ZIP（`minimax-design-doubao-plugin-v<版本>.zip`）时，**不要**再把同包技能放进 `.user_skills`（豆包客户端会自动把 `.user_skills/*` 上传成账号下的独立「个人技能」，与插件内技能重名冲突）。若更新插件时报 `skill name already exists`：① 先运行 `python install.py --doubao-work` 自动清理本机 `.user_skills` 重复副本以停止客户端后台重传；② 在豆包工作「插件 · 技能 · 伙伴 → 技能 → 我的技能」中删除冲突的同名独立个人技能（尤其是新增技能如 `studio-vault`、`continue-video-prompt` 等）；③ 回到「插件」对已有 **MiniMax Design** 点「更新个人插件」上传该 ZIP（切勿点「新建个人插件」或到「技能」页上传插件整包）。
+- **个人插件升级与 `skill name already exists` 重名排障**：使用个人插件 ZIP（`minimax-design-doubao-plugin-v<版本>.zip`）时，**不要**再把同包技能放进 `.user_skills`（豆包客户端会自动把 `.user_skills/*` 上传成账号下的独立「个人技能」，与插件内技能重名冲突）。若更新插件时报 `skill name already exists`：① 先运行 `python install.py --doubao-work` 自动清理本机 `.user_skills` 重复副本以停止客户端后台重传；② 只有 SDK 日志确实报出 `623010003` 重名错误码时，才说明云端真存在同名独立个人技能，此时到「插件 · 技能 · 伙伴 → 技能 → 我的技能」删除那个**独立技能**；`.user_skills` 下的同名目录是豆包给已装个人插件放置的本地副本，删它等于删插件自己的技能，不要动；查不到同名独立技能就直接做 ③；③ 到「插件 · 技能 → 添加 → 上传插件」上传该 ZIP，在提示里选「上传并替换」（切勿点「新建个人插件」或到「技能」页上传插件整包）。

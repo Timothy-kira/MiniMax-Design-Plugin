@@ -3,13 +3,13 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.9.9）
+## 更新日志（0.10.0）
 
-- **豆包工作个人插件升级闭环打通**：豆包桌面端「插件·技能 → 添加 → 上传插件」上传 `minimax-design-doubao-plugin-v<版本>.zip`，在提示里选「上传并替换」即可替换已安装的个人插件；实测替换 0.9.8 包成功，插件目录与上传包 132 个文件逐一校验一致。
-
-- **不再删除豆包放置的插件技能副本**：豆包会把已装个人插件的技能原样写进 `.user_skills/`，安装器过去把这些目录当重名副本退役掉，等于删掉插件自己的技能。现在只有内容与已装插件不同的残留副本才退役，与插件逐字节一致的目录保留（回执列为 `kept_plugin_skill_copies`）。
-
-- **云端重名判定改为按错误证据**：日志里的 `skill=<名>, id=<数字>` 是同步器在列举已装技能（内置技能与插件技能都在内），不是重名证据；现在只有同一行还报出 623010003 重名错误码时才判定为重名，没有错误证据时不再给出指向「我的技能」的删除指引。
+- **纯化并零删改整合 `camera-movement`（电影感运镜与机位设计）+ 独立剥离 `script-writing`（短剧剧本创作与改稿）**：
+  - 将原 `cinematic-camera-movements`（10 个技法家族、19 张电影感运镜技法卡 + 道具与动线调度 `references/techniques.md`、7 步选型、「谁在动」防误动机位判断、4 条物理校验、四块式单镜输出契约与模型降级替代写法）与原 `camera-movement`（5 维空间路径语法「起点—路径—终点」、多镜轴线连续性 `continuity.md`、6 种双人/空间构图 `shot-library.md`、动画专属镜头节奏 `animation-rhythm.md`、跨平台 GPU 白模预演引擎 `blockout_engine.py` 与 Studio Vault 提示词绑定）逐字原样合并重组为纯粹的运镜与机位设计技能（原有 5 份参考分册、2 份白模脚本及 `#描述格式` 锚点 100% 保持原样，下游 `animation-director` / `sd25-pe` / `minimax-h3-design` 零断链）；
+  - 将原挂在 `camera-movement` 头部的短剧灵感讨论、人物关系拉取、从动机写表演、场尾收束、本地 Markdown 剧本成稿与最小修改及 `doc_kind="script"` 版本快照原文独立为单文件轻量技能 **`script-writing`**，并同步更新三端清单与豆包打包展示元数据。
+  - **下线 `scene-reference`、精简运镜技能内两段重复内容**：删除「剧本场景参考图」技能（目录、清单与豆包展示元数据），剧本下游衔接只保留分镜与运镜设计；`camera-movement` 内移除与技法卡重复的 `Failure handling` 与「常见翻车点」两段，逐卡「模型做不到时的等价替代」「常见误用」保留在 `references/techniques.md`。
+- **豆包工作个人插件升级闭环打通（0.9.9）**：豆包桌面端「插件·技能 → 添加 → 上传插件」上传 `minimax-design-doubao-plugin-v<版本>.zip`，在提示里选「上传并替换」即可替换已安装的个人插件；保留豆包写入 `.user_skills/` 的逐字节一致插件技能副本（`kept_plugin_skill_copies`），并仅在 SDK 日志报出 `623010003` 重名错误码时才判定云端重名。
 
 - **镜头节奏分册文末说明再精简**：`camera-movement/references/animation-rhythm.md` 里关于第 6、7、8、9 节归属的那行说明，删掉末尾一句对效力范围的限定，只保留这几节是按 `animation-director` 正文做的操作化。
 
@@ -23,7 +23,7 @@
 - **全平台防画质衰减合片（`SCHEMA = 6`）、原生平滑动态黑边 `letterbox` 与双语字幕光学居中**：`assemble_edit_video` 默认保留同步原声（含 `freeze_frame` 定格、`audio_events` 混音、`duck_db` 自动压低与 `letterbox` 单次平滑推入退出上下黑边+零缩放画面移位）与异分辨率 `fit="auto"`，支持混合编码 GOP Smart-Cut 零损直拷、最高码率母片画质保护、嵌套预览配方自动展平与单段缓存秒级复用；全平台校准改为 55% 画质优先选路；烧录双语 ASS 字幕自动对句末全角标点做透明光学居中补偿，上下中英墨迹中心对齐 `< 1–2px`。
 - **区间分离与无配乐段 100% 原声直通保护、区间去人声 `remove_vocals`、沙箱独立自举 `edit_cli.py` 与统一工作区守卫**：`process_audio_bgm` 双档默认零未经授权人声增益，支持 `[start, end]` 回拼与无配乐/静音区间 100% 原声直通（`preserve_clean_intervals=true`），新增 `mode="remove_vocals"`；`edit_cli.py` 在豆包 ZIP `<技能目录>` / 沙箱内免插件根目录即可独立执行 `probe`/`audio`/`transcribe`/`inspect`/`assemble`；核心工具配备中英双语检索词并支持常驻热重载、`https://` 单次缓存与项目固定 `root_path` 守卫。
 
-> 查看 0.9.2、0.9.1、0.9.0、0.8.4、0.8.3、0.8.2、0.8.1、0.7.0、0.6.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
+> 查看 0.9.9～0.9.0、0.8.4～0.8.1、0.7.0、0.6.0 及完整历史版本更新日志，请点击 **[完整更新日志（CHANGELOG.md）](CHANGELOG.md)**。
 
 ## 本地媒体原生 YUV420P 管线、全平台硬件加速与时间轴对齐
 
@@ -115,12 +115,12 @@ python install.py --doubao-work
 - **`sd25-pe`**：撰写与优化 **Seedance 2.5（SD 2.5）** 文生视频、多参考生成、关键帧、分镜与音视频编辑提示词。平时直接使用随包版本，仅在用户明确要求升级时更新。
 - **`higgsfield-fight-scene`** 收录作者原版 Higgsfield Fight Scene v2.4，用于影视打戏的动作编排、分拍设计与镜头提示词。完整保留原包 56 个文件，随插件安装，可离线读取。提供截拳道与咏春的动作、表演反应及摄影参考。[技能入口](plugins/minimax-design/skills/higgsfield-fight-scene/SKILL.md)
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
-- **`camera-movement`** 支持短剧构思、写剧本和改稿，并把场景中的动作转成具体的机位、构图和运镜提示词。可以只调整指定镜头，按需制作白模预演。
+- **`script-writing`**：用于短剧灵感讨论、写剧本与改剧本，结合 Studio Vault 人物关系图谱与跨窗口未定稿核对，衔接本地 Markdown 剧本成稿、最小修订、版本快照与下游场景/分镜设计。
+- **`camera-movement`**：纯化后的电影感运镜与机位构图技能，整合 5 维空间路径语法（起点—路径—终点）、多镜轴线连续性、`shot-library.md`（6 种双人/空间构图）与 `techniques.md`（10 家族 19 种电影感运镜技法、焦段感/帧率感、「谁在动」判断与模型降级替代写法）、`animation-rhythm.md` 动画镜头节奏以及按需跨平台 GPU 白模预演与 Studio Vault 提示词绑定。
 - **`split-video-draft`** 按试拍时长把分镜拆成可独立使用的提示词，保留跨段动作和台词的衔接。收到试拍反馈后，同步修订母稿与对应片段。
 - **`continue-video-prompt`** 面向逐段续写下一段分镜，先调用 `prompt_asset_bindings(action="recommend")` 自动聚合衔接垫图、当前造型图、延续道具/场景与已有声音参考（声纹图优先、音频兜底、兼容文字声线描述），再以无跨段记忆视角组织干净正文，减少无关负面词带来的注意力漂移。
 - **`edit-from-source`** 视觉无损高画质本地工程剪辑（默认 `quality_mode="high"`、`SCHEMA = 4` SSIM/PSNR 硬件画质门禁、透明 2× 超采样字幕层叠加与 `quality_report`）、**互动式短剧剪辑**（无烧录字幕母带、帧精确门禁切点与闭 GOP 关键帧锁定、HTML 对白 `LINES` JSON、定帧声尾冲突核查，及可选的小红书小工具 `< 10 MB` HEVC/H.264 分发优化与合规审计）、原生 YUV420P 多段帧级组接、开放式剪辑 SFX/BGM 库（`studio_audio`）与类 Git 轻量成片账本（`studio_deliverable`）。
 - **`audio-separation`** 本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨、区间去背景音乐（保留对白与瞬态音效、区间外原声不动）、流式混入新 BGM（支持直传 `new_bgm_asset_id`）与视频零重编码无损回填，支持快/高质量双档分轨持久化缓存、授权断点续传模型、全平台硬件自适应与长音频独立后台作业。
-- **`scene-reference`**：承接灵感讨论后写好的 Markdown 剧本，先检索 Studio Vault 可跨剧复用的空景母版，再按参考图片设计或复刻场景；逐场交付可复制的静帧提示词。
 - **`star-entrance`** 用于明星或重要角色出场的分镜设计。按场面需要选用局部亮相、目击者反应、跟拍或环绕，把剪点落在人物动作和视线变化上。
 - **`design-character-lookup`**：覆盖新角色从 0 建档（1:1 正面头肩人脸 → 正/侧/背全身三视图 → 本地 Pillow `compose_character_sheet.py` 无损合图，合图不调用生图），以及已有角色英文名与受保护 `origin` 原始母设定图核查、整套新造型换装三视图与按需本地打码归档（通用素材与关系图谱检索归属 `studio-vault`）。
 - **`partial-wardrobe`**：微调已确认造型的单品或装饰。改动在大头像取景之外时只编辑右侧并无损拼回；进入头像画面时同步修改对应可见区域，并作为派生版本归档至 Studio Vault。

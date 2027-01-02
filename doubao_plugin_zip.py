@@ -23,15 +23,17 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 17 项专业技能（独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
-        "角色换装三视图与局部微调、剧本与运镜、Seedance 2.5 分镜优化、分时微表情复核、场景参考、分镜拆段、"
+        "短剧与视频全流程创作插件包，内置 18 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "短剧剧本创作与改稿、角色换装三视图与局部微调、电影感运镜与机位设计（5 维空间路径 + 6 种空间构图 + 10 家族 19 种电影感运镜技法与模型降级替代 + 白模预演）、"
+        "迪士尼动画十二原则导演、Seedance 2.5 分镜优化、分时微表情复核、分镜拆段、"
         "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
         "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）。"
         "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 17 workflow skills and native "
-        "Studio Vault knowledge graph, open editing SFX/BGM library, Git-like deliverable ledger, "
+        "MiniMax Design video and short-drama creation plugin bundle with 18 skills and native "
+        "Studio Vault knowledge graph, short-drama scriptwriting, cinematic camera-movement technique library & GPU blockout, "
+        "Disney animation director, open editing SFX/BGM library, Git-like deliverable ledger, "
         "continuation anchor/voice recommender, visually lossless local & interactive short-drama editing, "
         "and Colab ComfyUI compute."
     ),
@@ -50,9 +52,17 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_name": "本地人声/特效声分离与去人声/去换 BGM",
         "display_description": "本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨，区间去背景音乐（保留音效）、区间去人声（保留环境音/BGM）、流式混入新 BGM 与视频零重编码无损回填。",
     },
+    "script-writing": {
+        "display_name": "短剧剧本创作与改稿",
+        "display_description": "用于短剧灵感讨论、写剧本与改剧本，结合 Studio Vault 人物关系图谱与跨窗口成片核对，衔接 Markdown 剧本成稿、最小修订、版本快照与下游场景/分镜设计。",
+    },
+    "animation-director": {
+        "display_name": "迪士尼动画导演",
+        "display_description": "收集场景图、角色图与情节描述，分析角色动势与弹性，以经典动画十二原则设计表演并匹配电影分镜运镜节奏，输出 4–30 秒完整提示词单元。",
+    },
     "camera-movement": {
-        "display_name": "剧本与运镜设计",
-        "display_description": "用于短剧灵感讨论、写剧本与改剧本，以及短片与 AI 视频分镜的机位、构图、调度、跟拍、焦点与剪辑衔接设计。",
+        "display_name": "电影感运镜与机位设计",
+        "display_description": "整合 5 维空间路径语法、多镜轴线连续性、6 种双人/空间构图、10 家族 19 种电影感运镜技法（焦段感/帧率感/谁在动/模型降级写法）、跨平台白模预演与 Studio Vault 版本绑定。",
     },
     "design-character-lookup": {
         "display_name": "角色换装与从 0 建档",
@@ -96,10 +106,6 @@ SKILL_META: dict[str, dict[str, object]] = {
     "partial-wardrobe": {
         "display_name": "局部造型微调",
         "display_description": "在已确认的角色造型上微调裤装、鞋履或局部配饰，按大头像实际取景界定改动范围。",
-    },
-    "scene-reference": {
-        "display_name": "场景参考图设计",
-        "display_description": "依据剧本或灵感图提取场地、构图、色调与光影，逐场输出可复制的场景静帧提示词与去人物空景。",
     },
     "sd25-pe": {
         "display_name": "Seedance 2.5 分镜提示词优化",

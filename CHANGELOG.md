@@ -2,6 +2,18 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 纯化并零删改整合 `camera-movement` 电影感运镜技能、独立剥离 `script-writing` 短剧剧本技能（0.10.0）
+
+- **零删改合并重组 `camera-movement`（电影感运镜与机位设计）**：
+  - 逐字节原样并入 `cinematic-camera-movements` 的 **`references/techniques.md`**（10 个家族、19 张电影感运镜技法卡 + 附：道具与动线调度 + 5 条派生原则 + 参数速查表）及完整选型流程（`Inputs to collect`、7 步 `Procedure` 含「先判断谁在动」防误动机位与 4 条校验、`A1–J` 技法索引表、单镜四块 `Output contract`）；
+  - 与原 `camera-movement` 的 **5 维空间路径语法（起点—路径—终点）、多镜轴线连续性（`continuity.md`）、6 种双人/空间构图镜头库（`shot-library.md`）、动画专属镜头节奏（`animation-rhythm.md`）、跨平台 GPU 白模预演引擎（`blockout-engine.md` + `scripts/*`）及 Studio Vault 版本/素材绑定** 合并重组，原有 5 份参考分册、2 份白模脚本及 `#描述格式` 锚点逐字节保持不变，下游 `animation-director`、`sd25-pe`、`minimax-h3-design`、`split-video-draft`、`continue-video-prompt` 全部零断链。
+- **独立剥离 `skills/script-writing`（短剧剧本创作与改稿）**：
+  - 将原塞在 `camera-movement` 头部的短剧灵感讨论、人物关系图谱与跨窗口未定稿核对、从动机写表演、场尾最后一拍收束、本地 Markdown 剧本成稿与最小修改、`doc_kind="script"` 版本快照及下游 `camera-movement` 衔接原文独立为单文件轻量技能 `script-writing`；
+  - 同步更新三份清单版本号至 `0.10.0`，并在 `doubao_plugin_zip.py` 补齐 `script-writing`、`animation-director` 与新版 `camera-movement` 的豆包展示元数据。
+  - **下线 `scene-reference`（剧本场景参考图）技能**：删除技能目录、清单条目与豆包展示元数据，剧本创作与改稿的下游衔接只保留分镜与运镜设计。
+  - **运镜技能内移除 `Failure handling` 与「常见翻车点」两段**：逐张技法卡自带的「模型做不到时的等价替代」与「常见误用」保留在 `references/techniques.md`，选型流程、技法索引与四块式输出契约不变。
+  - **豆包重名排障指引按实测改写**：`skill name already exists` 的处置改为「只有日志报出 623010003 才去删同名独立技能」，并点明 `.user_skills` 下的同名目录是插件自身的本地副本不能删；升级路径统一写「插件 · 技能 → 添加 → 上传插件 → 上传并替换」。
+
 ## 豆包个人插件升级闭环与重名判定修正（0.9.9）
 
 - **豆包工作侧插件升级闭环打通**：豆包桌面端「插件·技能 → 添加 → 上传插件」上传 `minimax-design-doubao-plugin-v<版本>.zip`，在提示里选「上传并替换」即可把已安装的个人插件换成新版本。实测把本机已装插件换成 0.9.8 包成功，插件目录与上传包 132 个文件逐一校验一致，新句已落地。
