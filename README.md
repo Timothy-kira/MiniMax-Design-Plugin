@@ -3,12 +3,12 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.10.0）
+## 更新日志（0.10.1）
 
+- **下线 `scene-reference`、精简运镜技能内两段重复内容**：删除「剧本场景参考图」技能（目录、清单与豆包展示元数据），剧本下游衔接只保留分镜与运镜设计；`camera-movement` 内移除与技法卡重复的 `Failure handling` 与「常见翻车点」两段，逐卡「模型做不到时的等价替代」「常见误用」保留在 `references/techniques.md`。
 - **纯化并零删改整合 `camera-movement`（电影感运镜与机位设计）+ 独立剥离 `script-writing`（短剧剧本创作与改稿）**：
   - 将原 `cinematic-camera-movements`（10 个技法家族、19 张电影感运镜技法卡 + 道具与动线调度 `references/techniques.md`、7 步选型、「谁在动」防误动机位判断、4 条物理校验、四块式单镜输出契约与模型降级替代写法）与原 `camera-movement`（5 维空间路径语法「起点—路径—终点」、多镜轴线连续性 `continuity.md`、6 种双人/空间构图 `shot-library.md`、动画专属镜头节奏 `animation-rhythm.md`、跨平台 GPU 白模预演引擎 `blockout_engine.py` 与 Studio Vault 提示词绑定）逐字原样合并重组为纯粹的运镜与机位设计技能（原有 5 份参考分册、2 份白模脚本及 `#描述格式` 锚点 100% 保持原样，下游 `animation-director` / `sd25-pe` / `minimax-h3-design` 零断链）；
   - 将原挂在 `camera-movement` 头部的短剧灵感讨论、人物关系拉取、从动机写表演、场尾收束、本地 Markdown 剧本成稿与最小修改及 `doc_kind="script"` 版本快照原文独立为单文件轻量技能 **`script-writing`**，并同步更新三端清单与豆包打包展示元数据。
-  - **下线 `scene-reference`、精简运镜技能内两段重复内容**：删除「剧本场景参考图」技能（目录、清单与豆包展示元数据），剧本下游衔接只保留分镜与运镜设计；`camera-movement` 内移除与技法卡重复的 `Failure handling` 与「常见翻车点」两段，逐卡「模型做不到时的等价替代」「常见误用」保留在 `references/techniques.md`。
 - **豆包工作个人插件升级闭环打通（0.9.9）**：豆包桌面端「插件·技能 → 添加 → 上传插件」上传 `minimax-design-doubao-plugin-v<版本>.zip`，在提示里选「上传并替换」即可替换已安装的个人插件；保留豆包写入 `.user_skills/` 的逐字节一致插件技能副本（`kept_plugin_skill_copies`），并仅在 SDK 日志报出 `623010003` 重名错误码时才判定云端重名。
 
 - **镜头节奏分册文末说明再精简**：`camera-movement/references/animation-rhythm.md` 里关于第 6、7、8、9 节归属的那行说明，删掉末尾一句对效力范围的限定，只保留这几节是按 `animation-director` 正文做的操作化。
