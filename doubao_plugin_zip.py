@@ -23,17 +23,18 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 18 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "短剧与视频全流程创作插件包，内置 19 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
         "短剧剧本创作与改稿、角色换装三视图与局部微调、电影感运镜与机位设计（5 维空间路径 + 6 种空间构图 + 10 家族 19 种电影感运镜技法与模型降级替代 + 白模预演）、"
         "迪士尼动画十二原则导演、Seedance 2.5 分镜优化、分时微表情复核、分镜拆段、"
         "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
+        "音乐/音效高级剪辑（结尾淡出与余音拖尾 / 节拍对齐延长 / 换歌衔接转场 / J-Cut·L-Cut 声画错位 / 声音设计三作用）、"
         "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）。"
         "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 18 skills and native "
+        "MiniMax Design video and short-drama creation plugin bundle with 19 skills and native "
         "Studio Vault knowledge graph, short-drama scriptwriting, cinematic camera-movement technique library & GPU blockout, "
-        "Disney animation director, open editing SFX/BGM library, Git-like deliverable ledger, "
+        "Disney animation director, audio-transition music/SFX advanced editing, open editing SFX/BGM library, Git-like deliverable ledger, "
         "continuation anchor/voice recommender, visually lossless local & interactive short-drama editing, "
         "and Colab ComfyUI compute."
     ),
@@ -47,6 +48,10 @@ SKILL_META: dict[str, dict[str, object]] = {
     "studio-vault": {
         "display_name": "Studio Vault 素材与关系图谱",
         "display_description": "模型无关的本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧本毫秒检索复用、类 Git 提示词绑定与跨窗口状态机。",
+    },
+    "audio-transition": {
+        "display_name": "音乐/音效高级剪辑技能",
+        "display_description": "五项能力合一：① 音乐结尾平滑淡出（混响＋延迟回声余音拖尾或纯曲线）；② 音乐比画面短时按节拍对齐循环延长；③ 两首音乐衔接（A 淡出 B 淡入＋重音对齐的 slow down / hit 转场音效）；④ J-Cut / L-Cut 声画错位剪辑方法论；⑤ 声音设计三作用与四层声音结构（真实感 / 强化信息 / 想象空间）。区间外原声逐字节保留，视频画质零损失。",
     },
     "audio-separation": {
         "display_name": "本地人声/特效声分离与去人声/去换 BGM",

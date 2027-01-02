@@ -60,3 +60,4 @@ description: "原生本地 Studio Vault 素材资产、多对人物/场景关系
 - **写 H3 提示词规范与约束自检** → [minimax-h3-design](../minimax-h3-design/SKILL.md)；写 Seedance 2.5 / 通用分镜 → [sd25-pe](../sd25-pe/SKILL.md)；逐段续写下一段并自动推荐垫图与声音参考 → [continue-video-prompt](../continue-video-prompt/SKILL.md)。
 - **把已绑定资产送入 Colab 云端 ComfyUI 生成**（`vault_references` / `from_prompt_binding`）→ [minimax-design-colab](../minimax-design-colab/SKILL.md)。
 - **本地高画质剪辑、互动短剧剪点、音效混音与成片定稿清理** → [edit-from-source](../edit-from-source/SKILL.md)。
+- **音乐结尾淡出与余音拖尾、按节拍对齐延长配乐、两首音乐衔接转场，以及 J-Cut / L-Cut 声画错位与声音设计方法论** → [audio-transition](../audio-transition/SKILL.md)。

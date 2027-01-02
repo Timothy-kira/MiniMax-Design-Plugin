@@ -3,8 +3,9 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.10.1）
+## 更新日志（0.11.0）
 
+- **新增 `audio-transition`（音乐/音效高级剪辑）**：按作者原包完整收录五条能力——音乐结尾淡出与「余音拖尾」、按节拍对齐延长配乐、两首音乐衔接转场（A 淡出 B 淡入＋重音对齐的 slow down / hit）、J-Cut / L-Cut 声画错位方法论、声音设计三作用与四层声音结构；三条可执行技巧全部在本地用 FFmpeg + NumPy 完成，区间外原声逐采样保留、视频画面零重编码回填。
 - **下线 `scene-reference`、精简运镜技能内两段重复内容**：删除「剧本场景参考图」技能（目录、清单与豆包展示元数据），剧本下游衔接只保留分镜与运镜设计；`camera-movement` 内移除与技法卡重复的 `Failure handling` 与「常见翻车点」两段，逐卡「模型做不到时的等价替代」「常见误用」保留在 `references/techniques.md`。
 - **纯化并零删改整合 `camera-movement`（电影感运镜与机位设计）+ 独立剥离 `script-writing`（短剧剧本创作与改稿）**：
   - 将原 `cinematic-camera-movements`（10 个技法家族、19 张电影感运镜技法卡 + 道具与动线调度 `references/techniques.md`、7 步选型、「谁在动」防误动机位判断、4 条物理校验、四块式单镜输出契约与模型降级替代写法）与原 `camera-movement`（5 维空间路径语法「起点—路径—终点」、多镜轴线连续性 `continuity.md`、6 种双人/空间构图 `shot-library.md`、动画专属镜头节奏 `animation-rhythm.md`、跨平台 GPU 白模预演引擎 `blockout_engine.py` 与 Studio Vault 提示词绑定）逐字原样合并重组为纯粹的运镜与机位设计技能（原有 5 份参考分册、2 份白模脚本及 `#描述格式` 锚点 100% 保持原样，下游 `animation-director` / `sd25-pe` / `minimax-h3-design` 零断链）；
@@ -121,6 +122,7 @@ python install.py --doubao-work
 - **`continue-video-prompt`** 面向逐段续写下一段分镜，先调用 `prompt_asset_bindings(action="recommend")` 自动聚合衔接垫图、当前造型图、延续道具/场景与已有声音参考（声纹图优先、音频兜底、兼容文字声线描述），再以无跨段记忆视角组织干净正文，减少无关负面词带来的注意力漂移。
 - **`edit-from-source`** 视觉无损高画质本地工程剪辑（默认 `quality_mode="high"`、`SCHEMA = 4` SSIM/PSNR 硬件画质门禁、透明 2× 超采样字幕层叠加与 `quality_report`）、**互动式短剧剪辑**（无烧录字幕母带、帧精确门禁切点与闭 GOP 关键帧锁定、HTML 对白 `LINES` JSON、定帧声尾冲突核查，及可选的小红书小工具 `< 10 MB` HEVC/H.264 分发优化与合规审计）、原生 YUV420P 多段帧级组接、开放式剪辑 SFX/BGM 库（`studio_audio`）与类 Git 轻量成片账本（`studio_deliverable`）。
 - **`audio-separation`** 本地离线执行人声、独立特效声（SFX）与纯背景音乐无损分轨、区间去背景音乐（保留对白与瞬态音效、区间外原声不动）、流式混入新 BGM（支持直传 `new_bgm_asset_id`）与视频零重编码无损回填，支持快/高质量双档分轨持久化缓存、授权断点续传模型、全平台硬件自适应与长音频独立后台作业。
+- **`audio-transition`**：音乐/音效高级剪辑技能，含结尾淡出与余音拖尾、按节拍对齐延长配乐、两首音乐衔接转场三条本地可执行技巧，外加 J-Cut / L-Cut 声画错位与声音设计三作用两条方法论；[技能入口](plugins/minimax-design/skills/audio-transition/SKILL.md)
 - **`star-entrance`** 用于明星或重要角色出场的分镜设计。按场面需要选用局部亮相、目击者反应、跟拍或环绕，把剪点落在人物动作和视线变化上。
 - **`design-character-lookup`**：覆盖新角色从 0 建档（1:1 正面头肩人脸 → 正/侧/背全身三视图 → 本地 Pillow `compose_character_sheet.py` 无损合图，合图不调用生图），以及已有角色英文名与受保护 `origin` 原始母设定图核查、整套新造型换装三视图与按需本地打码归档（通用素材与关系图谱检索归属 `studio-vault`）。
 - **`partial-wardrobe`**：微调已确认造型的单品或装饰。改动在大头像取景之外时只编辑右侧并无损拼回；进入头像画面时同步修改对应可见区域，并作为派生版本归档至 Studio Vault。

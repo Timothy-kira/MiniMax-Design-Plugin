@@ -2,6 +2,12 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 收录 `audio-transition` 音乐/音效高级剪辑技能（0.11.0）
+
+- **新增技能 `skills/audio-transition`（音乐/音效高级剪辑）**：按作者原包完整收录五条能力——① 音乐结尾淡出与「余音拖尾」（干声 0.5s 淡出后由空间混响＋延迟回声余韵自然消散到静音，或纯曲线淡出）；② 音乐不够长时的节拍对齐循环延长（自动节拍检测、整数拍循环段无缝接续、接缝缓入缓出、结尾淡出）；③ 两首音乐衔接转场（A 段淡出＋B 段淡入等功率交叉衔接，叠加重音对齐的 slow down 渐强下坠＋hit 重击音效）；④ J-Cut / L-Cut 声画错位剪辑方法论；⑤ 声音设计三作用与四层声音结构。
+- **随包内容**：`references/techniques.md`（三套效果结构与 DSP 实现说明）、`references/sound-design-playbook.md`（方法论判据表、参数表与执行链路）与 5 个本地可执行脚本（`audio_transition.py` / `music_extend.py` / `music_fade_out.py` / `music_join.py` / `ffmpeg_locator.py`）。三条技巧全部在本地用 FFmpeg + NumPy 完成，区间外原声逐采样保留，视频画面零重编码回填，成品自动回读校验。
+- 同步三份清单版本号至 `0.11.0`，并在豆包插件包展示元数据、Studio Vault 分工边界与豆包入口路由中补入该技能。
+
 ## 下线场景参考图技能、精简运镜技能内重复段落与豆包排障指引改写（0.10.1）
 
 - **下线 `scene-reference`（剧本场景参考图）技能**：删除技能目录、清单条目与豆包展示元数据，剧本创作与改稿的下游衔接只保留分镜与运镜设计。
