@@ -2,6 +2,13 @@
 
 记录 **MiniMax Design Plugin** 各版本的完整更新内容，与 `README.md` 顶部保持统一格式。返回说明主页请查看 [README.md](README.md)。
 
+## 合并 `minimax-h3-design` 进 `minimax-design-colab`（0.13.0）
+
+- **`minimax-h3-design` 并入 `minimax-design-colab`**：H3 提示词创作与规范自检（制作简报、三段式多模态提示词、首尾帧/全能参考/局部编辑分镜、输入时长与画幅与槽位约束、`#工作方式` 五步流程、输出尺度）与 Colab 云端出片（`plan_video` / 热换镜 / 队列控制 / LoRA 管理 / 自动收片与算力释放）合并为同一技能，合并后技能正文分「H3 提示词创作与约束自检」与「Colab 云端生成与作业执行」两段，并新增「职责范围」说明本技能只负责提示词与云端执行、本地素材检索仍走 `studio-vault`。
+- **随包内容迁移**：`references/h3-guide.md`、`references/production-templates.md`、`references/design-workflow.md`、`references/sources.md` 与 `agents/openai.yaml` 逐字节迁入 `minimax-design-colab/`，原 `skills/minimax-h3-design/` 目录删除。
+- **下游零断链**：`camera-movement`（含 `#工作方式` 锚点）、`studio-vault`、`continue-video-prompt`、`script-writing`、`micro-expression-video-generator` 的引用全部改指 `../minimax-design-colab/SKILL.md`；`test_interactive_drama.py` 的技能边界断言同步改到合并后的技能。
+- 同步三份清单版本号至 `0.13.0`（技能数 19→18），并在豆包插件包展示元数据与豆包入口路由中把两个条目合并为一个。
+
 ## 收录 `cinematic-transitions` 电影感转场技法库（0.12.0）
 
 - **新增技能 `skills/cinematic-transitions`（电影感转场技法库）**：按作者原包完整收录转场选型与描述技能——先过「要不要转场」三问（去掉仍看得懂 / 没有时间空间情绪变化 / 观众注意力被转到转场本身），过不去默认硬切；再按「无痕链接 / 速度节奏与形变 / 遮蔽与光影 / 结构与合成」四层匹配对象选层，而不是按特效强度选。

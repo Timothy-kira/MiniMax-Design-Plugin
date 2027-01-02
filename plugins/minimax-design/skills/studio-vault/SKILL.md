@@ -57,7 +57,7 @@ description: "原生本地 Studio Vault 素材资产、多对人物/场景关系
 ## 与下游技能的分工边界
 
 - **从 0 新建人物资产（1:1 人脸 → 三视图 → 本地无损合图）或整套换装 / 打码三视图** → 交由 [design-character-lookup](../design-character-lookup/SKILL.md)；局部单品微调 → [partial-wardrobe](../partial-wardrobe/SKILL.md)。
-- **写 H3 提示词规范与约束自检** → [minimax-h3-design](../minimax-h3-design/SKILL.md)；写 Seedance 2.5 / 通用分镜 → [sd25-pe](../sd25-pe/SKILL.md)；逐段续写下一段并自动推荐垫图与声音参考 → [continue-video-prompt](../continue-video-prompt/SKILL.md)。
+- **写 H3 提示词规范与约束自检，并把定稿提示词送上 Colab 出片** → [minimax-design-colab](../minimax-design-colab/SKILL.md)；写 Seedance 2.5 / 通用分镜 → [sd25-pe](../sd25-pe/SKILL.md)；逐段续写下一段并自动推荐垫图与声音参考 → [continue-video-prompt](../continue-video-prompt/SKILL.md)。
 - **把已绑定资产送入 Colab 云端 ComfyUI 生成**（`vault_references` / `from_prompt_binding`）→ [minimax-design-colab](../minimax-design-colab/SKILL.md)。
 - **本地高画质剪辑、互动短剧剪点、音效混音与成片定稿清理** → [edit-from-source](../edit-from-source/SKILL.md)。
 - **转场选型与描述**（要不要转场的判断层、无痕链接 / 速度节奏形变 / 遮蔽光影 / 结构合成四层技法卡与分屏变体） → [cinematic-transitions](../cinematic-transitions/SKILL.md)。

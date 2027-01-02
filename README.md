@@ -3,8 +3,9 @@
 面向 **Antigravity**、**Codex**、**MiniMax Code** 与 **豆包工作** 的原生本地短剧与视频全流程创作插件。支持素材资产创建，管理与检索复用，并绑定素材关系。资产类 Git 轻量管理，应对剧本，提示词，剪辑工程的高频微调改动。跨窗口与跨 agent 的状态机，从上次中断点续接。支持链接Colab云端算力ComfyUI 视频生成、离线音频分轨换 BGM 以及视觉无损高画质本地剪辑与字幕烧录。
 
 
-## 更新日志（0.12.0）
+## 更新日志（0.13.0）
 
+- **合并 `minimax-h3-design` 进 `minimax-design-colab`**：H3 提示词创作与规范自检（制作简报、三段式多模态提示词、首尾帧/全能参考/局部编辑分镜、输入时长与槽位约束、`#工作方式` 五步流程）与 Colab 云端出片并入同一技能；4 份 H3 参考分册与 `agents/openai.yaml` 一并迁入，`#工作方式` 锚点保留，下游 `camera-movement`、`studio-vault`、`continue-video-prompt`、`script-writing`、`micro-expression-video-generator` 的链接全部改指新位置。
 - **新增 `cinematic-transitions`（电影感转场技法库）**：按作者原包完整收录转场选型与描述技能——先用三问判断这一刀该不该用转场（过不去就用硬切），再按「无痕链接 / 速度节奏与形变 / 遮蔽与光影 / 结构与合成」四层选技法；30 张技法卡每卡给出原理、适用条件、可直接复制的中文提示词片段与幅度控制并挂真实案例，分屏类含 8 个变体。
 - **新增 `audio-transition`（音乐/音效高级剪辑）**：按作者原包完整收录五条能力——音乐结尾淡出与「余音拖尾」、按节拍对齐延长配乐、两首音乐衔接转场（A 淡出 B 淡入＋重音对齐的 slow down / hit）、J-Cut / L-Cut 声画错位方法论、声音设计三作用与四层声音结构；三条可执行技巧全部在本地用 FFmpeg + NumPy 完成，区间外原声逐采样保留、视频画面零重编码回填。
 - **下线 `scene-reference`、精简运镜技能内两段重复内容**：删除「剧本场景参考图」技能（目录、清单与豆包展示元数据），剧本下游衔接只保留分镜与运镜设计；`camera-movement` 内移除与技法卡重复的 `Failure handling` 与「常见翻车点」两段，逐卡「模型做不到时的等价替代」「常见误用」保留在 `references/techniques.md`。
@@ -113,7 +114,6 @@ python install.py --doubao-work
 查找、登记、复用素材与管理跨窗口剪辑状态走原生 `minimax-design`（`studio_server.py`）工具。撰写或优化视频分镜提示词，包括初稿、试稿和只改现有分镜运镜的请求，均使用官方 `sd25-pe`。完成分镜自检后，对有人物情绪表演的镜头调用微表情技能做只读复核；有建议时先提问，经用户确认才最小化修改表演措辞。已有定稿要求直接生成时沿用用户原文。
 
 - **`studio-vault`**：模型无关的本地素材资产创建、不可变版本血缘、多对人物/场景关系图谱、跨剧本毫秒检索复用、类 Git 提示词素材绑定与跨窗口状态机管理。
-- **`minimax-h3-design`**：依据 MiniMax H3 官方手册编写制作简报、三段式多模态提示词与分镜，核对时长/画幅/参考槽位限制与微表情自检（不负责本地素材整理或 Colab 调度）。
 - **`sd25-pe`**：撰写与优化 **Seedance 2.5（SD 2.5）** 文生视频、多参考生成、关键帧、分镜与音视频编辑提示词。平时直接使用随包版本，仅在用户明确要求升级时更新。
 - **`higgsfield-fight-scene`** 收录作者原版 Higgsfield Fight Scene v2.4，用于影视打戏的动作编排、分拍设计与镜头提示词。完整保留原包 56 个文件，随插件安装，可离线读取。提供截拳道与咏春的动作、表演反应及摄影参考。[技能入口](plugins/minimax-design/skills/higgsfield-fight-scene/SKILL.md)
 - **`micro-expression-video-generator`**：分镜成稿自检后复核人物表演，先展示逐镜建议并询问，用户同意后只改选中的措辞。
@@ -129,7 +129,7 @@ python install.py --doubao-work
 - **`design-character-lookup`**：覆盖新角色从 0 建档（1:1 正面头肩人脸 → 正/侧/背全身三视图 → 本地 Pillow `compose_character_sheet.py` 无损合图，合图不调用生图），以及已有角色英文名与受保护 `origin` 原始母设定图核查、整套新造型换装三视图与按需本地打码归档（通用素材与关系图谱检索归属 `studio-vault`）。
 - **`partial-wardrobe`**：微调已确认造型的单品或装饰。改动在大头像取景之外时只编辑右侧并无损拼回；进入头像画面时同步修改对应可见区域，并作为派生版本归档至 Studio Vault。
 - **`fuse-bead-pattern`**：先逐张判断是否要转 Q 版。写实照片用宿主的图片生成工具做 Q 版底稿，已有插画直接处理。再用本地代码生成带坐标、色号和用量的拼豆图纸及透明预览，支持批次共用色号。此 Skill 不启动 Colab。
-- **`minimax-design-colab`**：链接 Google Colab 云端算力运行 ComfyUI（原生 H3 T2V / I2V / Ref2VA 与模块化自定义模型卡）视频工作流，承接 `vault_references` / `from_prompt_binding` 接参，支持采样中途热换镜、实时队列控制、LoRA、增量素材传输、断连恢复与算力自动释放。
+- **`minimax-design-colab`**（H3 提示词创作与 Colab 云端出片一体）：链接 Google Colab 云端算力运行 ComfyUI（原生 H3 T2V / I2V / Ref2VA 与模块化自定义模型卡）视频工作流，承接 `vault_references` / `from_prompt_binding` 接参，支持采样中途热换镜、实时队列控制、LoRA、增量素材传输、断连恢复与算力自动释放；同时依据 MiniMax H3 官方手册编写制作简报、三段式多模态提示词与分镜并核对时长/画幅/参考槽位限制（本地素材整理仍走 `studio-vault`）。
 
 Windows、macOS 和 Linux 使用同一包。插件优先在宿主系统运行经过账号验证的官方 Colab CLI，兼容当前 Windows 上的 WSL 账户配置。首次打开插件和每次新任务启动都会检查 PyPI 官方版本，按版本隔离安装，用当前账户的官方 `whoami` 验证。升级失败时尝试已验证的 0.8.0 或已有传输。正运行的任务固定其 CLI 与账户。若 Relax Agent 安装在非标准目录，通过 `H3_COLAB_RELAX_MCP` 指定其 `mcp` 目录。
 

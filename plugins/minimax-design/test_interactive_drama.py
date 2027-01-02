@@ -280,14 +280,15 @@ class InteractiveDramaTests(unittest.TestCase):
 
         # Verify v0.5.0 skill split & manifests
         vault_skill = PLUGIN_DIR / "skills" / "studio-vault" / "SKILL.md"
-        h3_skill = PLUGIN_DIR / "skills" / "minimax-h3-design" / "SKILL.md"
+        colab_skill = PLUGIN_DIR / "skills" / "minimax-design-colab" / "SKILL.md"
         edit_skill = PLUGIN_DIR / "skills" / "edit-from-source" / "SKILL.md"
         self.assertTrue(vault_skill.is_file())
-        h3_text = h3_skill.read_text(encoding="utf-8")
-        h3_frontmatter = h3_text.split("---", 2)[1]
-        self.assertNotIn("vault_references", h3_frontmatter)
-        self.assertIn("studio-vault", h3_frontmatter)
-        self.assertIn("minimax-design-colab", h3_frontmatter)
+        self.assertFalse((PLUGIN_DIR / "skills" / "minimax-h3-design").exists())
+        colab_text = colab_skill.read_text(encoding="utf-8")
+        colab_frontmatter = colab_text.split("---", 2)[1]
+        self.assertNotIn("vault_references", colab_frontmatter)
+        self.assertIn("studio-vault", colab_frontmatter)
+        self.assertIn("H3", colab_frontmatter)
         self.assertIn("interactive_drama_edit", edit_skill.read_text(encoding="utf-8"))
 
         minimax_manifest = json.loads((PLUGIN_DIR / ".minimax-plugin" / "plugin.json").read_text(encoding="utf-8"))

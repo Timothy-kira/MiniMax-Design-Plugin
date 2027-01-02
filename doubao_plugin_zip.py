@@ -23,16 +23,16 @@ PLUGIN_DISPLAY_NAME = {
 }
 PLUGIN_DISPLAY_DESCRIPTION = {
     "zh": (
-        "短剧与视频全流程创作插件包，内置 20 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
+        "短剧与视频全流程创作插件包，内置 19 项技能（含总控入口、独立 Studio Vault 素材资产/关系图谱/跨剧复用、"
         "短剧剧本创作与改稿、角色换装三视图与局部微调、电影感运镜与机位设计（5 维空间路径 + 6 种空间构图 + 10 家族 19 种电影感运镜技法与模型降级替代 + 白模预演）、"
         "迪士尼动画十二原则导演、Seedance 2.5 分镜优化、分时微表情复核、分镜拆段、"
         "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
         "音乐/音效高级剪辑（结尾淡出与余音拖尾 / 节拍对齐延长 / 换歌衔接转场 / J-Cut·L-Cut 声画错位 / 声音设计三作用）、"
         "电影感转场技法库（要不要转场的判断层 + 四层选型 + 30 张技法卡与 8 个分屏变体）、"
-        "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）"
+        "本地人声分离与去/换 BGM、拼豆图纸、MiniMax H3 提示词规范与 Colab 云端 ComfyUI 出片）"
     ),
     "en": (
-        "MiniMax Design video and short-drama creation plugin bundle with 20 skills and native "
+        "MiniMax Design video and short-drama creation plugin bundle with 19 skills and native "
         "Studio Vault knowledge graph, short-drama scriptwriting, cinematic camera-movement technique library & GPU blockout, "
         "Disney animation director, audio-transition music/SFX advanced editing, cinematic transition technique library, open editing SFX/BGM library, Git-like deliverable ledger, "
         "continuation anchor/voice recommender, visually lossless local & interactive short-drama editing, "
@@ -105,12 +105,8 @@ SKILL_META: dict[str, dict[str, object]] = {
         "display_description": "根据角色图、分镜或情绪线索设计分时微表情，并在分镜提示词成稿后进行人物表演复核与最小改动建议。",
     },
     "minimax-design-colab": {
-        "display_name": "链接 Colab 云端算力 ComfyUI",
-        "display_description": "链接 Google Colab 云端算力运行 ComfyUI（原生 MiniMax H3 与模块化自定义模型卡）视频工作流，承接 Studio Vault 引用与绑定清单并自动回收算力。",
-    },
-    "minimax-h3-design": {
-        "display_name": "MiniMax H3 提示词规范",
-        "display_description": "依据 MiniMax H3 官方手册编写制作简报、三段式多模态提示词与分镜，核对时长/画幅/参考槽位限制与微表情自检（不含本地资产库或 Colab 调度）。",
+        "display_name": "H3 提示词与 Colab 云端出片",
+        "display_description": "依据 MiniMax H3 官方手册编写制作简报、三段式多模态提示词与分镜并核对时长/画幅/参考槽位限制，再把定稿提示词送上 Google Colab 运行 ComfyUI 出片（热换镜、队列控制、LoRA 管理、自动收片与算力释放）。",
     },
     "partial-wardrobe": {
         "display_name": "局部造型微调",

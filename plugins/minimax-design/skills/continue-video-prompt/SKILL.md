@@ -39,6 +39,6 @@ description: 面向多段视频与短剧的逐段续写技能：自动推荐下�
 
 ## 3. 协同自检与柔性复核
 
-- 镜头组织与素材槽位按 [sd25-pe](../sd25-pe/SKILL.md) 完成常规自检，机位与调度可结合 [camera-movement](../camera-movement/SKILL.md)，目标为 H3 时结合 [minimax-h3-design](../minimax-h3-design/SKILL.md)，有人物情绪表演时按 [micro-expression-video-generator](../micro-expression-video-generator/SKILL.md#sd25-review) 做只读复核。
+- 镜头组织与素材槽位按 [sd25-pe](../sd25-pe/SKILL.md) 完成常规自检，机位与调度可结合 [camera-movement](../camera-movement/SKILL.md)，目标为 H3 时结合 [minimax-design-colab](../minimax-design-colab/SKILL.md)，有人物情绪表演时按 [micro-expression-video-generator](../micro-expression-video-generator/SKILL.md#sd25-review) 做只读复核。
 - 提示词落盘后调用 `prompt_asset_bindings(action="bind", ...)` 写入 `.assets.json` 与版本快照（需要更新集内顺序时同步调用 `action="sequence"`），也可在交付前主动调用只读 `prompt_asset_bindings(action="audit", ...)`。
 - `bind` 与 `audit` 返回的 `advisory_notes` 为**非阻断的参考建议**（例如提示某开口角色在库内已有未带上的声纹参考、前段独有元素残留在本段负面词中、或制作备注混入正文）；由创作者与 Agent 结合当前镜头意图灵活采纳，不僵化一刀切。

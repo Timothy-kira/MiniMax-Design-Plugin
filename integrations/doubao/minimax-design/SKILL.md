@@ -5,7 +5,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 # MiniMax Design
 
-本插件随包内置 MiniMax Design 全部 19 项专业技能（连同本总控入口共 20 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
+本插件随包内置 MiniMax Design 全部 18 项专业技能（连同本总控入口共 19 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
 
 ## 云主机与本机双环境防混乱纪律（开工必读）
 
@@ -31,7 +31,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 - 转场选型与描述（要不要转场的判断层 + 无痕链接 / 速度节奏形变 / 遮蔽光影 / 结构合成四层技法卡与 8 个分屏变体）：`cinematic-transitions`。
 - 音乐结尾淡出与余音拖尾、按节拍对齐延长配乐、两首音乐衔接转场，以及 J-Cut / L-Cut 声画错位与声音设计方法论：`audio-transition`。
 - 本地离线人声/特效声/纯音乐无损分轨、区间去 BGM、区间去杂音人声（`remove_vocals`）、流式换 BGM 与视频零重编码回填：`audio-separation`。
-- MiniMax H3 提示词规范与输入约束自检：`minimax-h3-design`；链接 Google Colab 云端算力运行 ComfyUI（含 `vault_references` / `from_prompt_binding` 接参）：`minimax-design-colab`。
+- MiniMax H3 提示词规范与输入约束自检，并链接 Google Colab 云端算力运行 ComfyUI 出片（含 `vault_references` / `from_prompt_binding` 接参）：`minimax-design-colab`。
 - 拼豆图纸生成：`fuse-bead-pattern`。
 
 ## 跨窗口成片定稿与挂起协议

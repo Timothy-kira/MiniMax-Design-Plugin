@@ -17,6 +17,6 @@ description: 用于短剧灵感讨论、写剧本与改剧本，结合 Studio Va
 
 ### Markdown 成稿、最小修改与下游衔接
 
-灵感讨论转入「写剧本」时，用当前确认的内容写完整剧本，按场景交代地点、时段、人物动作、旁白和台词。剧本成稿保存为本地 Markdown 草稿并给出文件链接；每次修改剧本，以当前稿或用户点名的版本为底，只改点名内容及必要衔接。同步更新本地 Markdown；已有下游场景提示词时，仅同步受影响的部分。转入分镜与运镜设计时，将这份草稿及已确定的图片、创作意图衔接 [camera-movement](../camera-movement/SKILL.md) 与 [sd25-pe](../sd25-pe/SKILL.md)（或 [minimax-h3-design](../minimax-h3-design/SKILL.md)）。
+灵感讨论转入「写剧本」时，用当前确认的内容写完整剧本，按场景交代地点、时段、人物动作、旁白和台词。剧本成稿保存为本地 Markdown 草稿并给出文件链接；每次修改剧本，以当前稿或用户点名的版本为底，只改点名内容及必要衔接。同步更新本地 Markdown；已有下游场景提示词时，仅同步受影响的部分。转入分镜与运镜设计时，将这份草稿及已确定的图片、创作意图衔接 [camera-movement](../camera-movement/SKILL.md) 与 [sd25-pe](../sd25-pe/SKILL.md)（或 [minimax-design-colab](../minimax-design-colab/SKILL.md)）。
 
 - **剧本版本记录。** 写完或修订剧本 `.md` 后调用 `prompt_asset_bindings(action="snapshot", doc_kind="script", summary=...)` 留痕；不再使用的旧版用 `action="mark", lifecycle="discarded"` 打标，防止跨 Agent 误选；查版本史与改动用 `history` / `diff`。
