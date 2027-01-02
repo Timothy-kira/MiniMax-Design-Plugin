@@ -5,7 +5,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 
 # MiniMax Design
 
-本插件随包内置 MiniMax Design 全部 18 项专业技能（连同本总控入口共 19 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
+本插件随包内置 MiniMax Design 全部 19 项专业技能（连同本总控入口共 20 项）；本地 **Studio Vault 素材/关系图谱/音频/成片账本**（`minimax-design` / `studio_server.py`）与 **计算/生成/剪辑引擎**（`minimax-design-compute` / `server.py`）均已彻底脱离外部桌面客户端，在 **PC 桌面端豆包工作「本地电脑」模式** 中以原生双 STDIO 连接器零依赖运行。
 
 ## 云主机与本机双环境防混乱纪律（开工必读）
 
@@ -28,6 +28,7 @@ description: 在豆包工作的本地电脑任务中，用 MiniMax Design（原�
 - 撰写或优化 Seedance 2.5 / 通用视频分镜提示词：`sd25-pe`；已有完整母稿拆段与同步修订：`split-video-draft`；逐段续写下一段分镜、自动推荐垫图与已有声纹/音色：`continue-video-prompt`。
 - 人物表演微表情复核：`micro-expression-video-generator`；截拳道近身格斗编排：`higgsfield-fight-scene`。
 - 本地高画质剪辑（VLM 原尺寸直读镜头/声音/局部放大检视 `inspect_edit_media`、自带同步原声与异分辨率适配及单段缓存的 `assemble_edit_video`、无 MCP 时自举 `edit_cli.py`）、互动式短剧无字幕门禁剪点与 HTML 对白时码（含可选小红书小工具分发适配）、开放式 SFX/BGM 音效库、双语字幕与类 Git 成片账本：`edit-from-source`。
+- 转场选型与描述（要不要转场的判断层 + 无痕链接 / 速度节奏形变 / 遮蔽光影 / 结构合成四层技法卡与 8 个分屏变体）：`cinematic-transitions`。
 - 音乐结尾淡出与余音拖尾、按节拍对齐延长配乐、两首音乐衔接转场，以及 J-Cut / L-Cut 声画错位与声音设计方法论：`audio-transition`。
 - 本地离线人声/特效声/纯音乐无损分轨、区间去 BGM、区间去杂音人声（`remove_vocals`）、流式换 BGM 与视频零重编码回填：`audio-separation`。
 - MiniMax H3 提示词规范与输入约束自检：`minimax-h3-design`；链接 Google Colab 云端算力运行 ComfyUI（含 `vault_references` / `from_prompt_binding` 接参）：`minimax-design-colab`。
