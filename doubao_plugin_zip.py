@@ -28,8 +28,7 @@ PLUGIN_DISPLAY_DESCRIPTION = {
         "迪士尼动画十二原则导演、Seedance 2.5 分镜优化、分时微表情复核、分镜拆段、"
         "逐段分镜续写与垫图/声纹自动推荐、截拳道打斗编排、视觉无损本地剪辑/开放式 SFX-BGM 库/互动式短剧剪点与可选小红书分发打包、"
         "音乐/音效高级剪辑（结尾淡出与余音拖尾 / 节拍对齐延长 / 换歌衔接转场 / J-Cut·L-Cut 声画错位 / 声音设计三作用）、"
-        "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）。"
-        "脱离外部桌面端，在 PC 桌面端「本地电脑」模式配合原生双 STDIO 连接器运行。"
+        "本地人声分离与去/换 BGM、拼豆图纸、纯化 MiniMax H3 提示词规范与链接 Colab 云端 ComfyUI 工作流）"
     ),
     "en": (
         "MiniMax Design video and short-drama creation plugin bundle with 19 skills and native "
